@@ -396,6 +396,7 @@ func buildSchedulerConfig(
 
 		// The reload path skips validateSchedulingProfiles, so duplicates are rejected here.
 		seen := sets.New[string]()
+		scorerCount, positiveScorers := 0, 0
 		for _, pluginRef := range cfgProfile.Plugins {
 			if seen.Has(pluginRef.PluginRef) {
 				return nil, fmt.Errorf("schedulingProfiles[%s] lists plugin '%s' more than once",
@@ -416,12 +417,22 @@ func buildSchedulerConfig(
 				if pluginRef.Weight != nil {
 					weight = *pluginRef.Weight
 				}
+				if err := validateScorerWeight(weight); err != nil {
+					return nil, fmt.Errorf("schedulingProfiles[%s].plugins[%s]: %w", cfgProfile.Name, pluginRef.PluginRef, err)
+				}
+				scorerCount++
+				if weight > 0 {
+					positiveScorers++
+				}
 				plugin = scheduling.NewWeightedScorer(scorer, weight)
 			}
 
 			if err := fwProfile.AddPlugins(plugin); err != nil {
 				return nil, fmt.Errorf("failed to add plugin '%s' to profile '%s': %w", pluginRef.PluginRef, cfgProfile.Name, err)
 			}
+		}
+		if scorerCount > 0 && positiveScorers == 0 {
+			return nil, fmt.Errorf("schedulingProfiles[%s]: all scorer weights are zero", cfgProfile.Name)
 		}
 		profiles[cfgProfile.Name] = fwProfile
 	}

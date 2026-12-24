@@ -20,6 +20,7 @@ package loader
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -212,6 +213,11 @@ func validateSchedulingProfiles(cfg *configapiv1.EndpointPickerConfig) error {
 				return fmt.Errorf("schedulingProfiles[%s] references undefined plugin '%s'",
 					profile.Name, pluginRef.PluginRef)
 			}
+			if pluginRef.Weight != nil {
+				if err := validateScorerWeight(*pluginRef.Weight); err != nil {
+					return fmt.Errorf("schedulingProfiles[%s].plugins[%s]: %w", profile.Name, pluginRef.PluginRef, err)
+				}
+			}
 		}
 	}
 	return nil
@@ -237,5 +243,14 @@ func validateFeatureGates(gates configapiv1.FeatureGates) error {
 		}
 	}
 
+	return nil
+}
+
+// validateScorerWeight rejects weights that invert a scorer or poison its
+// total. Zero is allowed: it disables one scorer.
+func validateScorerWeight(weight float64) error {
+	if math.IsNaN(weight) || math.IsInf(weight, 0) || weight < 0 {
+		return fmt.Errorf("weight must be finite and non-negative, got %v", weight)
+	}
 	return nil
 }
