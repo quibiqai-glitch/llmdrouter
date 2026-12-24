@@ -559,6 +559,49 @@ func TestSetBatchReleasesLocksBeforeReadAndEncode(t *testing.T) {
 	assert.Equal(t, 2, encodes)
 }
 
+// countedValue counts its own gob encodes so tests can tell whether
+// SetBatch encoded a value or recognised it as unchanged first.
+type countedValue struct {
+	Requests int64
+	encodes  *int
+}
+
+func (v *countedValue) Clone() fwkdl.Cloneable {
+	return &countedValue{Requests: v.Requests, encodes: v.encodes}
+}
+
+func (v *countedValue) GobEncode() ([]byte, error) {
+	*v.encodes++
+	return []byte{byte(v.Requests)}, nil
+}
+
+func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &countedValue{Requests: 5, encodes: &encodes}
+	spec := newLoads().spec()
+	// Read returns the same live value every time: the syncer must clone
+	// what it sent, or the mutation below would look unchanged.
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	require.Equal(t, 1, encodes)
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 1, encodes, "unchanged value inside the refresh interval must not be re-encoded")
+
+	live.Requests = 6
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 2, encodes, "mutated live value must be encoded and sent")
+
+	// Once the last send is older than the refresh interval, an unchanged
+	// value is encoded and resent.
+	s.sendMu.Lock()
+	s.sent[spec.StateKey][testEndpointID].sentAt = time.Now().Add(-time.Second)
+	s.sendMu.Unlock()
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 3, encodes, "unchanged value past the refresh interval must be resent")
+}
+
 func TestApplyDoesNotWaitForSendLock(t *testing.T) {
 	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
 	spec := newLoads().spec()
@@ -1395,7 +1438,7 @@ func TestSyncLinkReleasesEachMessageOnceSent(t *testing.T) {
 				// Two values exceed either protocol's limit, so each message holds one.
 				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
 			}
-			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+			a.syncer.recordSent(testStateKey, values, nil, map[string]error{}, time.Now())
 
 			stream := &releasingStream{}
 			require.NoError(t, a.syncer.syncLink(stream, link))
@@ -1416,7 +1459,7 @@ func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
 			for i := range 8 {
 				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
 			}
-			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+			a.syncer.recordSent(testStateKey, values, nil, map[string]error{}, time.Now())
 
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
@@ -1472,11 +1515,11 @@ func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {
 	require.NoError(t, a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{}))
 	now := time.Now()
 	none := map[string]error{}
-	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, none, now.Add(-stateTTL))
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, nil, none, now.Add(-stateTTL))
 	// x/recorded is recorded but not queued yet, as between recordSent and
 	// enqueue in SetBatch.
-	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, none, now)
-	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, none, now.Add(-stateTTL))
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, nil, none, now)
+	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, nil, none, now.Add(-stateTTL))
 	link := &peerLink{}
 	link.setProtocol(linkProtocolV1)
 
