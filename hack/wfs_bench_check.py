@@ -121,7 +121,9 @@ verifier record, this checker cannot authenticate it);
 alloc +2 and tax +39% stay rc=0 by the wave18/21 thresholds
 (report-as-cost for the maintainer, not laundered).
 """
-import re, statistics as st, sys
+import re
+import statistics as st
+import sys
 from collections import Counter, defaultdict
 from math import comb
 
