@@ -110,8 +110,8 @@ func NewCostAwareMemoryIndex(cfg *CostAwareMemoryIndexConfig) (*CostAwareMemoryI
 
 // CostAwareMemoryIndex implements the Index interface using Ristretto cache for cost-aware memory management.
 // The two caches below are kept in sync:
-//   - data: requestKey -> pod cache (cost-bound by Ristretto MaxCost)
-//   - requestKeys: engineKey -> requestKey (LRU to cap mapping size)
+// - data: requestKey -> pod cache (cost-bound by Ristretto MaxCost)
+// - requestKeys: engineKey -> requestKey (LRU to cap mapping size)
 //
 // Add always writes both maps; Evict removes pods and, when empty, removes
 // both the requestKey entry and its engineKey mapping to avoid dangling keys.
@@ -300,9 +300,9 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 
 	// Build engine->request mappings when engine keys are provided.
 	// The ratio of array lengths determines the mapping type:
-	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
-	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
-	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
+	// equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
+	// many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
+	// 1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	for ek, rks := range mappings {
 		m.requestKeys.Add(ek, rks)
 		sinceYield++
