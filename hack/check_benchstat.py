@@ -129,12 +129,12 @@ def analyze_full(csv_text):
         if row[0] == "":
             # Config rows (",old.txt,,new.txt,,,") carry no vs-base
             # value; an empty-name row that does is corrupt data.
-            if len(row) >= 6 and (cells[5] == "~"
-                                  or cells[5].endswith("%")):
-                if tuple(row) not in counted_rows:
-                    counted_rows.add(tuple(row))
-                    seen += 1
-                    corrupt += 1
+            if (len(row) >= 6
+                    and (cells[5] == "~" or cells[5].endswith("%"))
+                    and tuple(row) not in counted_rows):
+                counted_rows.add(tuple(row))
+                seen += 1
+                corrupt += 1
             continue
         duplicate = tuple(row) in counted_rows
         counted_rows.add(tuple(row))

@@ -26,7 +26,6 @@ from unittest import mock
 
 import check_benchstat as gate
 
-
 # Shape of `benchstat -format=csv old.txt new.txt` (benchstat, x/perf).
 CSV = """,old.txt,,new.txt,,,
 ,sec/op,CI,sec/op,CI,vs base,P
@@ -46,7 +45,7 @@ def repeat_unique(row, count):
     # the gate counts exact duplicates once (coverage inflation);
     # fixtures that need N rows use N distinct benchmark names.
     name, rest = row.split(",", 1)
-    stem = name[:-2] if name.endswith("-8") else name
+    stem = name.removesuffix("-8")
     return "".join(f"{stem}{i}-8,{rest}" for i in range(count))
 
 
