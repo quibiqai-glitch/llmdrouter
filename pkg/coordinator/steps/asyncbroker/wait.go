@@ -140,41 +140,42 @@ func (w *asyncResultWaiter) register(ctx context.Context, key string) (<-chan st
 				return nil, nil, err
 			}
 		}
-		cleanup := func() {
-			w.mu.Lock()
-			remaining, removed := w.removeWaiter(channel, wake)
-			if !removed || remaining > 0 {
-				w.mu.Unlock()
-				return
-			}
-			if w.closing == nil {
-				w.closing = make(map[string]chan struct{})
-			}
-			done := make(chan struct{})
-			w.closing[channel] = done
-			w.mu.Unlock()
-			// The unsubscribe runs outside w.mu so a slow teardown does
-			// not stall registers or wake delivery on other channels.
-			// The closing entry orders a same-channel register after
-			// this unsubscribe. It is cleared even when the unsubscribe
-			// fails or times out: the next register's subscribe
-			// re-asserts the subscription.
-			defer func() {
-				w.mu.Lock()
-				if w.closing[channel] == done {
-					delete(w.closing, channel)
-					close(done)
-				}
-				w.mu.Unlock()
-			}()
-			// Unsubscribe with a fresh context: cleanup runs on request
-			// exit, when the request context may already be canceled.
-			unsubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = w.pubsub.Unsubscribe(unsubCtx, channel)
-		}
+		cleanup := func() { w.unsubscribe(channel, wake) }
 		return wake, cleanup, nil
 	}
+}
+
+// unsubscribe drops wake and, when it was the last waiter, tears down the
+// subscription outside w.mu so a slow teardown does not stall other
+// channels. The closing entry orders a same-channel register after the
+// unsubscribe; it is cleared even on failure or timeout, and the next
+// register's subscribe re-asserts the subscription.
+func (w *asyncResultWaiter) unsubscribe(channel string, wake chan struct{}) {
+	w.mu.Lock()
+	remaining, removed := w.removeWaiter(channel, wake)
+	if !removed || remaining > 0 {
+		w.mu.Unlock()
+		return
+	}
+	if w.closing == nil {
+		w.closing = make(map[string]chan struct{})
+	}
+	done := make(chan struct{})
+	w.closing[channel] = done
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		if w.closing[channel] == done {
+			delete(w.closing, channel)
+			close(done)
+		}
+		w.mu.Unlock()
+	}()
+	// Fresh context: cleanup runs on request exit, when the request
+	// context may already be canceled.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = w.pubsub.Unsubscribe(ctx, channel)
 }
 
 // removeWaiter drops wake from the channel's list and reports how many
