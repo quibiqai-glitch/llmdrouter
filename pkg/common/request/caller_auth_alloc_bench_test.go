@@ -474,7 +474,7 @@ func TestSignReferenceSegmentsRouting(t *testing.T) {
 			t.Errorf("%s: ref routing verify unexpectedly nil", tc.name)
 		}
 	}
-	// Valid MAC over unparseable query: ParseQuery error surfaces after MAC.
+	// Valid MAC over unparsable query: ParseQuery error surfaces after MAC.
 	if _, err := one.verifyRoutingReference(badProof, "decode", body, now); err == nil {
 		t.Error("bad-query valid-MAC: ref routing verify unexpectedly nil")
 	}
