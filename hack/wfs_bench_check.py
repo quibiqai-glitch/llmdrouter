@@ -244,8 +244,8 @@ def aa_main(before_path, after_path):
     collapse or large tax here invalidates the session (drift,
     contamination, mislabelled arms), so the paired A/B verdict
     from the same dispatch must not be trusted (G4 UNKNOWN)."""
-    before, cpu_b, hdr_b, alloc_b, na_b = parse(before_path)
-    after, cpu_a, hdr_a, alloc_a, na_a = parse(after_path)
+    before, cpu_b, hdr_b, _alloc_b, na_b = parse(before_path)
+    after, cpu_a, hdr_a, _alloc_a, na_a = parse(after_path)
     if na_b != 100 or na_a != 100:
         sys.exit(f"A/A alloc fields missing: {na_b}/100 {na_a}/100")
     if cpu_b != cpu_a or cpu_b < 2:
@@ -276,8 +276,8 @@ def main():
         aa_main(sys.argv[2], sys.argv[3]); return
     if len(sys.argv) != 3:
         sys.exit("usage: wfs_bench_check.py [--aa] bench-before.txt bench-after.txt")
-    before, cpu_b, hdr_b, alloc_b, na_b = parse(sys.argv[1])
-    after, cpu_a, hdr_a, alloc_a, na_a = parse(sys.argv[2])
+    before, cpu_b, hdr_b, _alloc_b, na_b = parse(sys.argv[1])
+    after, cpu_a, hdr_a, _alloc_a, na_a = parse(sys.argv[2])
     if na_b != 100 or na_a != 100:
         sys.exit(f"alloc fields missing: before {na_b}/100 after {na_a}/100 "
                  "lines carry B/op+allocs/op (README split mandates "
@@ -348,10 +348,10 @@ def main():
                  f"after {max(after[leaf]) / min(after[leaf]):.1f}x)")
             btail += 1
         if na_b:
-            bytes_before = st.median(x[0] for x in alloc_b[leaf])
-            bytes_after = st.median(x[0] for x in alloc_a[leaf])
-            allocs_before = st.median(x[1] for x in alloc_b[leaf])
-            allocs_after = st.median(x[1] for x in alloc_a[leaf])
+            bytes_before = st.median(x[0] for x in _alloc_b[leaf])
+            bytes_after = st.median(x[0] for x in _alloc_a[leaf])
+            allocs_before = st.median(x[1] for x in _alloc_b[leaf])
+            allocs_after = st.median(x[1] for x in _alloc_a[leaf])
             if max(allocs_before, allocs_after) > 20 or max(bytes_before, bytes_after) > 4096 or \
                     (leaf != "BenchmarkWFSComplete1" and
                      (min(allocs_before, allocs_after) < 2 or min(bytes_before, bytes_after) < 64)):
@@ -362,8 +362,8 @@ def main():
                 tag = (tag + " " if tag else "") + \
                     f"ALLOC-REGRESSION (B/op {bytes_before:.0f}->{bytes_after:.0f}, allocs {allocs_before:.0f}->{allocs_after:.0f})"
                 alloc_reg += 1
-            bmax = max(x[0] for x in alloc_a[leaf])
-            amax = max(x[1] for x in alloc_a[leaf])
+            bmax = max(x[0] for x in _alloc_a[leaf])
+            amax = max(x[1] for x in _alloc_a[leaf])
             if amax - allocs_before >= 5 or (bmax > 3 * bytes_before and bmax - bytes_before > 1024):
                 tag = (tag + " " if tag else "") + \
                     f"ALLOC-TAIL (after max {bmax} B/op {amax} allocs vs before median {bytes_before:.0f}/{allocs_before:.0f})"
