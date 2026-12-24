@@ -11,6 +11,11 @@ name: Perf P4-10 (single-session A/A + A/B)
 # this workflow only timestamps the claim via the census_ref input.
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/perf-p410.yml'
+      - 'hack/p410*'
+      - 'pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare/**'
   workflow_dispatch:
     inputs:
       base_ref:
@@ -42,12 +47,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.head_ref }}
+          ref: ${{ inputs.head_ref || github.head_ref }}
           path: head
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.base_ref }}
+          ref: ${{ inputs.base_ref || 'main' }}
           path: base
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -61,8 +66,8 @@ jobs:
           {
             echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo "dispatcher: ${{ github.actor }}"
-            echo "base_ref: ${{ inputs.base_ref }} head_ref: ${{ inputs.head_ref }}"
-            echo "census_ref (G6, recorded only): ${{ inputs.census_ref }}"
+            echo "base_ref: ${{ inputs.base_ref || 'main' }} head_ref: ${{ inputs.head_ref || github.head_ref }}"
+            echo "census_ref (G6, recorded only): ${{ inputs.census_ref || 'UNKNOWN' }}"
             echo "runner: ${{ runner.os }} ${{ runner.arch }}"
           } | tee out/session.txt
 
