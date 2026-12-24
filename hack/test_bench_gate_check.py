@@ -20,13 +20,21 @@ import unittest
 
 from bench_gate_check import compare
 
-BASE = """\
-pkg: github.com/llm-d/llm-d-router/pkg/kvcache/kvblock
-BenchmarkInMemoryIndexLookup-1  1000000  120 ns/op  0 B/op  0 allocs/op
-BenchmarkInMemoryIndexLookup-1  1000000  130 ns/op  0 B/op  0 allocs/op
-BenchmarkInMemoryIndexAdd-1  500000  200 ns/op  64 B/op  1 allocs/op
-BenchmarkInMemoryIndexAdd-1  500000  210 ns/op  64 B/op  1 allocs/op
-"""
+PKG = "pkg: github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+
+
+def bench(name, allocs, bytes_=0, ns=120):
+    """One benchmark with len(allocs) samples; allocs may be a scalar."""
+    if isinstance(allocs, (int, float)):
+        allocs = [allocs] * 10
+    lines = [PKG]
+    for a in allocs:
+        b = bytes_ if not isinstance(bytes_, list) else bytes_[len(lines) - 1]
+        lines.append(f"{name}-1  1000000  {ns} ns/op  {b:g} B/op  {a:g} allocs/op")
+    return "\n".join(lines) + "\n"
+
+
+BASE = bench("BenchmarkLookup", 0) + bench("BenchmarkAdd", 1, 64).split("\n", 1)[1]
 
 
 class TestCompare(unittest.TestCase):
@@ -38,27 +46,94 @@ class TestCompare(unittest.TestCase):
         self.assertTrue(rows)
 
     def test_alloc_regression_fails(self):
-        pr = BASE.replace("0 B/op  0 allocs/op", "48 B/op  1 allocs/op")
+        pr = bench("BenchmarkLookup", 1, 48) + bench("BenchmarkAdd", 1, 64).split("\n", 1)[1]
         failures, _, _, _ = compare(BASE, pr)
         self.assertEqual(len(failures), 1)
-        self.assertIn("BenchmarkInMemoryIndexLookup", failures[0])
+        self.assertIn("BenchmarkLookup", failures[0])
+
+    def test_base_zero_new_alloc_fails(self):
+        failures, _, _, _ = compare(bench("BenchmarkLookup", 0), bench("BenchmarkLookup", 1))
+        self.assertEqual(len(failures), 1)
+
+    def test_base_zero_stays_zero_passes(self):
+        failures, warnings, _, _ = compare(bench("BenchmarkLookup", 0), bench("BenchmarkLookup", 0))
+        self.assertEqual(failures, [])
+        self.assertEqual(warnings, [])
+
+    def test_sample_floor_fails(self):
+        short = bench("BenchmarkLookup", [0] * 7)
+        failures, _, _, _ = compare(short, short)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("insufficient samples", failures[0])
+
+    def test_sample_floor_configurable_for_smoke(self):
+        short = bench("BenchmarkLookup", [0] * 3)
+        failures, _, _, _ = compare(short, short, min_samples=3)
+        self.assertEqual(failures, [])
+
+    def test_one_sided_fails(self):
+        pr = BASE + bench("BenchmarkNew", 5).split("\n", 1)[1]
+        failures, _, _, missing = compare(BASE, pr)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("one-sided", failures[0])
+        self.assertEqual(missing, [])
+
+    def test_one_sided_allowlisted_warns(self):
+        pr = BASE + bench("BenchmarkNew", 5).split("\n", 1)[1]
+        failures, warnings, _, missing = compare(
+            BASE, pr, allow_missing=[r"BenchmarkNew$"]
+        )
+        self.assertEqual(failures, [])
+        self.assertEqual(len(missing), 1)
+        self.assertTrue(any("allowlisted" in w for w in warnings))
+
+    def test_large_bench_small_noise_passes(self):
+        failures, _, _, _ = compare(bench("BenchmarkBig", 3802), bench("BenchmarkBig", 3804))
+        self.assertEqual(failures, [])
+
+    def test_large_bench_real_increase_fails(self):
+        # 3802 -> 3840 is +38, beyond max(0.5, 0, 0.25% of 3802 = 9.5).
+        failures, _, _, _ = compare(bench("BenchmarkBig", 3802), bench("BenchmarkBig", 3840))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("threshold", failures[0])
+
+    def test_high_mad_absorbs_increase(self):
+        base = bench("BenchmarkNoisy", [100, 110] * 5)
+        pr = bench("BenchmarkNoisy", [108, 118] * 5)
+        failures, _, rows, _ = compare(base, pr)
+        self.assertEqual(failures, [])
+        alloc_row = [r for r in rows if r[2] == "allocs/op"][0]
+        self.assertEqual(alloc_row[7], 5)  # base MAD reported
+        self.assertEqual((alloc_row[9], alloc_row[10]), (100, 110))  # min/max
 
     def test_bytes_only_increase_warns(self):
-        pr = BASE.replace("64 B/op  1 allocs/op", "128 B/op  1 allocs/op")
-        failures, warnings, _, _ = compare(BASE, pr)
+        failures, warnings, _, _ = compare(
+            bench("BenchmarkAdd", 1, 64), bench("BenchmarkAdd", 1, 192)
+        )
         self.assertEqual(failures, [])
         self.assertEqual(len(warnings), 1)
 
-    def test_small_alloc_noise_passes(self):
-        # A/A runs of large benchmarks move by a few allocs/op; that is
-        # noise, not a regression, when it is under 1% of the base median.
-        base = BASE.replace("1 allocs/op", "3802 allocs/op")
-        pr = BASE.replace("1 allocs/op", "3804 allocs/op")
-        failures, _, _, _ = compare(base, pr)
+    def test_bytes_small_increase_no_warn(self):
+        # +64 B exactly is not beyond max(64, 1% of base).
+        failures, warnings, _, _ = compare(
+            bench("BenchmarkAdd", 1, 64), bench("BenchmarkAdd", 1, 128)
+        )
         self.assertEqual(failures, [])
+        self.assertEqual(warnings, [])
+
+    def test_bytes_relative_threshold(self):
+        failures, warnings, _, _ = compare(
+            bench("BenchmarkBig", 1, 10000), bench("BenchmarkBig", 1, 10050)
+        )
+        self.assertEqual((failures, warnings), ([], []))
+        failures, warnings, _, _ = compare(
+            bench("BenchmarkBig", 1, 10000), bench("BenchmarkBig", 1, 10200)
+        )
+        self.assertEqual(failures, [])
+        self.assertEqual(len(warnings), 1)
 
     def test_timing_change_alone_passes(self):
-        pr = BASE.replace("120 ns/op", "999 ns/op").replace("130 ns/op", "999 ns/op")
+        pr = bench("BenchmarkLookup", 0, ns=999) + bench("BenchmarkAdd", 1, 64, ns=999).split("\n", 1)[1]
         failures, warnings, _, _ = compare(BASE, pr)
         self.assertEqual(failures, [])
         self.assertEqual(warnings, [])

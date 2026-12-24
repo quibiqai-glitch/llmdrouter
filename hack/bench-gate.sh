@@ -20,8 +20,12 @@
 #
 # Pre-compiles one test binary per selected package for base and PR, then
 # alternates base and PR runs on the same machine so slow drift in the
-# host affects both sides. ROUNDS (default 10) is the sample count per
-# side; use 20 or more before claiming a speedup. BENCHTIME (default
+# host affects both sides, flipping AB/BA order each round so position
+# bias cancels too. ROUNDS (default 11) includes WARMUP_ROUNDS
+# (default 1) discarded rounds, keeping 10 samples per side; use 20 or
+# more kept samples before claiming a speedup. MIN_SAMPLES (default 8)
+# is the checker floor per side; lower it only for smoke runs.
+# BENCHTIME (default
 # 100ms) is passed to each benchmark. The gate fails only on a median
 # allocs/op increase (see bench_gate_check.py); ns/op is reported via
 # benchstat when available and never fails the gate on a shared runner.
@@ -31,7 +35,9 @@ set -euo pipefail
 BASE_DIR=${1:?usage: bench-gate.sh <base-dir> <pr-dir> <out-dir>}
 PR_DIR=${2:?usage: bench-gate.sh <base-dir> <pr-dir> <out-dir>}
 OUT_DIR=${3:?usage: bench-gate.sh <base-dir> <pr-dir> <out-dir>}
-ROUNDS=${ROUNDS:-10}
+ROUNDS=${ROUNDS:-11}
+WARMUP_ROUNDS=${WARMUP_ROUNDS:-1}
+MIN_SAMPLES=${MIN_SAMPLES:-8}
 BENCHTIME=${BENCHTIME:-100ms}
 ESCAPE=${ESCAPE:-1}
 
@@ -43,10 +49,10 @@ ESCAPE=${ESCAPE:-1}
 # races producers against consumers): both moved in A/A runs.
 # Format: <package>|<benchmark regex>
 SELECTION=(
-  "pkg/kvcache/kvblock|BenchmarkInMemoryIndexLookup/keys=3750/pods=8/filtered=false$|BenchmarkTokensToKVBlockKeysXXH64$"
-  "pkg/epp/flowcontrol/queue|BenchmarkQueues/PriorityQueue/AddPeekRemove$|BenchmarkQueues/PriorityQueue/AddRemove$|BenchmarkQueues/PriorityQueue/BulkAddThenBulkRemove$"
-  "pkg/common/request|BenchmarkDecodeRequestBody/Chat64KiB$|BenchmarkMarshalRequestBody/Chat64KiB_PrefillDecode/MarshalRequestBody$"
-  "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit$|BenchmarkProduce/disjoint/pods=96$|BenchmarkProduce/hotspot/pods=96$"
+  "pkg/kvcache/kvblock|BenchmarkInMemoryIndexLookup/keys=3750/pods=8/filtered=false|BenchmarkTokensToKVBlockKeysXXH64"
+  "pkg/epp/flowcontrol/queue|BenchmarkQueues/PriorityQueue/AddPeekRemove|BenchmarkQueues/PriorityQueue/AddRemove|BenchmarkQueues/PriorityQueue/BulkAddThenBulkRemove"
+  "pkg/common/request|BenchmarkDecodeRequestBody/Chat64KiB|BenchmarkMarshalRequestBody/Chat64KiB_PrefillDecode/MarshalRequestBody"
+  "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit|BenchmarkProduce/disjoint/pods=96|BenchmarkProduce/hotspot/pods=96"
 )
 
 mkdir -p "$OUT_DIR"
@@ -74,26 +80,48 @@ done
 
 : >"$OUT_DIR/base.txt"
 : >"$OUT_DIR/pr.txt"
-for round in $(seq 1 "$ROUNDS"); do
-  for side in base pr; do
-    for entry in "${SELECTION[@]}"; do
-      pkg=${entry%%|*}
-      regex=${entry#*|}
+run_side() {
+  local side=$1 dest=$2 entry pkg bench
+  local -a benches
+  for entry in "${SELECTION[@]}"; do
+    pkg=${entry%%|*}
+    IFS='|' read -ra benches <<<"${entry#*|}"
+    for bench in "${benches[@]}"; do
       {
         echo "pkg: github.com/llm-d/llm-d-router/$pkg"
-        "${PIN[@]}" "$OUT_DIR/$side-$(slug "$pkg").test" \
-          -test.run='^$' -test.bench="$regex" -test.benchmem \
+        # Anchored per benchmark: an unanchored alternation would also
+        # match longer sub-benchmark names sharing the prefix.
+        GOMAXPROCS=1 "${PIN[@]}" "$OUT_DIR/$side-$(slug "$pkg").test" \
+          -test.run='^$' -test.bench="^${bench}$" -test.benchmem \
           -test.benchtime="$BENCHTIME" -test.cpu=1
-      } >>"$OUT_DIR/$side.txt"
+      } >>"$dest"
     done
+  done
+}
+
+for round in $(seq 1 "$ROUNDS"); do
+  # Flip order each round (AB, BA, ...) so first-run position bias
+  # cancels across the kept samples.
+  if [ $((round % 2)) -eq 1 ]; then sides=(base pr); else sides=(pr base); fi
+  for side in "${sides[@]}"; do
+    if [ "$round" -le "$WARMUP_ROUNDS" ]; then
+      run_side "$side" /dev/null
+    else
+      run_side "$side" "$OUT_DIR/$side.txt"
+    fi
   done
   echo "round $round/$ROUNDS done"
 done
+KEPT_ROUNDS=$((ROUNDS - WARMUP_ROUNDS))
 
 {
   echo "## Interleaved benchmark gate"
   echo
-  echo "Rounds per side: $ROUNDS, benchtime: $BENCHTIME, cpu: 1${PIN:+ (pinned to core 0)}"
+  echo "Rounds per side: $KEPT_ROUNDS kept ($WARMUP_ROUNDS warmup discarded), benchtime: $BENCHTIME, cpu: 1${PIN:+ (pinned to core 0)}, GOMAXPROCS=1"
+  echo
+  echo "Go: $(go version 2>/dev/null || echo unknown)"
+  cpu_model=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//' || true)
+  echo "CPU: ${cpu_model:-unknown} ($(nproc 2>/dev/null || echo '?') cores, $(uname -m))"
   echo
   if command -v benchstat >/dev/null 2>&1; then
     echo '```text'
@@ -107,7 +135,8 @@ done
 } >"$OUT_DIR/summary.md"
 
 set +e
-python3 "$SCRIPT_DIR/bench_gate_check.py" "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" \
+python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
+  "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
 set -e
@@ -119,8 +148,11 @@ if [ "$ESCAPE" = 1 ]; then
   for side in base pr; do
     dir=$BASE_DIR
     [ "$side" = pr ] && dir=$PR_DIR
+    # Strip line:col so unrelated line shifts do not churn the diff;
+    # keep occurrence counts so a new escape site still shows.
     (cd "$dir" && go build -gcflags='-m' "${pkgs[@]}" 2>&1 \
-      | grep 'escapes to heap' | sed "s|$dir/||g" | sort -u \
+      | grep 'escapes to heap' | sed "s|$dir/||g" \
+      | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c | sort -k2 \
       >"$OUT_DIR/${side}_escape.txt") || true
   done
   {
