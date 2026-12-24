@@ -480,14 +480,14 @@ type RequestHandlerConfig struct {
 	// bootstrap_host, bootstrap_port, and bootstrap_room).
 	//
 	// - "strip" (default): removes those fields on external text routes and
-	// removes kv_transfer_params, ec_transfer_params, bootstrap_host,
-	// bootstrap_port, and bootstrap_room on non-render routes.
+	//   removes kv_transfer_params, ec_transfer_params, bootstrap_host,
+	//   bootstrap_port, and bootstrap_room on non-render routes.
 	// - "reject": rejects external text-route requests carrying any of those
-	// fields with 400 Bad Request, and strips transfer fields on other
-	// non-render routes.
+	//   fields with 400 Bad Request, and strips transfer fields on other
+	//   non-render routes.
 	// - "trustCaller": preserves caller-supplied fields. Enable this only when a
-	// trusted ingress component such as the Coordinator sits in front of the
-	// EPP and sanitizes external client requests.
+	//   trusted ingress component such as the Coordinator sits in front of the
+	//   EPP and sanitizes external client requests.
 	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 
 	// +optional
