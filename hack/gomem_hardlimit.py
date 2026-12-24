@@ -102,7 +102,7 @@ def loadgen(port, backend_port, seconds):
                 r.read()
                 code = str(r.status)
                 c.close()
-            except Exception:
+            except (OSError, http.client.HTTPException):
                 code = "conn-error"
                 time.sleep(0.05)
             with lock:
@@ -113,13 +113,14 @@ def loadgen(port, backend_port, seconds):
     with concurrent.futures.ThreadPoolExecutor(CONC) as ex:
         list(ex.map(lambda _: one(), range(CONC)))
     lat.sort()
-    pct = lambda p: round(lat[min(len(lat) - 1, int(p * len(lat)))], 3) if lat else None
+    def pct(p):
+        return round(lat[min(len(lat) - 1, int(p * len(lat)))], 3) if lat else None
     return codes, pct(0.50), pct(0.95)
 
 
 def docker(*args, **kw):
     return subprocess.run(["docker", *args], capture_output=True,
-                          text=True, **kw)
+                          text=True, check=False, **kw)
 
 
 def run_arm(binary, mode, rep, seconds):
