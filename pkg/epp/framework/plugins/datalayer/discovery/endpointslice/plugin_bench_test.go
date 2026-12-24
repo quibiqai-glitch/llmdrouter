@@ -42,7 +42,7 @@ func benchSlice(name string, start, count int, flipFirst bool) *discoveryv1.Endp
 	eps := make([]discoveryv1.Endpoint, count)
 	for i := range eps {
 		idx := start + i
-		ready := !(flipFirst && i == 0)
+		ready := !flipFirst || i != 0
 		eps[i] = discoveryv1.Endpoint{
 			Addresses:  []string{fmt.Sprintf("10.%d.%d.%d", idx>>16&0xff, idx>>8&0xff, idx&0xff)},
 			Hostname:   ptr.To(fmt.Sprintf("ep-%d", idx)),

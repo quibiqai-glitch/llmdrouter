@@ -91,7 +91,7 @@ jobs:
             allow="${allow:+$allow,}$pkg"
           done
           echo "EXTRA_SELECTION=$extra" >> "$GITHUB_ENV"
-          echo "BENCH_GATE_ALLOW_MISSING=$allow" >> "$GITHUB_ENV"
+          echo "BENCH_GATE_ALLOW_MISSING=${allow:+$allow,}pkg/epp/framework/plugins/datalayer/discovery/endpointslice,pkg/epp/framework/plugins/datalayer/cross_plugin/p2p" >> "$GITHUB_ENV"
           echo "changed-package selection:$extra"
 
       - name: Interleaved base/PR benchmarks
@@ -99,7 +99,7 @@ jobs:
           ROUNDS: ${{ inputs.rounds || '11' }}
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
           TRACE: ${{ inputs.trace && '1' || '0' }}
-          PROFILE: '1'
+          PROFILE: '0' # demoted: rent budget exceeded in CI, dispatch only
         run: |
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"

@@ -67,7 +67,8 @@ func newAllocBenchFixture(tb testing.TB, endpoints int) *allocBenchFixture {
 }
 
 // applyFromPeers stores the same value from peers replicas for ids[0].
-func (f *allocBenchFixture) applyFromPeers(peers int) {
+func (f *allocBenchFixture) applyFromPeers() {
+	peers := 8
 	for p := range peers {
 		f.syncer.apply(testStateKey, envelope{
 			Replica: fmt.Sprintf("peer-%d", p),
@@ -119,7 +120,7 @@ func BenchmarkSendHeartbeat(b *testing.B) {
 // tick cost, including the retained-peer map allocated per call.
 func BenchmarkExpireNoop(b *testing.B) {
 	f := newAllocBenchFixture(b, 1)
-	f.applyFromPeers(8)
+	f.applyFromPeers()
 	b.Run("peers=8", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
@@ -132,7 +133,7 @@ func BenchmarkExpireNoop(b *testing.B) {
 // the stored peer values, as apply does for every changed endpoint.
 func BenchmarkRefreshAggregate(b *testing.B) {
 	f := newAllocBenchFixture(b, 1)
-	f.applyFromPeers(8)
+	f.applyFromPeers()
 	b.Run("peers=8", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
@@ -186,7 +187,7 @@ func TestAllocBudgets(t *testing.T) {
 
 	t.Run("expire_noop_peers8", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 1)
-		f.applyFromPeers(8)
+		f.applyFromPeers()
 		assertBudget(t, 2, testing.AllocsPerRun(50, func() {
 			f.syncer.expire(f.now)
 		}))
@@ -194,7 +195,7 @@ func TestAllocBudgets(t *testing.T) {
 
 	t.Run("refresh_aggregate_peers8", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 1)
-		f.applyFromPeers(8)
+		f.applyFromPeers()
 		assertBudget(t, 14, testing.AllocsPerRun(50, func() {
 			f.syncer.recvMu.Lock()
 			f.syncer.refreshAggregateLocked(testStateKey, f.ids[0])
