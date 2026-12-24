@@ -17,7 +17,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os"
 
 	"github.com/spf13/pflag"
@@ -35,7 +34,7 @@ func main() {
 }
 
 func run() int {
-	fmt.Println(runtimebudget.Apply())
+	runtimebudget.Apply()
 	// Initialize options with defaults
 	opts := proxy.NewOptions()
 

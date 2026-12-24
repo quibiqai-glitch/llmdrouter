@@ -14,7 +14,7 @@ func TestPressureChurn(t *testing.T) {
 	if os.Getenv("RUNTIMEBUDGET_PRESSURE") != "1" {
 		t.Skip("pressure arm only")
 	}
-	t.Log(Apply())
+	Apply()
 	retained := make([][]byte, 0, 64)
 	for i := 0; i < 64; i++ { // 256MiB retained, like caches/indexes
 		b := make([]byte, 4<<20)

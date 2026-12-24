@@ -26,6 +26,7 @@ package runtimebudget
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"runtime/debug"
@@ -41,26 +42,12 @@ const retainedPercent = 90
 const defaultCgroupMemoryMaxPath = "/sys/fs/cgroup/memory.max"
 
 // modeEnv selects enforce (default), shadow (report the would-be
-// clamp, change nothing: the canary/harm-denominator instrument), or
+// clamp, change nothing: the report only), or
 // off (operator opt-out that preserves an operator-set GOMEMLIMIT,
 // unlike GOMEMLIMIT=off which removes the limit entirely).
 const modeEnv = "RUNTIMEBUDGET_MODE"
 
-// metric is the fixed-schema, log-scrapeable suffix on every report:
-// one startup line per process is the denominator, action=would_clamp
-// in shadow mode is the numerator for clamp prevalence. bound is ok
-// (positive bound read), none (memory.max is max/0: known no bound),
-// or unreadable (read error or unparsable/overflow contents: bound
-// unknown, not absent). Without it cgroup_max=0 conflates none with
-// unreadable and prevalence over all rows is only a lower bound:
-// report would_clamp over bound=ok rows, with the unreadable share
-// stated separately. gomemlimit_target is the cap the
-// clamp would enforce (the retained cap when the current limit is
-// above it, else the current limit): without it a shadow line's
-// before==after and headroom_bytes=0 carry no severity, and an
-// opted-out line cannot be stratified by would-be clamp at all.
-// headroom_bytes is max(0, cgroup_max-gomemlimit_after); it is 0 when
-// unbounded or when the soft limit sits at/above the hard limit.
+// metric is the fixed-schema suffix on every report.
 func metric(mode, action, bound string, cgroupMax, before, after, target int64) string {
 	headroom := int64(0)
 	if cgroupMax > 0 && cgroupMax != math.MaxInt64 && after < cgroupMax {
@@ -142,11 +129,12 @@ func boundState(contents string, readErr error) string {
 	return "unreadable"
 }
 
-// Apply clamps the Go soft memory limit to the cgroup v2 hard limit
-// at defaultCgroupMemoryMaxPath and returns a one-line report for
-// startup logging. It is the package's only exported symbol: callers
-// cannot pass a wrong path, and the decision helpers stay unexported.
-func Apply() string { return apply(defaultCgroupMemoryMaxPath) }
+// Apply clamps the Go soft memory limit to 90% of the cgroup limit
+// and logs the result.
+func Apply() {
+	report := apply(defaultCgroupMemoryMaxPath)
+	slog.Info("runtime memory limit", "report", report, "gomemlimit", debug.SetMemoryLimit(-1))
+}
 
 // apply reads the cgroup limit at path and lowers the Go soft memory
 // limit to effectiveLimit when that is below the current limit. An
@@ -159,11 +147,7 @@ func apply(path string) string {
 		mode = "enforce"
 	}
 	current := debug.SetMemoryLimit(-1)
-	// Read the cgroup bound before the mode/opt-out branches: every
-	// startup line is a harm-denominator row, so an opted-out or
-	// invalid-mode line must still carry the real cgroup_max and
-	// would-be target instead of cgroup_max=0, or prevalence among
-	// exactly the unprotected population is unmeasurable.
+	// Read the bound before mode branches so every report carries it.
 	raw, readErr := os.ReadFile(path)
 	cgroupMax := int64(0)
 	if readErr == nil {
@@ -209,9 +193,6 @@ func apply(path string) string {
 			metric(mode, "unchanged", bound, cgroupMax, current, current, current)
 	}
 	if mode == "shadow" {
-		// Shadow counts GOMEMLIMIT=off too: it changes nothing, and
-		// the off population (before=MaxInt64) is the most exposed
-		// stratum of the harm numerator, not a row to hide.
 		return fmt.Sprintf("runtimebudget: shadow, would clamp cgroupMax=%d gomemlimit %d -> %d (%d%% of cgroup limit), soft limit unchanged, NOT protected by clamp", cgroupMax, current, effective, retainedPercent) +
 			metric(mode, "would_clamp", bound, cgroupMax, current, current, effective)
 	}
@@ -236,6 +217,10 @@ func clampLimit(cgroupMax, effective int64) string {
 		debug.SetMemoryLimit(prev)
 		return fmt.Sprintf("runtimebudget: cgroupMax=%d gomemlimit=%d at or below %d%% cap, soft limit unchanged", cgroupMax, prev, retainedPercent) +
 			metric("enforce", "unchanged", "ok", cgroupMax, prev, prev, prev)
+	}
+	if got := debug.SetMemoryLimit(-1); got != effective {
+		return fmt.Sprintf("runtimebudget: clamp failed, gomemlimit=%d want %d, NOT protected by clamp", got, effective) +
+			metric("enforce", "clamp_failed", "ok", cgroupMax, prev, got, effective)
 	}
 	note := ""
 	if env := os.Getenv("GOMEMLIMIT"); env != "" {

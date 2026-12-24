@@ -25,7 +25,6 @@ limitations under the License.
 package main
 
 import (
-	"fmt"
 	"os"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -39,7 +38,7 @@ func main() {
 }
 
 func run() int {
-	fmt.Println(runtimebudget.Apply())
+	runtimebudget.Apply()
 	ctx := ctrl.SetupSignalHandler()
 
 	if err := runner.NewRunner().

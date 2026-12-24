@@ -65,7 +65,7 @@ const tracingServiceName = "llm-d-coordinator"
 var errMetricsTLS = errors.New("metrics TLS")
 
 func main() {
-	fmt.Println(runtimebudget.Apply())
+	runtimebudget.Apply()
 	configPath := pflag.String("config", "config/coordinator/coordinator.yaml", "path to configuration file")
 	metricsPort := pflag.Int("metrics-port", 0, "port for the Prometheus /metrics endpoint. Non-positive disables the endpoint. Overrides server.metrics_port (default 9090).")
 	metricsCertDir := pflag.String("metrics-cert-dir", "", "Directory with tls.crt and tls.key for the metrics endpoint. Empty serves metrics over plain HTTP. Independent of --secure-serving and --cert-path, which apply to the serving listener. Overrides server.metrics_cert_dir.")
