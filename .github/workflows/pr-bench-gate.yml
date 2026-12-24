@@ -72,17 +72,27 @@ jobs:
 
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
-      # Log-only until selections are proven on real PRs: the gate
-      # below keeps its fixed core selection either way.
-      - name: Benchmark package selection (log-only)
+      # Changed packages gate too (cap 3 in bench-gate.sh); core
+      # selection always runs. New benchmarks in changed packages are
+      # one-sided vs base, so they warn via BENCH_GATE_ALLOW_MISSING
+      # while existing benchmarks in those packages still gate allocs.
+      - name: Benchmark package selection
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          echo "Changed-file benchmark packages (log-only):"
-          git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
-            | python3 pr/hack/select_bench_packages.py --root pr \
-            || echo "warning: package selector failed (log-only, gate unaffected)"
+          pkgs=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
+            | python3 pr/hack/select_bench_packages.py --root pr --cap 3 || true)
+          extra=""
+          allow=""
+          for raw in $pkgs; do
+            pkg=${raw#./}; pkg=${pkg%/}
+            extra="$extra $pkg|Benchmark"
+            allow="${allow:+$allow,}$pkg"
+          done
+          echo "EXTRA_SELECTION=$extra" >> "$GITHUB_ENV"
+          echo "BENCH_GATE_ALLOW_MISSING=$allow" >> "$GITHUB_ENV"
+          echo "changed-package selection:$extra"
 
       - name: Interleaved base/PR benchmarks
         env:

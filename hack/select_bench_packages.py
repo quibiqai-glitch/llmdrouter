@@ -22,8 +22,8 @@ with benchmarks is used, stopping at the repository root. Directories
 named testdata or vendor never map. The result is sorted and capped so
 a wide change cannot turn the PR gate into the nightly suite.
 
-This runs log-only in CI until its selections are proven against real
-PRs; the gate itself keeps its fixed core selection.
+CI feeds the top selections into the gate as EXTRA_SELECTION (cap 3);
+the fixed core selection always runs as well.
 """
 
 import argparse

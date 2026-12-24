@@ -66,6 +66,10 @@ TAIL_ROUNDS=${TAIL_ROUNDS:-5}
 PROFILE=${PROFILE:-1}
 TRACE=${TRACE:-0}
 PROFILE_BENCHTIME=${PROFILE_BENCHTIME:-1s}
+PROFILE_BUDGET_S=${PROFILE_BUDGET_S:-120}
+# EXTRA_SELECTION: space-separated pkg|regex entries from the changed-file
+# selector; capped at 3 so a wide PR cannot become the nightly suite.
+EXTRA_SELECTION=${EXTRA_SELECTION:-}
 
 # Hot-path packages with deterministic, service-free benchmarks. Sub-cases
 # are named explicitly so the gate stays in single-digit minutes; the
@@ -93,6 +97,20 @@ PROFILE_SELECTION=(
   "pkg/kvcache/kvblock|BenchmarkInMemoryIndexGetRequestKeyContention/writers=4$|BenchmarkInMemoryIndexConcurrentRead/lookup/writers=4/readers=4$"
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkParallel/cycle/hotspot/pods=96$"
 )
+
+if [ -n "$EXTRA_SELECTION" ]; then
+  extra_count=0
+  for entry in $EXTRA_SELECTION; do
+    case "$entry" in *"|"*) ;; *) echo "bad EXTRA_SELECTION entry: $entry" >&2; exit 2;; esac
+    extra_count=$((extra_count + 1))
+    dup=0
+    for core in "${SELECTION[@]}"; do
+      [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
+    done
+    if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
+  done
+  echo "extra selection: $extra_count changed-package entries (cap 3)"
+fi
 
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
@@ -207,11 +225,7 @@ fi
   echo
   echo "Rounds per side: $KEPT_ROUNDS kept ($WARMUP_ROUNDS warmup discarded), benchtime: $BENCHTIME, cpu: 1${PIN:+ (pinned to core 0)}, GOMAXPROCS=1"
   echo
-  echo "Go: $(go version 2>/dev/null || echo unknown)"
-  cpu_model=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//' || true)
-  echo "CPU: ${cpu_model:-unknown} ($(nproc 2>/dev/null || echo '?') cores, $(uname -m))"
-  echo
-  echo "Runner: CPU \`$CPU_MODEL\`, \`$GO_VERSION\`, GOMAXPROCS=$EFFECTIVE_GOMAXPROCS"
+  echo "Runner: CPU \`$CPU_MODEL\` ($(nproc 2>/dev/null || echo '?') cores, $(uname -m)), \`$GO_VERSION\`, GOMAXPROCS=$EFFECTIVE_GOMAXPROCS"
   echo
   if command -v benchstat >/dev/null 2>&1; then
     echo '```text'
@@ -255,6 +269,7 @@ if [ "$ESCAPE" = 1 ]; then
   phase escape
 fi
 
+profile_start=$SECONDS
 if [ "$PROFILE" = 1 ]; then
   profile_pass() {
     local prof_dir="$OUT_DIR/profiles"
@@ -456,8 +471,16 @@ PY
   return 0
 }
 
-if [ "$PROFILE" = 1 ]; then
+profile_elapsed=$((SECONDS - profile_start))
+if [ "$PROFILE" = 1 ] && [ "$profile_elapsed" -le "$PROFILE_BUDGET_S" ]; then
   cpu_mem_profile_pass || true
+  profile_elapsed=$((SECONDS - profile_start))
+elif [ "$PROFILE" = 1 ]; then
+  echo "profile rent guard: mutex/block pass took ${profile_elapsed}s > budget ${PROFILE_BUDGET_S}s; skipping cpu/mem pass" >&2
+fi
+if [ "$PROFILE" = 1 ]; then
+  echo "profile rent: ${profile_elapsed}s of ${PROFILE_BUDGET_S}s budget" >>"$OUT_DIR/summary.md"
+  [ "$profile_elapsed" -gt "$PROFILE_BUDGET_S" ] && echo "warning: profile passes exceeded rent budget; demote to dispatch if repeated" >&2
 fi
 
 cat "$OUT_DIR/summary.md"
