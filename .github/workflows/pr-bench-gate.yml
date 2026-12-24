@@ -248,7 +248,7 @@ jobs:
           done
 
   sockopt-census:
-    # P3-06 unlock: listener/dialer census + per-network safety + Control
+    # Socket options: listener/dialer census + per-network safety + Control
     # overhead bench. Origin-only, like the bench gate above.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04

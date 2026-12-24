@@ -28,7 +28,7 @@ import (
 	"testing"
 )
 
-// Listener/dialer census (P3-06). Every production bind/dial site must be
+// Listener/dialer census . Every production bind/dial site must be
 // classified here with its TCP_USER_TIMEOUT safety rationale. A new site, a
 // removed site, or a wired site losing sockopt.Control fails this test in
 // ordinary unit CI -- no sockets, no Linux, deterministic.
@@ -36,7 +36,7 @@ import (
 // Classes:
 //
 //	wired        Control: sockopt.Control (30s dead-peer bound)
-//	slice-target unwired today; P3-06 slice wires L2/L4/L8/L9 + D4
+//	slice-target unwired today; a follow-up wires L2/L4/L8/L9 + D4
 //	metrics      metrics/health listener; follow-up slice, low risk
 //	composed     Control already owned by another guard (SSRF); needs composition
 //	library      dialer owned by grpc-go; keepalive is the bound, not Control
