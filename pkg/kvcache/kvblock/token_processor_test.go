@@ -1197,10 +1197,19 @@ func TestTokensToKVBlockKeysAllocations(t *testing.T) {
 			require.NoError(t, err)
 
 			var callErr error
-			got := testing.AllocsPerRun(10, func() {
-				_, callErr = processor.TokensToKVBlockKeys(
-					kvblock.EmptyBlockHash, tokens, "alloc-model", nil)
-			})
+			measure := func() float64 {
+				return testing.AllocsPerRun(10, func() {
+					_, callErr = processor.TokensToKVBlockKeys(
+						kvblock.EmptyBlockHash, tokens, "alloc-model", nil)
+				})
+			}
+			// Min of 5: parallel package tests pollute AllocsPerRun.
+			got := measure()
+			for i := 0; i < 4; i++ {
+				if v := measure(); v < got {
+					got = v
+				}
+			}
 			require.NoError(t, callErr)
 			t.Logf("allocs/op: %.1f", got)
 			if got > tc.maxAllocs {
