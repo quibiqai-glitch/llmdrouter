@@ -411,7 +411,7 @@ type TrustedCallerAuthConfig struct {
 
 	// +optional
 	// MaxClockSkew bounds the allowed timestamp difference between the signing
-	// caller and the EPP. Defaults to 60s when omitted. Must be at least 1s.
+	// caller and the EPP. Defaults to 60s when omitted. Must be between 1s and 10m.
 	MaxClockSkew *metav1.Duration `json:"maxClockSkew,omitempty"`
 }
 

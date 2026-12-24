@@ -96,6 +96,10 @@ func validateTrustedCallerAuth(cfg *configapiv1.EndpointPickerConfig) error {
 		return fmt.Errorf("requestHandler.trustedCallerAuth.maxClockSkew must be at least %s, got %s",
 			reqcommon.MinTrustedCallerAuthMaxSkew, auth.MaxClockSkew.Duration)
 	}
+	if auth.MaxClockSkew != nil && auth.MaxClockSkew.Duration > reqcommon.MaxTrustedCallerAuthMaxSkew {
+		return fmt.Errorf("requestHandler.trustedCallerAuth.maxClockSkew must be at most %s, got %s",
+			reqcommon.MaxTrustedCallerAuthMaxSkew, auth.MaxClockSkew.Duration)
+	}
 	return nil
 }
 
