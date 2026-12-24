@@ -240,13 +240,13 @@ func hashCBORFNVExtras(parent uint64, tokens []uint32, extras []MMHash, salt str
 	h = fnvCBORHead(h, 4, uint64(n))
 	for _, extra := range extras {
 		var err error
-		if h, err = fnvCBORMMHash(h, extra.Hash); err != nil {
+		if h, err = fnvCBORMMHash(h, extra.Hash, "extra hash"); err != nil {
 			return 0, err
 		}
 	}
 	if salt != "" {
 		var err error
-		if h, err = fnvCBORMMHash(h, salt); err != nil {
+		if h, err = fnvCBORMMHash(h, salt, "cache salt"); err != nil {
 			return 0, err
 		}
 	}
@@ -254,10 +254,11 @@ func hashCBORFNVExtras(parent uint64, tokens []uint32, extras []MMHash, salt str
 }
 
 // fnvCBORMMHash hashes one MMHash entry, encoded as the single-entry CBOR
-// map {"Hash": value}.
-func fnvCBORMMHash(h uint64, value string) (uint64, error) {
+// map {"Hash": value}. MMHash must keep exactly that one field; adding a
+// field changes the marshaled encoding and requires updating this streamer.
+func fnvCBORMMHash(h uint64, value, name string) (uint64, error) {
 	if !utf8.ValidString(value) {
-		return 0, fmt.Errorf("extra hash is not valid UTF-8")
+		return 0, fmt.Errorf("%s is not valid UTF-8", name)
 	}
 	h = fnvByte(h, 0xa1) // map of 1
 	h = fnvCBORHead(h, 3, 4)

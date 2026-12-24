@@ -20,6 +20,7 @@ import (
 	"hash/fnv"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -117,6 +118,15 @@ func TestHashCBORFNVExtrasMatchesMarshaledHash(t *testing.T) {
 	}
 }
 
+// The streaming hasher encodes MMHash as the single-entry map
+// {"Hash": value}; a new field must update fnvCBORMMHash in the same change.
+func TestMMHashShapeMatchesStreamingEncoder(t *testing.T) {
+	typ := reflect.TypeOf(MMHash{})
+	require.Equal(t, 1, typ.NumField())
+	require.Equal(t, "Hash", typ.Field(0).Name)
+	require.Equal(t, reflect.String, typ.Field(0).Type.Kind())
+}
+
 // Invalid UTF-8 in the model name, an extra hash, or the cache salt is an
 // error, never a silently hashed key.
 func TestInvalidUTF8Rejected(t *testing.T) {
@@ -135,7 +145,7 @@ func TestInvalidUTF8Rejected(t *testing.T) {
 
 	keys, err = processor.TokensToKVBlockKeys(EmptyBlockHash, tokens, "model",
 		[]*BlockExtraFeatures{nil, {CacheSalt: "\xff"}})
-	require.ErrorContains(t, err, "extra hash is not valid UTF-8")
+	require.ErrorContains(t, err, "cache salt is not valid UTF-8")
 	require.Nil(t, keys)
 }
 
