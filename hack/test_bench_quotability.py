@@ -6,7 +6,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#   http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -42,7 +42,7 @@ class QuotabilityTest(unittest.TestCase):
             return bq.main(["prog", *paths, *extra])
 
     def test_bk42_shape_quotable_despite_high_cv(self):
-        # BK42 new arm: one 3.686ms outlier, CV >100%, median ratio ~110x.
+        # Example new arm: one 3.686ms outlier, CV >100%, median ratio ~110x.
         old = bench_text([47.0] * 20, [112000] * 20)
         aa = bench_text([46.0, 48.0] * 10, [112000] * 20)
         aa2 = bench_text([45.0, 49.0] * 10, [112000] * 20)
