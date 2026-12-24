@@ -19,6 +19,7 @@ package weightedfairshare
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,4 +123,25 @@ func BenchmarkWFSComplete1(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		complete(p, "complete-1", 0, 10, 10)
 	}
+}
+
+// Hot-path tax under contention: completions for 100 distinct flows in
+// parallel, so every publish serialises on the policy-wide gauge mutex
+// (post-patch) instead of only touching per-flow state (pre-patch).
+// Compiles pre- and post-patch like the leaves above.
+func BenchmarkWFSComplete100Parallel(b *testing.B) {
+	p := newPolicy(&testing.T{}, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
+	ids := make([]string, 100)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("complete-par-%d", i)
+		complete(p, ids[i], 0, 10, 10)
+	}
+	var next atomic.Int64
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		id := ids[int(next.Add(1))%len(ids)]
+		for pb.Next() {
+			complete(p, id, 0, 10, 10)
+		}
+	})
 }
