@@ -227,7 +227,9 @@ func TestDialTLSContextNilConfig(t *testing.T) {
 // enforced while doing nothing.
 func TestValidateCommonRejectsSilentConfig(t *testing.T) {
 	for _, src := range []Source{
-		{SystemRoots: true, MinVersion: tls.VersionTLS13, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}},
+		// An insecure suite is rejected even under a TLS 1.3 floor,
+		// where the list would otherwise be inert.
+		{SystemRoots: true, MinVersion: tls.VersionTLS13, CipherSuites: []uint16{tls.TLS_RSA_WITH_RC4_128_SHA}},
 		{SystemRoots: true, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}},
 		{SystemRoots: true, AllowedURIPrefixes: []string{"spiffe://cluster.local"}},
 		{SystemRoots: true, AllowedURIPrefixes: []string{"spiffe://cluster.local/"}},
@@ -252,6 +254,10 @@ func TestValidateCommonRejectsSilentConfig(t *testing.T) {
 	for _, src := range []Source{
 		{SystemRoots: true, ServerName: "::1"},
 		{SystemRoots: true, AllowedURIPrefixes: []string{"spiffe://cluster.local/ns/llm-d/sa/"}},
+		// Existing coordinator/EPP configs set a TLS 1.3 floor and a
+		// cipher list together; the list is inert at that floor but
+		// must not fail startup.
+		{SystemRoots: true, MinVersion: tls.VersionTLS13, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}},
 	} {
 		if err := src.ValidateClient(); err != nil {
 			t.Fatalf("source %+v must pass: %v", src, err)

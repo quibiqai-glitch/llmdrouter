@@ -249,12 +249,13 @@ func (s Source) validateCommon() error {
 	default:
 		return fmt.Errorf("tlsprofile: minVersion %#x is not TLS 1.2 or TLS 1.3", s.MinVersion)
 	}
-	if s.MinVersion == tls.VersionTLS13 && len(s.CipherSuites) > 0 {
-		// CipherSuites configures TLS 1.2 only; under a TLS 1.3
-		// floor crypto/tls silently ignores the list, so the
-		// operator's suite restriction would not exist.
-		return errors.New("tlsprofile: cipherSuites cannot be combined with a TLS 1.3 floor; suites are TLS 1.2-only and would be ignored")
-	}
+	// CipherSuites configures TLS 1.2 only, so under a TLS 1.3 floor
+	// the list is inert. It is still accepted: existing coordinator
+	// and EPP configurations set both (the floor is what skips the
+	// HTTP/2 cipher requirement), and rejecting the combination
+	// would break those deployments at startup for a field that
+	// cannot weaken the channel. The secure-suite check below still
+	// runs, so an insecure suite is rejected at any floor.
 	seenSuites := make(map[uint16]bool, len(s.CipherSuites))
 	for _, suite := range s.CipherSuites {
 		if seenSuites[suite] {

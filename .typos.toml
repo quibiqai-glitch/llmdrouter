@@ -3,6 +3,8 @@ k8s = "k8s"
 KServe = "KServe"
 vLLM = "vLLM"
 IST = "IST"
+# EDE is part of the crypto/tls cipher name TLS_RSA_WITH_3DES_EDE_CBC_SHA
+EDE = "EDE"
 # American English (Go stdlib uses Unmarshal)
 unmarshaling = "unmarshaling"
 # image_grid_thw is a vLLM/CUDA tensor shape parameter
