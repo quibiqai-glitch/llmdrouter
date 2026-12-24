@@ -27,15 +27,16 @@ LINE = re.compile(
 def parse(path):
     data = defaultdict(list)
     alloc_bad = []
-    for line in open(path):
-        m = LINE.match(line.strip())
-        if not m:
-            continue
-        bench, size, width, ns, _b, allocs = m.groups()
-        if int(allocs) > 0:
-            alloc_bad.append(line.strip())
-        if int(size) >= 512:  # slope fit: exclude loop-entry-dominated sizes
-            data[(bench, int(width))].append((int(size), float(ns)))
+    with open(path) as fh:
+        for line in fh:
+            m = LINE.match(line.strip())
+            if not m:
+                continue
+            bench, size, width, ns, _b, allocs = m.groups()
+            if int(allocs) > 0:
+                alloc_bad.append(line.strip())
+            if int(size) >= 512:  # slope fit: exclude loop-entry-dominated sizes
+                data[(bench, int(width))].append((int(size), float(ns)))
     return data, alloc_bad
 
 

@@ -18,7 +18,7 @@ package protoscan
 
 // P6-07 bench v2 (2026-12-24). Primary BenchmarkCountVarints leaves are
 // unchanged (16 regimes, same names) so benchstat shape matches CI v1
-// (sha256 51caf35e...); v2 fixes the per-iteration global sink store
+// v2 fixes the per-iteration global sink store
 // (local accumulate, one store), asserts the expected count before
 // timing (a wrong-count mutant can no longer bench "fast"), and adds
 // BenchmarkP607Extra (small/unaligned/design-point regimes, not matched

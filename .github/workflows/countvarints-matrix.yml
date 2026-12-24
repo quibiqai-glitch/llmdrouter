@@ -1,0 +1,49 @@
+name: CountVarints Matrix
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Fuzz seconds per architecture
+        default: '600'
+  pull_request:
+    paths:
+      - 'pkg/common/grpc/protoscan/**'
+      - 'hack/bench_slope.py'
+      - '.github/workflows/countvarints-matrix.yml'
+permissions:
+  contents: read
+concurrency:
+  group: countvarints-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  matrix:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Oracle tests
+        run: go test ./pkg/common/grpc/protoscan/ -run 'TestCountVarints' -count=1
+      - name: Benchmark matrix
+        run: |
+          go test ./pkg/common/grpc/protoscan/ -run '^$' -bench 'BenchmarkCountVarints|BenchmarkP607Extra' -benchmem -count=10 | tee bench.txt
+          python3 hack/bench_slope.py bench.txt
+      - name: Fuzz
+        if: github.event_name == 'workflow_dispatch'
+        run: go test ./pkg/common/grpc/protoscan/ -run '^$' -fuzz FuzzCountVarintsP607 -fuzztime ${{ inputs.fuzz_seconds }}s
+      - uses: actions/upload-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        if: always()
+        with:
+          name: countvarints-${{ matrix.runner }}
+          path: bench.txt
+          retention-days: 14
