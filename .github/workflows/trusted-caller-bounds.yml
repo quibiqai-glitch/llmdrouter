@@ -1,8 +1,7 @@
 name: Trusted Caller Bounds
 
-# Unlocks the trusted-caller checks (loader PASS, fuzz campaign, benchstat) on a
-# quiet hosted runner instead of the contended local fleet. Allocs gate exact;
-# sec/op is reported only. Origin-only: never runs on upstream.
+# Trusted-caller bounds checks on a hosted runner. Allocation counts gate
+# exactly; sec/op is reported with benchstat and does not gate.
 
 on:
   pull_request:
@@ -24,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: perf-153-${{ github.head_ref || github.ref }}
+  group: trusted-caller-bounds-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -38,7 +37,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Loader bounds test (owed gate G-loader)
+      - name: Loader bounds test
         run: go test -p=1 -count=1 -run '^TestValidateTrustedCallerAuth_MaxSkewCap$' -v ./pkg/epp/config/loader/
       - name: Loader package tests
         run: go test -p=1 -count=1 ./pkg/epp/config/loader/
@@ -74,13 +73,15 @@ jobs:
       - name: Fuzz seed corpus
         run: go test -count=1 -run 'FuzzTrustedCallerVerifyDifferential|FuzzNewTrustedCallerAuthBounds' -v ./pkg/common/request/
       - name: Differential fuzz campaign
-        run: go test -run '^$' -fuzz 'FuzzTrustedCallerVerifyDifferential' -fuzztime=${{ inputs.fuzz_seconds || '120' }}s ./pkg/common/request/
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '120' }}
+        run: go test -run '^$' -fuzz 'FuzzTrustedCallerVerifyDifferential' -fuzztime="${FUZZ_SECONDS}s" ./pkg/common/request/
       - name: Bounds fuzz campaign
         run: go test -run '^$' -fuzz 'FuzzNewTrustedCallerAuthBounds' -fuzztime=60s ./pkg/common/request/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with:
-          name: perf-153-fuzz-crash
+          name: trusted-caller-fuzz-crash
           path: pkg/common/request/testdata/fuzz/
           retention-days: 14
 
@@ -102,23 +103,55 @@ jobs:
           go-version-file: pr/go.mod
           cache-dependency-path: pr/go.sum
       - name: Install benchstat (pinned)
-        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20251216170134-03b7a5c2e9a1 || go install golang.org/x/perf/cmd/benchstat@latest
-      - name: Interleaved bench, alloc identity gate, benchstat report
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20251216170134-03b7a5c2e9a1
+      - name: Interleaved before/after bench and allocation gate
         run: |
+          set -euo pipefail
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"
+          # Identical harness on both sides: the benchmark file uses only
+          # the public constructor and SignAt/VerifyAt, so it compiles
+          # unchanged on the base revision.
+          cp pr/pkg/common/request/trusted_caller_verify_bench_test.go \
+            base/pkg/common/request/trusted_caller_verify_bench_test.go
           for side in base pr; do
-            (cd $side && go test -run '^$' -bench 'BenchmarkTrustedCallerAuthVerify' \
-              -benchmem -count=20 -benchtime=1s ./pkg/common/request/) > $side.txt || true
+            (cd "$side" && go test -c -o "../$side.test" ./pkg/common/request/)
           done
-          benchstat base.txt pr.txt | tee benchstat.txt >> "$GITHUB_STEP_SUMMARY" || true
-          # Exact alloc gate on PR side: keys=8 must be 44 allocs/op, 4032 B/op.
-          grep -E 'keys=8' pr.txt | tee alloc-gate.txt
-          awk '/keys=8/ { for (i=1;i<=NF;i++) { if ($i=="allocs/op") a=$(i-1); if ($i=="B/op") b=$(i-1) } if (a!=44 || b!=4032) { print "ALLOC GATE FAIL allocs="a" B="b; bad=1 } } END { exit bad }' pr.txt
+          : > base.txt
+          : > pr.txt
+          # 10 rounds, order alternates AB/BA so runner drift hits both
+          # sides. Exact command per round:
+          #   ./<side>.test -test.run '^$' \
+          #     -test.bench 'BenchmarkTrustedCallerAuthVerify' \
+          #     -test.benchmem -test.count 1 -test.benchtime 200ms -test.cpu 1
+          for round in $(seq 1 10); do
+            if [ $((round % 2)) -eq 1 ]; then order="base pr"; else order="pr base"; fi
+            for side in $order; do
+              GOMAXPROCS=1 "./$side.test" -test.run '^$' \
+                -test.bench 'BenchmarkTrustedCallerAuthVerify' \
+                -test.benchmem -test.count 1 -test.benchtime 200ms -test.cpu 1 \
+                >> "$side.txt"
+            done
+          done
+          for side in base pr; do
+            lines=$(grep -c '^BenchmarkTrustedCallerAuthVerify/' "$side.txt")
+            echo "$side benchmark lines: $lines (want 50 = 5 cells x 10 rounds)"
+            test "$lines" -eq 50
+          done
+          {
+            echo '## Trusted caller verify: base vs this PR'
+            echo "Command: -test.bench BenchmarkTrustedCallerAuthVerify -test.benchmem -test.count 1 -test.benchtime 200ms -test.cpu 1, 10 interleaved rounds per side, identical harness file copied onto base."
+            benchstat base.txt pr.txt
+          } | tee benchstat.txt >> "$GITHUB_STEP_SUMMARY"
+          # Exact allocation gate: every keys=8 line on the PR side must be
+          # 44 allocs/op and 4032 B/op, for first, last and no match alike
+          # (constant work, no early-exit slot leak). 30 lines expected.
+          grep -E 'keys=8' pr.txt > alloc-gate.txt
+          awk '/keys=8/ { n++; for (i=1;i<=NF;i++) { if ($i=="allocs/op") a=$(i-1); if ($i=="B/op") b=$(i-1) } if (a!=44 || b!=4032) { print "ALLOC GATE FAIL allocs="a" B="b; bad=1 } } END { print "keys=8 lines: " n " (want 30)"; if (n!=30) bad=1; exit bad }' pr.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
-          name: perf-153-benchstat
+          name: trusted-caller-benchstat
           path: |
             base.txt
             pr.txt
@@ -137,6 +170,6 @@ jobs:
           hack/trusted_caller_census.sh | tee census.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: perf-153-census
+          name: trusted-caller-census
           path: census.txt
           retention-days: 14
