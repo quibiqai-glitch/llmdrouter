@@ -31,7 +31,21 @@ import (
 // hold NaN or Inf values. The picker weight case guards the documented
 // contract that Weight applies only to scorers.
 func TestInstantiateScorerWeights(t *testing.T) {
-	const text = "apiVersion: llm-d.ai/v1\nkind: EndpointPickerConfig\nplugins:\n- name: scorer-a\n  type: test-scorer\n- name: scorer-b\n  type: test-scorer\n- type: max-score-picker\nschedulingProfiles:\n- name: default\n  plugins:\n  - pluginRef: scorer-a\n  - pluginRef: scorer-b\n  - pluginRef: max-score-picker\n"
+	const text = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: scorer-a
+  type: test-scorer
+- name: scorer-b
+  type: test-scorer
+- type: max-score-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: scorer-a
+  - pluginRef: scorer-b
+  - pluginRef: max-score-picker
+`
 
 	for _, tc := range []struct {
 		name         string
@@ -49,23 +63,20 @@ func TestInstantiateScorerWeights(t *testing.T) {
 		{name: "inf_poisons_total", scorerA: ptr.To(math.Inf(1)), scorerB: ptr.To(1.0), wantErr: "weight must be finite and non-negative"},
 		{name: "neg_inf_poisons_total", scorerA: ptr.To(math.Inf(-1)), scorerB: ptr.To(1.0), wantErr: "weight must be finite and non-negative"},
 		{name: "all_zero_scorers", scorerA: ptr.To(0.0), scorerB: ptr.To(0.0), wantErr: "all scorer weights are zero"},
+		{name: "huge_finite_single", scorerA: ptr.To(1e308), scorerB: ptr.To(0.0)},
+		{name: "huge_finite_weights_overflow_total", scorerA: ptr.To(1e308), scorerB: ptr.To(1e308), wantErr: "scorer weights sum must be finite"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			registerTestPlugins(t)
 			logger := logging.NewTestLogger()
 			rawConfig, _, err := LoadRawConfig([]byte(text), logger)
 			require.NoError(t, err)
-			for i := range rawConfig.SchedulingProfiles[0].Plugins {
-				plugin := &rawConfig.SchedulingProfiles[0].Plugins[i]
-				switch plugin.PluginRef {
-				case "scorer-a":
-					plugin.Weight = tc.scorerA
-				case "scorer-b":
-					plugin.Weight = tc.scorerB
-				case "max-score-picker":
-					plugin.Weight = tc.pickerWeight
-				}
-			}
+			// Profile plugin order matches the text above: scorer-a,
+			// scorer-b, picker.
+			plugins := rawConfig.SchedulingProfiles[0].Plugins
+			plugins[0].Weight = tc.scorerA
+			plugins[1].Weight = tc.scorerB
+			plugins[2].Weight = tc.pickerWeight
 			_, err = InstantiateAndConfigure(rawConfig, testutils.NewTestHandle(t.Context()), logger)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
@@ -74,4 +85,24 @@ func TestInstantiateScorerWeights(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A profile with no scorers has no weights to validate; the all-zero
+// rejection applies only when scorers are present.
+func TestInstantiatePickerOnlyProfile(t *testing.T) {
+	const text = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: max-score-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: max-score-picker
+`
+	registerTestPlugins(t)
+	logger := logging.NewTestLogger()
+	rawConfig, _, err := LoadRawConfig([]byte(text), logger)
+	require.NoError(t, err)
+	_, err = InstantiateAndConfigure(rawConfig, testutils.NewTestHandle(t.Context()), logger)
+	require.NoError(t, err)
 }

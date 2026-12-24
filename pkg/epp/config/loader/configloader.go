@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -396,7 +397,8 @@ func buildSchedulerConfig(
 
 		// The reload path skips validateSchedulingProfiles, so duplicates are rejected here.
 		seen := sets.New[string]()
-		scorerCount, positiveScorers := 0, 0
+		hasScorer, hasPositiveScorer := false, false
+		var totalWeight float64
 		for _, pluginRef := range cfgProfile.Plugins {
 			if seen.Has(pluginRef.PluginRef) {
 				return nil, fmt.Errorf("schedulingProfiles[%s] lists plugin '%s' more than once",
@@ -417,13 +419,15 @@ func buildSchedulerConfig(
 				if pluginRef.Weight != nil {
 					weight = *pluginRef.Weight
 				}
-				if err := validateScorerWeight(weight); err != nil {
-					return nil, fmt.Errorf("schedulingProfiles[%s].plugins[%s]: %w", cfgProfile.Name, pluginRef.PluginRef, err)
+				// Zero disables one scorer; negative inverts it and
+				// NaN or Inf poisons every total score.
+				if math.IsNaN(weight) || math.IsInf(weight, 0) || weight < 0 {
+					return nil, fmt.Errorf("schedulingProfiles[%s].plugins[%s]: weight must be finite and non-negative, got %v",
+						cfgProfile.Name, pluginRef.PluginRef, weight)
 				}
-				scorerCount++
-				if weight > 0 {
-					positiveScorers++
-				}
+				hasScorer = true
+				hasPositiveScorer = hasPositiveScorer || weight > 0
+				totalWeight += weight
 				plugin = scheduling.NewWeightedScorer(scorer, weight)
 			}
 
@@ -431,8 +435,14 @@ func buildSchedulerConfig(
 				return nil, fmt.Errorf("failed to add plugin '%s' to profile '%s': %w", pluginRef.PluginRef, cfgProfile.Name, err)
 			}
 		}
-		if scorerCount > 0 && positiveScorers == 0 {
+		if hasScorer && !hasPositiveScorer {
 			return nil, fmt.Errorf("schedulingProfiles[%s]: all scorer weights are zero", cfgProfile.Name)
+		}
+		// Scores are clamped to [0, 1], so a finite weight sum bounds
+		// every total score. An infinite sum lets totals overflow to
+		// +Inf, where distinct endpoints tie.
+		if math.IsInf(totalWeight, 0) {
+			return nil, fmt.Errorf("schedulingProfiles[%s]: scorer weights sum must be finite", cfgProfile.Name)
 		}
 		profiles[cfgProfile.Name] = fwProfile
 	}
