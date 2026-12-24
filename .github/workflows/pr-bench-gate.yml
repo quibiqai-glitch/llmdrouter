@@ -45,18 +45,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
           path: pr
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.base_ref || github.event.pull_request.base.sha }}
           path: base
+          persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: pr/go.mod
           cache-dependency-path: |
@@ -65,7 +67,6 @@ jobs:
 
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
-
       # Log-only until selections are proven on real PRs: the gate
       # below keeps its fixed core selection either way.
       - name: Benchmark package selection (log-only)
@@ -80,17 +81,18 @@ jobs:
 
       - name: Interleaved base/PR benchmarks
         env:
-          ROUNDS: ${{ inputs.rounds || '10' }}
+          ROUNDS: ${{ inputs.rounds || '11' }}
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
         run: |
-          export PATH="$PATH:$(go env GOPATH)/bin"
+          GOPATH_BIN="$(go env GOPATH)/bin"
+          export PATH="$PATH:$GOPATH_BIN"
           pr/hack/bench-gate.sh base pr bench-out
 
       - name: Publish summary
         if: ${{ !cancelled() }}
         run: cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
           name: bench-gate-${{ github.event.pull_request.number || github.run_id }}
