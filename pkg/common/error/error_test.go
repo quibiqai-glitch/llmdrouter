@@ -164,12 +164,12 @@ func TestCanonicalCode(t *testing.T) {
 			want: Unknown,
 		},
 		{
-			name: "Error type with empty code",
+			name: "Error type with empty code reads Unknown",
 			err: Error{
 				Code: "",
 				Msg:  "no code provided",
 			},
-			want: "",
+			want: Unknown,
 		},
 		{
 			name: "Non-Error type",
@@ -306,9 +306,12 @@ func TestFormatError(t *testing.T) {
 }
 
 func TestFormatError_UnrecognizedCode(t *testing.T) {
-	_, err := FormatError(errors.New("unknown problem"), reqcommon.APITypeCompletions, "")
-	if !errors.Is(err, ErrNoHTTPStatus) {
-		t.Errorf("error = %v, want ErrNoHTTPStatus", err)
+	got, err := FormatError(errors.New("unknown problem"), reqcommon.APITypeCompletions, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.StatusCode != http.StatusInternalServerError {
+		t.Errorf("StatusCode = %d, want 500", got.StatusCode)
 	}
 }
 

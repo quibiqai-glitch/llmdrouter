@@ -17,7 +17,7 @@ limitations under the License.
 package envoy
 
 import (
-	"errors"
+	"strings"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -31,21 +31,15 @@ import (
 
 // BuildErrResponse maps an error to an Envoy ImmediateResponse with the appropriate
 // HTTP status code and a JSON body in the error envelope of apiType, with
-// requestID appended to the message. If the error code is not recognized, it
-// returns a gRPC error instead of an ImmediateResponse.
+// requestID appended to the message. Every error gets an ImmediateResponse:
+// returning a gRPC stream error for a reachable processor would make Envoy
+// failure_mode_allow treat it as unreachable and fail open.
 func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*extProcPb.ProcessingResponse, error) {
-	// The headers are serialized below and not kept, so the error is formatted
-	// without them and FormatError does not copy the map.
-	var headers map[string]string
-	toFormat := err
-	if e, ok := err.(errcommon.Error); ok {
-		headers, e.Headers = e.Headers, nil
-		toFormat = e
-	}
-	formatted, formatErr := errcommon.FormatError(toFormat, apiType, requestID)
-	if errors.Is(formatErr, errcommon.ErrNoHTTPStatus) {
-		return nil, status.Errorf(status.Code(err), "failed to handle request: %v", err)
-	}
+	// FormatError decides which headers may reach the client (sanitized
+	// codes keep none, invalid headers are dropped). Its Headers are the
+	// only source here: re-reading them from the error would re-attach
+	// exactly what sanitization stripped.
+	formatted, formatErr := errcommon.FormatError(err, apiType, requestID)
 	if formatErr != nil {
 		return nil, status.Error(codes.Internal, formatErr.Error())
 	}
@@ -53,7 +47,14 @@ func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*
 	contentType := &configPb.HeaderValueOption{
 		Header: &configPb.HeaderValue{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.ContentTypeJSON)},
 	}
-	setHeaders := append([]*configPb.HeaderValueOption{contentType}, GenerateHeadersMutation(headers)...)
+	// The body is always JSON, so an error header cannot restate the
+	// content type under any casing; Envoy would see it twice.
+	for key := range formatted.Headers {
+		if strings.EqualFold(key, reqcommon.HeaderContentType) {
+			delete(formatted.Headers, key)
+		}
+	}
+	setHeaders := append([]*configPb.HeaderValueOption{contentType}, GenerateHeadersMutation(formatted.Headers)...)
 
 	// Envoy applies the gRPC status only to a gRPC request.
 	var grpcStatus *extProcPb.GrpcStatus

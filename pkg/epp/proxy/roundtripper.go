@@ -469,8 +469,8 @@ func (c *call) attach(out *http.Request, data []byte) *uploadBody {
 	return up
 }
 
-// fail answers an engine or adapter error. A cancelled request or an error
-// with no HTTP status returns an error instead.
+// fail answers an engine or adapter error. A cancelled request returns an
+// error instead.
 func (c *call) fail(err error) (*http.Response, error) {
 	if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
 		return nil, c.timeoutError()

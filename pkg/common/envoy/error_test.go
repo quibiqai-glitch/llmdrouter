@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -40,7 +41,6 @@ func TestBuildErrResponse(t *testing.T) {
 		wantHTTPStatus envoyTypePb.StatusCode
 		wantGRPCStatus *extProcPb.GrpcStatus
 		wantBody       string
-		wantGRPCErr    bool
 		wantHeaders    map[string]string
 	}{
 		{
@@ -177,9 +177,11 @@ func TestBuildErrResponse(t *testing.T) {
 			wantBody:       `{"type":"error","error":{"type":"overloaded_error","message":"failed to find endpoint candidates for serving the request (request_id: req-2)"}}`,
 		},
 		{
-			name:        "plain error returns gRPC error",
-			err:         errors.New("unknown problem"),
-			wantGRPCErr: true,
+			name:           "plain error returns 500 ImmediateResponse",
+			err:            errors.New("unknown problem"),
+			wantHTTPStatus: envoyTypePb.StatusCode_InternalServerError,
+			wantGRPCStatus: &extProcPb.GrpcStatus{Status: uint32(codes.Internal)},
+			wantBody:       `{"error":{"message":"internal error","type":"server_error","code":500}}`,
 		},
 		{
 			name:           "headers follow content-type",
@@ -194,16 +196,6 @@ func TestBuildErrResponse(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			resp, err := BuildErrResponse(tt.err, tt.apiType, tt.requestID)
-
-			if tt.wantGRPCErr {
-				if err == nil {
-					t.Fatal("expected gRPC error, got nil")
-				}
-				if resp != nil {
-					t.Errorf("expected nil response on gRPC error, got %v", resp)
-				}
-				return
-			}
 
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -319,6 +311,42 @@ func BenchmarkBuildErrResponse(b *testing.B) {
 				if _, err := BuildErrResponse(bm.err, reqcommon.APITypeCompletions, "req-1"); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+// Sanitization must hold on the wire path, not only in FormatError:
+// BuildErrResponse must not re-attach headers FormatError stripped.
+func TestBuildErrResponse_SanitizedCodesDropHeaders(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "unknown", err: errcommon.Error{Code: errcommon.Unknown, Msg: "secret", Headers: map[string]string{"x-debug": "secret"}}},
+		{name: "model_server", err: errcommon.Error{Code: errcommon.ModelServerError, Msg: "secret", Headers: map[string]string{"x-debug": "secret"}}},
+		{name: "unrecognized", err: errcommon.Error{Code: "Nope", Msg: "secret", Headers: map[string]string{"x-debug": "secret"}}},
+		{name: "joined_unknown_first", err: errors.Join(errcommon.Error{Code: errcommon.Unknown, Msg: "secret", Headers: map[string]string{"x-debug": "secret"}}, errcommon.Error{Code: errcommon.BadRequest, Msg: "bad"})},
+		{name: "content_type_collision", err: errcommon.Error{Code: errcommon.BadRequest, Msg: "bad", Headers: map[string]string{"Content-Type": "text/html", errcommon.RetryAfterHeaderKey: "5"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, err := BuildErrResponse(tt.err, reqcommon.APITypeCompletions, "req-1")
+			if err != nil {
+				t.Fatalf("BuildErrResponse: %v", err)
+			}
+			seen := map[string]string{}
+			for _, h := range resp.GetImmediateResponse().GetHeaders().GetSetHeaders() {
+				key := strings.ToLower(h.GetHeader().GetKey())
+				if _, dup := seen[key]; dup {
+					t.Errorf("duplicate header %q in reply", key)
+				}
+				seen[key] = string(h.GetHeader().GetRawValue())
+			}
+			if v, ok := seen["x-debug"]; ok {
+				t.Errorf("sanitized header leaked: x-debug=%q", v)
+			}
+			if seen[reqcommon.HeaderContentType] != reqcommon.ContentTypeJSON {
+				t.Errorf("content-type = %q, want %q (all headers %v)", seen[reqcommon.HeaderContentType], reqcommon.ContentTypeJSON, seen)
 			}
 		})
 	}
