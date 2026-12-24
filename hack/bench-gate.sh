@@ -108,6 +108,7 @@ if [ -n "$EXTRA_SELECTION" ]; then
     for core in "${SELECTION[@]}"; do
       [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
     done
+    if [ ! -d "$1/${entry%%|*}" ]; then echo "skip extra $entry: package absent on base (new package)"; continue; fi
     if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
   done
   echo "extra selection: $extra_count changed-package entries (cap 3)"
