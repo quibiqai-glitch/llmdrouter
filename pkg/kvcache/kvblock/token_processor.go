@@ -17,17 +17,15 @@ limitations under the License.
 package kvblock
 
 import (
-	"context"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"math"
 	"slices"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/cespare/xxhash/v2"
-	"github.com/fxamacker/cbor/v2"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // defaultBlockSize is the default number of tokens per block.
@@ -111,7 +109,6 @@ type TokenProcessor interface {
 // It mimics the chunkedTokenDatabase in the Python code.
 type chunkedTokenDatabase struct {
 	TokenProcessorConfig
-	encoder cbor.EncMode // cached CBOR encoder for interoperable encoding
 }
 
 var _ TokenProcessor = &chunkedTokenDatabase{}
@@ -161,49 +158,23 @@ func NewChunkedTokenDatabase(config *TokenProcessorConfig) (TokenProcessor, erro
 		}
 	}
 
-	encoder, err := cbor.CanonicalEncOptions().EncMode()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create CBOR encoder: %w", err)
-	}
-
-	return &chunkedTokenDatabase{
-		TokenProcessorConfig: cfg,
-		encoder:              encoder,
-	}, nil
+	return &chunkedTokenDatabase{TokenProcessorConfig: cfg}, nil
 }
 
 // getInitHash returns the initial hash for the given model name.
-func (db *chunkedTokenDatabase) getInitHash(modelName string, digest *xxhash.Digest) uint64 {
+func (db *chunkedTokenDatabase) getInitHash(modelName string, digest *xxhash.Digest) (uint64, error) {
 	if digest != nil {
 		// The model name occupies the extra-string position, mirroring the
 		// CBOR chain where it is passed as the extra of the seed hash.
-		return hashXXH64(digest, db.initHash, nil, []MMHash{{Hash: modelName}})
+		return hashXXH64(digest, db.initHash, nil, []MMHash{{Hash: modelName}}), nil
 	}
-	return db.hash(db.initHash, nil, modelName)
-}
-
-// hash computes the uint64 FNV-64a hash of the given parent, tokens,
-// and extra keys.
-//
-// The hash is computed using FNV-64a over the CBOR canonical encoding of
-// [parent, tokens, extra], ensuring deterministic results across runs and
-// compatibility with vLLM's prefix caching algorithm.
-//
-// The extra parameter enables cache differentiation for LoRA adapters and
-// multi-modal content. Supported types: nil, int, string, map[string]interface{}.
-// Must be CBOR-serializable.
-func (db *chunkedTokenDatabase) hash(parent uint64, tokens []uint32, extra interface{}) uint64 {
-	payload := []interface{}{parent, tokens, extra}
-
-	b, err := db.encoder.Marshal(payload)
-	if err != nil {
-		log.FromContext(context.Background()).Error(err, "failed to marshal payload to CBOR")
-		return 0
+	if !utf8.ValidString(modelName) {
+		// CBOR text items must be valid UTF-8. Hashing the raw bytes would
+		// produce keys no conforming encoder can reproduce, so reject the
+		// name instead of silently diverging from other implementations.
+		return 0, fmt.Errorf("model name is not valid UTF-8")
 	}
-
-	h := fnv.New64a()
-	_, _ = h.Write(b)
-	return h.Sum64()
+	return hashCBORFNVInit(db.initHash, modelName), nil
 }
 
 // FNV-64a parameters, as in hash/fnv.
@@ -227,6 +198,77 @@ func hashCBORFNVBlock(parent uint64, tokens []uint32) uint64 {
 		}
 	}
 	return fnvByte(h, 0xf6) // null
+}
+
+// hashCBORFNVInit returns hash(parent, nil, modelName) for a valid UTF-8
+// model name, feeding the canonical CBOR encoding of [parent, null, model]
+// to FNV-64a byte by byte instead of marshaling it.
+func hashCBORFNVInit(parent uint64, modelName string) uint64 {
+	h := fnvByte(fnv64Offset, 0x83) // array of 3
+	h = fnvCBORHead(h, 0, parent)
+	h = fnvByte(h, 0xf6) // null tokens
+	h = fnvCBORHead(h, 3, uint64(len(modelName)))
+	for i := 0; i < len(modelName); i++ {
+		h = fnvByte(h, modelName[i])
+	}
+	return h
+}
+
+// hashCBORFNVExtras returns the FNV-64a hash of the canonical CBOR encoding
+// of [parent, tokens, extras], where extras is the MMHash list with the cache
+// salt appended as a final entry when salt is non-empty. A nil extras list
+// with no salt encodes as null; a non-nil empty list encodes as an empty
+// array. Extra strings must be valid UTF-8, as CBOR text requires.
+func hashCBORFNVExtras(parent uint64, tokens []uint32, extras []MMHash, salt string) (uint64, error) {
+	h := fnvByte(fnv64Offset, 0x83) // array of 3
+	h = fnvCBORHead(h, 0, parent)
+	if tokens == nil {
+		h = fnvByte(h, 0xf6) // a nil slice encodes as null
+	} else {
+		h = fnvCBORHead(h, 4, uint64(len(tokens)))
+		for _, t := range tokens {
+			h = fnvCBORHead(h, 0, uint64(t))
+		}
+	}
+	if extras == nil && salt == "" {
+		return fnvByte(h, 0xf6), nil // null
+	}
+	n := len(extras)
+	if salt != "" {
+		n++
+	}
+	h = fnvCBORHead(h, 4, uint64(n))
+	for _, extra := range extras {
+		var err error
+		if h, err = fnvCBORMMHash(h, extra.Hash); err != nil {
+			return 0, err
+		}
+	}
+	if salt != "" {
+		var err error
+		if h, err = fnvCBORMMHash(h, salt); err != nil {
+			return 0, err
+		}
+	}
+	return h, nil
+}
+
+// fnvCBORMMHash hashes one MMHash entry, encoded as the single-entry CBOR
+// map {"Hash": value}.
+func fnvCBORMMHash(h uint64, value string) (uint64, error) {
+	if !utf8.ValidString(value) {
+		return 0, fmt.Errorf("extra hash is not valid UTF-8")
+	}
+	h = fnvByte(h, 0xa1) // map of 1
+	h = fnvCBORHead(h, 3, 4)
+	for i := 0; i < len("Hash"); i++ {
+		h = fnvByte(h, "Hash"[i])
+	}
+	h = fnvCBORHead(h, 3, uint64(len(value)))
+	for i := 0; i < len(value); i++ {
+		h = fnvByte(h, value[i])
+	}
+	return h, nil
 }
 
 func fnvByte(h uint64, b byte) uint64 {
@@ -296,7 +338,7 @@ func hashXXH64(h *xxhash.Digest, parent uint64, tokens []uint32, extras []MMHash
 func (db *chunkedTokenDatabase) prefixHashes(
 	parentHash uint64, tokens []uint32, numChunks, chunkLen, stride int,
 	extraFeatures []*BlockExtraFeatures, digest *xxhash.Digest,
-) []BlockHash {
+) ([]BlockHash, error) {
 	prefix := parentHash
 	hashes := make([]BlockHash, numChunks)
 	for i := 0; i < numChunks; i++ {
@@ -305,25 +347,30 @@ func (db *chunkedTokenDatabase) prefixHashes(
 			chunk = tokens[i*stride : i*stride+chunkLen]
 		}
 		var extras []MMHash
+		var salt string
 		if extraFeatures != nil {
 			if f := extraFeatures[i]; f != nil {
 				extras = f.MMHashes
-				if f.CacheSalt != "" {
-					extras = append(slices.Clip(extras), MMHash{Hash: f.CacheSalt})
-				}
+				salt = f.CacheSalt
 			}
 		}
 		switch {
 		case digest != nil:
+			if salt != "" {
+				extras = append(slices.Clip(extras), MMHash{Hash: salt})
+			}
 			prefix = hashXXH64(digest, prefix, chunk, extras)
-		case extras == nil:
+		case extras == nil && salt == "":
 			prefix = hashCBORFNVBlock(prefix, chunk)
 		default:
-			prefix = db.hash(prefix, chunk, extras)
+			var err error
+			if prefix, err = hashCBORFNVExtras(prefix, chunk, extras, salt); err != nil {
+				return nil, err
+			}
 		}
 		hashes[i] = BlockHash(prefix)
 	}
-	return hashes
+	return hashes, nil
 }
 
 // BlockSize returns the number of tokens per block.
@@ -379,15 +426,21 @@ func (db *chunkedTokenDatabase) chunksToKVBlockKeys(
 	if parentKey != EmptyBlockHash {
 		currentParentHash = uint64(parentKey)
 	} else {
-		currentParentHash = db.getInitHash(modelName, digest)
+		var err error
+		if currentParentHash, err = db.getInitHash(modelName, digest); err != nil {
+			return nil, err
+		}
 		if bigramBlockSize > 0 {
 			// Separate bigram pages from plain blocks and other page geometries.
 			format := []*BlockExtraFeatures{{MMHashes: []MMHash{
 				{Hash: "sglang-bigram"},
 				{Hash: strconv.Itoa(bigramBlockSize)},
 			}}}
-			currentParentHash = uint64(db.prefixHashes(
-				currentParentHash, nil, 1, 0, 0, format, digest)[0])
+			seed, err := db.prefixHashes(currentParentHash, nil, 1, 0, 0, format, digest)
+			if err != nil {
+				return nil, err
+			}
+			currentParentHash = uint64(seed[0])
 		}
 	}
 
@@ -396,5 +449,5 @@ func (db *chunkedTokenDatabase) chunksToKVBlockKeys(
 			len(extraFeatures), numChunks)
 	}
 
-	return db.prefixHashes(currentParentHash, tokens, numChunks, chunkLen, stride, extraFeatures, digest), nil
+	return db.prefixHashes(currentParentHash, tokens, numChunks, chunkLen, stride, extraFeatures, digest)
 }
