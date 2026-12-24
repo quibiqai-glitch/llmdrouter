@@ -151,10 +151,10 @@ func TestCountVarints(t *testing.T) {
 	}
 	state := uint32(1)
 	for size := range 131 {
-		body := make([]byte, size)
-		for i := range body {
+		body := make([]byte, 0, size+1)
+		for range size {
 			state = state*1664525 + 1013904223
-			body[i] = byte(state >> 24)
+			body = append(body, byte(state>>24))
 		}
 		require.Equal(t, naive(body), CountVarints(body), "size=%d", size)
 		require.Equal(t, 0, CountVarints(append(body, 0x80)), "truncated size=%d", size)
