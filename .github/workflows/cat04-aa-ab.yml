@@ -70,10 +70,15 @@ jobs:
           cache-dependency-path: harness/go.sum
 
       - name: Record metadata
+        env:
+          OLD_REF: ${{ inputs.old_ref || 'main' }}
+          NEW_REF: ${{ inputs.new_ref || github.head_ref }}
+          ROUNDS_IN: ${{ inputs.rounds || '20' }}
+          BENCHTIME_IN: ${{ inputs.benchtime || '200x' }}
         run: |
           {
-            echo "old_ref=${{ inputs.old_ref || 'main' }} new_ref=${{ inputs.new_ref || github.head_ref }}"
-            echo "rounds=${{ inputs.rounds || '20' }} benchtime=${{ inputs.benchtime || '200x' }}"
+            echo "old_ref=$OLD_REF new_ref=$NEW_REF"
+            echo "rounds=$ROUNDS_IN benchtime=$BENCHTIME_IN"
             git -C old rev-parse HEAD
             git -C new rev-parse HEAD
             git -C harness rev-parse HEAD
