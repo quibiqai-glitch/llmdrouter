@@ -264,8 +264,25 @@ jobs:
           cache-dependency-path: go.sum
       - name: Census and per-network safety (race)
         run: go test -race -count=1 -v -run 'TestListenerDialerCensus|TestControlPerNetworkSafety' ./pkg/coordinator/common/sockopt/
-      - name: Control dial overhead bench (report only)
-        run: go test -run '^$' -bench BenchmarkControlDial -benchmem -count=3 ./pkg/coordinator/common/sockopt/ | tee sockopt-bench.txt
+      - name: Control dial overhead bench (before/after, count=10)
+        run: |
+          go test -run '^$' -bench BenchmarkControlDial -benchmem -count=10 -cpu=1 ./pkg/coordinator/common/sockopt/ | tee sockopt-bench.txt
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import statistics
+          rows = {}
+          for line in open("sockopt-bench.txt"):
+              p = line.split()
+              if len(p) >= 8 and p[0].startswith("Benchmark"):
+                  rows.setdefault(p[0].split("/")[1], []).append(
+                      (float(p[2]), float(p[4]), float(p[6])))
+          print("| arm | n | ns/op median | B/op median | allocs/op median |")
+          print("|---|---|---|---|---|")
+          for arm in ("without_control", "with_control"):
+              v = rows[arm]
+              print(f"| {arm} | {len(v)} | {statistics.median(x[0] for x in v):.0f} "
+                    f"| {statistics.median(x[1] for x in v):.0f} "
+                    f"| {statistics.median(x[2] for x in v):.1f} |")
+          EOF
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sockopt-bench
