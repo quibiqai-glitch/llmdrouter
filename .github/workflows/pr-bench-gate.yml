@@ -29,6 +29,11 @@ on:
         description: 'Per-benchmark benchtime'
         required: true
         default: '100ms'
+      trace:
+        description: 'Capture execution traces in the profile pass'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -83,6 +88,7 @@ jobs:
         env:
           ROUNDS: ${{ inputs.rounds || '11' }}
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
+          TRACE: ${{ inputs.trace && '1' || '0' }}
         run: |
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"
@@ -103,6 +109,9 @@ jobs:
             bench-out/index.html
             bench-out/base_escape.txt
             bench-out/pr_escape.txt
+            bench-out/profiles/*.prof
+            bench-out/profiles/*.trace
+            bench-out/profiles/*.log
           if-no-files-found: ignore
           retention-days: 14
 

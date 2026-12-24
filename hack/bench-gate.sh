@@ -39,6 +39,12 @@
 # pass fails only if a run errors or reports errors > 0, meaning
 # requests did not dispatch. A base tree without the benchmark (the PR
 # that introduces it) reports that instead of failing.
+# After the timed rounds, a PROFILE pass (default on, PROFILE=0 to skip)
+# re-runs contention benchmarks at cpu=4 with mutex/block profiling and
+# appends pprof text diffs to the summary. It is diagnostic only: every
+# command is time-bounded and failure-tolerant, and the exit status is
+# always the allocation gate status. TRACE=1 also captures execution
+# traces in the same pass; it is off by default.
 
 set -euo pipefail
 
@@ -52,6 +58,8 @@ BENCHTIME=${BENCHTIME:-100ms}
 ESCAPE=${ESCAPE:-1}
 TAIL=${TAIL:-1}
 TAIL_ROUNDS=${TAIL_ROUNDS:-5}
+PROFILE=${PROFILE:-1}
+TRACE=${TRACE:-0}
 
 # Hot-path packages with deterministic, service-free benchmarks. Sub-cases
 # are named explicitly so the gate stays in single-digit minutes; the
@@ -67,6 +75,17 @@ SELECTION=(
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit|BenchmarkProduce/disjoint/pods=96|BenchmarkProduce/hotspot/pods=96"
   "pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkApplyUnchangedRefresh|BenchmarkSetBatchUnchanged/endpoints=32|BenchmarkSendHeartbeat|BenchmarkExpireNoop/peers=8|BenchmarkRefreshAggregate/peers=8"
   "pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn/unchanged_refresh/endpoints=1000|BenchmarkSliceChurn/one_endpoint_flip/endpoints=1000"
+)
+
+# Contention benchmarks for the profile pass. These are excluded from the
+# timed gate because their allocs/op is scheduling-dependent, which is
+# exactly what makes them useful for mutex/block profiles. One named
+# sub-case each keeps the pass bounded. Same format as SELECTION; every
+# package here must also appear in SELECTION so its test binary exists.
+PROFILE_SELECTION=(
+  "pkg/epp/flowcontrol/queue|BenchmarkQueues/PriorityQueue/HighContention$|BenchmarkQueues/PriorityQueue/AddRemove$"
+  "pkg/kvcache/kvblock|BenchmarkInMemoryIndexGetRequestKeyContention/writers=4$|BenchmarkInMemoryIndexConcurrentRead/lookup/writers=4/readers=4$"
+  "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkParallel/cycle/hotspot/pods=96$"
 )
 
 mkdir -p "$OUT_DIR"
@@ -230,6 +249,58 @@ if [ "$ESCAPE" = 1 ]; then
   phase escape
 fi
 
+if [ "$PROFILE" = 1 ]; then
+  profile_pass() {
+    local prof_dir="$OUT_DIR/profiles"
+    mkdir -p "$prof_dir"
+    local entry pkg regex side base_prof pr_prof kind
+    for entry in "${PROFILE_SELECTION[@]}"; do
+      pkg=${entry%%|*}
+      regex=${entry#*|}
+      for side in base pr; do
+        echo "profiling $side $pkg"
+        local trace_args=()
+        if [ "$TRACE" = 1 ]; then
+          trace_args=(-test.trace="$prof_dir/$side-$(slug "$pkg").trace")
+        fi
+        GOMAXPROCS=4 timeout 180s "$OUT_DIR/$side-$(slug "$pkg").test" \
+          -test.run='^$' -test.bench="$regex" \
+          -test.benchtime=1s -test.cpu=4 \
+          -test.mutexprofile="$prof_dir/$side-$(slug "$pkg")-mutex.prof" \
+          -test.mutexprofilefraction=1 \
+          -test.blockprofile="$prof_dir/$side-$(slug "$pkg")-block.prof" \
+          -test.blockprofilerate=10000 \
+          "${trace_args[@]}" \
+          >"$prof_dir/$side-$(slug "$pkg").log" 2>&1 || true
+      done
+    done
+    {
+      echo
+      echo "### Mutex/block profile diffs (base -> PR, diagnostic only)"
+      echo
+      echo "Contention benchmarks at cpu=4, benchtime 1s, mutexprofilefraction=1, blockprofilerate=10000. Profiles never fail the gate."
+      for entry in "${PROFILE_SELECTION[@]}"; do
+        pkg=${entry%%|*}
+        for kind in mutex block; do
+          base_prof="$prof_dir/base-$(slug "$pkg")-$kind.prof"
+          pr_prof="$prof_dir/pr-$(slug "$pkg")-$kind.prof"
+          echo
+          echo "#### $pkg $kind"
+          echo
+          echo '```text'
+          if [ -s "$base_prof" ] && [ -s "$pr_prof" ]; then
+            timeout 60s go tool pprof -top -nodecount=15 \
+              -diff_base="$base_prof" "$pr_prof" 2>&1 | head -n 30 || true
+          else
+            echo "profile missing or empty (base: $base_prof, pr: $pr_prof)"
+          fi
+          echo '```'
+        done
+      done
+    } >>"$OUT_DIR/summary.md"
+  }
+  profile_pass || true
+fi
 if [ "$TAIL" = 1 ]; then
   {
     echo
