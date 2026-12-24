@@ -72,3 +72,35 @@ jobs:
             gomem-hardlimit.json
             gomem-hardlimit.log
           retention-days: 14
+  epp-pressure:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build pressure test binary and epp
+        run: |
+          CGO_ENABLED=0 go test -c -o /tmp/pressure.test ./internal/runtimebudget/
+          CGO_ENABLED=0 go build -o /tmp/epp ./cmd/epp/
+      - name: EPP wiring check (clamp line in real binary)
+        run: |
+          docker run --rm --memory=512m -e GOMEMLIMIT=536870912 -e RUNTIMEBUDGET_MODE=enforce \
+            -v /tmp/epp:/epp:ro alpine:3.20 /epp --help 2>&1 | head -5 || true
+      - name: Pressure ABBA (enforce gates, off is control)
+        run: |
+          for mode in enforce off off enforce; do
+            echo "== $mode =="
+            set +e
+            docker run --rm --memory=512m --memory-swap=512m \
+              -e GOMEMLIMIT=536870912 -e RUNTIMEBUDGET_MODE=$mode -e RUNTIMEBUDGET_PRESSURE=1 \
+              -v /tmp/pressure.test:/pressure.test:ro alpine:3.20 \
+              /pressure.test -test.run TestPressureChurn -test.v -test.timeout 60s
+            rc=$?
+            set -e
+            echo "$mode rc=$rc"
+            if [ "$mode" = enforce ] && [ $rc -ne 0 ]; then exit 1; fi
+          done

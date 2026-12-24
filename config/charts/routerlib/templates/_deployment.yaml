@@ -29,7 +29,9 @@ which must not include EPP_STARTUP_CONFIG_REVISION) and resources (of the contai
 {{- end }}
 {{- if and (dig "limits" "memory" "" (.resources | default dict)) (not (has "GOMEMLIMIT" $envNames)) }}
 # Without a soft limit the Go GC lets garbage grow to twice the live heap,
-# which can pass the container limit and get the EPP OOM-killed.
+# which can pass the container limit and get the EPP OOM-killed. This wires
+# 100% of the limit; the binary clamps it to 90% at startup for headroom
+# (resourceFieldRef divisor cannot express a percentage).
 - name: GOMEMLIMIT
   valueFrom:
     resourceFieldRef:
