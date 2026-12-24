@@ -226,30 +226,37 @@ func SupportsSGLangHTTPGenerate(pipelineSteps []pipeline.Step, workerProtocol st
 }
 
 // validateConnectorCoherence rejects a pipeline whose producer and consumer
-// steps resolve different KV/EC connectors. Per-step overrides are merged
-// silently today, so e.g. prefill kv-nixl with decode kv-sglang (or encode
-// ec-nixl with prefill ec-shared-storage) starts cleanly and only wastes the
-// producer's work / drops the handoff at request time. Only the kv-none
-// pairing was rejected before. Intentional asymmetric pairings, if any are
-// ever proven safe, belong in an explicit allowlist here, not in silence.
+// steps explicitly configure different KV/EC connectors. Per-step overrides
+// are merged silently today, so e.g. prefill kv-nixl with decode kv-sglang
+// (or encode ec-nixl with prefill ec-shared-storage) starts cleanly and
+// only wastes the producer's work / drops the handoff at request time.
+// Only the kv-none pairing was rejected before.
 //
-// The pipeline-level connector is a default, not a party to the handoff:
-// steps that all override it with one agreeing name are accepted (the
-// pipeline kv_connector_params then detach, as mergePipelineDefaults
-// already does). A step param present as "" or nil is not an omission: it
-// resolves to the plane default (kv/ec-shared-storage), exactly as
+// Only explicit step params are parties to the comparison. A step that
+// omits the param inherits the pipeline-level name, so an inherited name
+// differing from another step's explicit override is a deliberate detach
+// of that step, not a silent mismatch: with prefill bypassed, a decode
+// step explicitly overriding a pipeline kv-sglang to kv-shared-storage
+// is a supported shape. Two or more explicit names on one plane must all
+// agree. The pipeline-level connector is a default, not a party: steps
+// that all override it with one agreeing name are accepted (the pipeline
+// kv_connector_params then detach, as mergePipelineDefaults already
+// does). A step param present as "" or nil is explicit, not an omission:
+// it resolves to the plane default (kv/ec-shared-storage), exactly as
 // kv.Build/ec.Build treat "", and does not inherit the pipeline name.
 // The EC plane is compared only when an encode step is present: without
 // one no step registers embeddings, so a prefill/decode EC name difference
 // (including duplicate same-type EC steps) cannot drop a handoff; a
 // non-string EC param is still rejected, matching step construction.
-// With an encode step, encode, prefill and decode must all agree, because
-// decode consumes EC params whenever prefill did not run.
+// With an encode step, the explicit EC names among encode, prefill and
+// decode must all agree, because decode consumes EC params whenever
+// prefill did not run.
 //
 // Fixed slots, no maps and no mergePipelineDefaults copy: the consuming
 // step set is closed (encode/prefill/decode build connectors; no other
-// step type does), resolved names are never "", so "" marks an unseen
-// slot. This keeps validation allocation-free on the happy path.
+// step type does), explicit names are never "", so "" marks a slot with
+// no explicit party yet. This keeps validation allocation-free on the
+// happy path.
 func validateConnectorCoherence(p config.PipelineConfig) error {
 	hasEncode := false
 	for _, s := range p.Steps {
@@ -259,36 +266,40 @@ func validateConnectorCoherence(p config.PipelineConfig) error {
 	for _, s := range p.Steps {
 		switch s.Type {
 		case steps.PrefillStepName, steps.DecodeStepName:
-			name, err := resolvedConnector(s.Params, steps.ParamKVConnector, p.KVConnector, kv.DefaultKVConnectorName)
+			name, explicit, err := explicitConnector(s.Params, steps.ParamKVConnector, kv.DefaultKVConnectorName)
 			if err != nil {
 				return fmt.Errorf("%s: %w", s.Type, err)
 			}
-			slot := &kvPrefill
-			if s.Type == steps.DecodeStepName {
-				slot = &kvDecode
+			if explicit {
+				slot := &kvPrefill
+				if s.Type == steps.DecodeStepName {
+					slot = &kvDecode
+				}
+				if *slot != "" && *slot != name {
+					return fmt.Errorf("pipeline: two %q steps use different %s values %s and %s: producer and consumer must agree on the KV handoff", s.Type, steps.ParamKVConnector, *slot, name)
+				}
+				*slot = name
 			}
-			if *slot != "" && *slot != name {
-				return fmt.Errorf("pipeline: two %q steps use different %s values %s and %s: producer and consumer must agree on the KV handoff", s.Type, steps.ParamKVConnector, *slot, name)
-			}
-			*slot = name
 		}
 		switch s.Type {
 		case steps.EncodeStepName, steps.PrefillStepName, steps.DecodeStepName:
-			name, err := resolvedConnector(s.Params, steps.ParamECConnector, p.ECConnector, ec.DefaultECConnectorName)
+			name, explicit, err := explicitConnector(s.Params, steps.ParamECConnector, ec.DefaultECConnectorName)
 			if err != nil {
 				return fmt.Errorf("%s: %w", s.Type, err)
 			}
-			slot := &ecEncode
-			switch s.Type {
-			case steps.PrefillStepName:
-				slot = &ecPrefill
-			case steps.DecodeStepName:
-				slot = &ecDecode
+			if explicit {
+				slot := &ecEncode
+				switch s.Type {
+				case steps.PrefillStepName:
+					slot = &ecPrefill
+				case steps.DecodeStepName:
+					slot = &ecDecode
+				}
+				if *slot != "" && *slot != name && hasEncode {
+					return fmt.Errorf("pipeline: two %q steps use different %s values %s and %s: producer and consumer must agree on the EC handoff", s.Type, steps.ParamECConnector, *slot, name)
+				}
+				*slot = name
 			}
-			if *slot != "" && *slot != name && hasEncode {
-				return fmt.Errorf("pipeline: two %q steps use different %s values %s and %s: producer and consumer must agree on the EC handoff", s.Type, steps.ParamECConnector, *slot, name)
-			}
-			*slot = name
 		}
 	}
 	if kvPrefill != "" && kvDecode != "" && kvPrefill != kvDecode {
@@ -317,27 +328,26 @@ func validateConnectorCoherence(p config.PipelineConfig) error {
 	return nil
 }
 
-// resolvedConnector mirrors mergePipelineDefaults + paramString + Build:
-// an absent key inherits the pipeline name (or the plane default when the
-// pipeline name is empty); a present "" or nil resolves to the plane
-// default, not the pipeline name; a present non-string is an error.
-func resolvedConnector(params map[string]any, key, pipelineName, def string) (string, error) {
+// explicitConnector reports the connector name a step explicitly
+// configures under key. An absent key is not explicit: the step inherits
+// the pipeline name and is not a party to the coherence comparison. A
+// present "" or nil is explicit and resolves to the plane default, not
+// the pipeline name, mirroring paramString + Build. A present non-string
+// is an error even when it is the only explicit party.
+func explicitConnector(params map[string]any, key, def string) (string, bool, error) {
 	v, ok := params[key]
 	if !ok {
-		if pipelineName != "" {
-			return pipelineName, nil
-		}
-		return def, nil
+		return "", false, nil
 	}
 	switch v := v.(type) {
 	case nil:
-		return def, nil
+		return def, true, nil
 	case string:
 		if v == "" {
-			return def, nil
+			return def, true, nil
 		}
-		return v, nil
+		return v, true, nil
 	default:
-		return "", fmt.Errorf("%s: expected string, got %T", key, v)
+		return "", false, fmt.Errorf("%s: expected string, got %T", key, v)
 	}
 }

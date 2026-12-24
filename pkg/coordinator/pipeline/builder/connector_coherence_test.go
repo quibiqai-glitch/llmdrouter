@@ -1,3 +1,19 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package builder
 
 import (
@@ -33,8 +49,8 @@ func TestValidateConnectorCoherence(t *testing.T) {
 			step(steps.PrefillStepName, steps.ParamKVConnector, kv.NIXL),
 			step(steps.DecodeStepName, steps.ParamKVConnector, kv.SGLang)}},
 			[]string{`"prefill"`, `"decode"`, "kv_connector=" + kv.NIXL, "kv_connector=" + kv.SGLang, "KV handoff"}},
-		{"ec-encode-prefill-mismatch", config.PipelineConfig{ECConnector: ec.NIXL, Steps: []config.StepConfig{
-			step(steps.EncodeStepName, "", ""),
+		{"ec-encode-prefill-mismatch", config.PipelineConfig{Steps: []config.StepConfig{
+			step(steps.EncodeStepName, steps.ParamECConnector, ec.NIXL),
 			step(steps.PrefillStepName, steps.ParamECConnector, ec.SharedStorage),
 			step(steps.DecodeStepName, "", "")}},
 			[]string{`"encode"`, `"prefill"`, "ec_connector=" + ec.NIXL, "ec_connector=" + ec.SharedStorage, "EC handoff"}},
@@ -75,18 +91,26 @@ func TestValidateConnectorCoherence(t *testing.T) {
 			step(steps.PrefillStepName, steps.ParamECConnector, ec.NIXL),
 			step(steps.PrefillStepName, steps.ParamECConnector, ec.SharedStorage)}},
 			[]string{`two "prefill" steps`, "ec_connector", ec.NIXL, ec.SharedStorage, "EC handoff"}},
-		// Present "" is not an omission: it resolves to the plane default
-		// (kv-shared-storage), not the pipeline kv-nixl decode inherits.
-		{"empty-string-is-default-not-inherit", config.PipelineConfig{KVConnector: kv.NIXL, Steps: []config.StepConfig{
+		// Present "" is explicit: it resolves to the plane default
+		// (kv-shared-storage) and conflicts with an explicit kv-nixl.
+		{"empty-string-vs-explicit-other", config.PipelineConfig{Steps: []config.StepConfig{
 			step(steps.PrefillStepName, steps.ParamKVConnector, ""),
-			step(steps.DecodeStepName, "", "")}},
+			step(steps.DecodeStepName, steps.ParamKVConnector, kv.NIXL)}},
 			[]string{`"prefill"`, `"decode"`, "kv_connector=" + kv.SharedStorage, "kv_connector=" + kv.NIXL, "KV handoff"}},
-		// Present nil is not an omission either: paramString maps it to "",
-		// so it resolves to the plane default, not the pipeline name.
-		{"nil-is-default-not-inherit", config.PipelineConfig{KVConnector: kv.NIXL, Steps: []config.StepConfig{
+		// Present nil is explicit too: paramString maps it to "", so
+		// it resolves to the plane default, not the pipeline name.
+		{"nil-vs-explicit-other", config.PipelineConfig{Steps: []config.StepConfig{
 			raw(steps.PrefillStepName, steps.ParamKVConnector, nil),
-			step(steps.DecodeStepName, "", "")}},
+			step(steps.DecodeStepName, steps.ParamKVConnector, kv.NIXL)}},
 			[]string{`"prefill"`, `"decode"`, "kv_connector=" + kv.SharedStorage, "kv_connector=" + kv.NIXL, "KV handoff"}},
+		// An inherited duplicate must not overwrite the explicit slot:
+		// prefill explicit kv-nixl plus prefill inheriting pipeline
+		// kv-sglang still conflicts with decode explicit kv-sglang.
+		{"duplicate-inherited-does-not-mask-explicit", config.PipelineConfig{KVConnector: kv.SGLang, Steps: []config.StepConfig{
+			step(steps.PrefillStepName, steps.ParamKVConnector, kv.NIXL),
+			step(steps.PrefillStepName, "", ""),
+			step(steps.DecodeStepName, steps.ParamKVConnector, kv.SGLang)}},
+			[]string{`"prefill"`, `"decode"`, "kv_connector=" + kv.NIXL, "kv_connector=" + kv.SGLang, "KV handoff"}},
 		{"duplicate-decode-ec-with-encode", config.PipelineConfig{Steps: []config.StepConfig{
 			step(steps.EncodeStepName, steps.ParamECConnector, ec.NIXL),
 			step(steps.DecodeStepName, steps.ParamECConnector, ec.NIXL),
@@ -99,17 +123,6 @@ func TestValidateConnectorCoherence(t *testing.T) {
 			step(steps.PrefillStepName, steps.ParamKVConnector, kv.SGLang),
 			step(steps.DecodeStepName, steps.ParamKVConnector, kv.SGLang)}},
 			[]string{"pipeline:", `unknown kv_connector: "kv-bogus"`}},
-		// The one apparent params split (pipeline kv-sglang + params,
-		// one step present "" detaching to the default, the other
-		// inheriting kv-sglang with params attached) is a name
-		// mismatch, rejected before step construction.
-		{"params-split-is-name-mismatch", config.PipelineConfig{
-			KVConnector:       kv.SGLang,
-			KVConnectorParams: map[string]any{"bootstrap_port": 9100},
-			Steps: []config.StepConfig{
-				step(steps.PrefillStepName, steps.ParamKVConnector, ""),
-				step(steps.DecodeStepName, "", "")}},
-			[]string{`"prefill"`, `"decode"`, "kv_connector=" + kv.SharedStorage, "kv_connector=" + kv.SGLang, "KV handoff"}},
 	}
 	for _, tc := range bad {
 		t.Run("bad/"+tc.name, func(t *testing.T) {
@@ -209,6 +222,38 @@ func TestValidateConnectorCoherence(t *testing.T) {
 			Steps: []config.StepConfig{
 				step(steps.PrefillStepName, steps.ParamKVConnector, ""),
 				step(steps.DecodeStepName, steps.ParamKVConnector, "")}}},
+		// A single explicit override against an inherited pipeline name
+		// is a deliberate detach, not a mismatch: prefill inherits
+		// pipeline kv-sglang, decode explicitly overrides to shared
+		// storage (the decode-only shape).
+		{"kv-decode-only-override-detach", config.PipelineConfig{KVConnector: kv.SGLang, Steps: []config.StepConfig{
+			step(steps.PrefillStepName, "", ""),
+			step(steps.DecodeStepName, steps.ParamKVConnector, kv.SharedStorage)}}},
+		{"kv-prefill-only-override-detach", config.PipelineConfig{KVConnector: kv.NIXL, Steps: []config.StepConfig{
+			step(steps.PrefillStepName, steps.ParamKVConnector, kv.SGLang),
+			step(steps.DecodeStepName, "", "")}}},
+		// Present "" or nil as the sole explicit party resolves to the
+		// plane default and detaches from the inherited pipeline name.
+		{"empty-string-sole-explicit-detach", config.PipelineConfig{KVConnector: kv.NIXL, Steps: []config.StepConfig{
+			step(steps.PrefillStepName, steps.ParamKVConnector, ""),
+			step(steps.DecodeStepName, "", "")}}},
+		{"nil-sole-explicit-detach", config.PipelineConfig{KVConnector: kv.NIXL, Steps: []config.StepConfig{
+			raw(steps.PrefillStepName, steps.ParamKVConnector, nil),
+			step(steps.DecodeStepName, "", "")}}},
+		// Same detach rule on the EC plane with an encode step present:
+		// one explicit EC override, the other parties inherit.
+		{"ec-single-explicit-override-detach", config.PipelineConfig{ECConnector: ec.NIXL, Steps: []config.StepConfig{
+			step(steps.EncodeStepName, "", ""),
+			step(steps.PrefillStepName, steps.ParamECConnector, ec.SharedStorage),
+			step(steps.DecodeStepName, "", "")}}},
+		// Pipeline kv-sglang params stay with the inheriting decode
+		// step when prefill alone detaches to the plane default.
+		{"sglang-params-single-explicit-detach", config.PipelineConfig{
+			KVConnector:       kv.SGLang,
+			KVConnectorParams: map[string]any{"bootstrap_port": 9100},
+			Steps: []config.StepConfig{
+				step(steps.PrefillStepName, steps.ParamKVConnector, ""),
+				step(steps.DecodeStepName, "", "")}}},
 	}
 	for _, tc := range good {
 		t.Run("good/"+tc.name, func(t *testing.T) {
