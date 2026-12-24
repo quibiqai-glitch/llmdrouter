@@ -40,7 +40,7 @@ jobs:
           python3 hack/bench_slope.py bench.txt
       - name: Fuzz
         run: go test ./pkg/common/grpc/protoscan/ -run '^$' -fuzz FuzzCountVarintsP607 -fuzztime ${{ inputs.fuzz_seconds || '120' }}s
-      - uses: actions/upload-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: countvarints-${{ matrix.runner }}
