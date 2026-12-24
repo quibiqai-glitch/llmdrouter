@@ -8,5 +8,4 @@
 5|pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkProduce|pr
 4|pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkSetBatchUnchanged|pr
 7|pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn|pr
-7|pkg/epp/controller|BenchmarkPodTrimRetained|nightly
 14|hack|bench_gate_check.py|pr

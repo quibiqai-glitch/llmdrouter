@@ -19,25 +19,19 @@ package controller
 import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/client-go/tools/cache"
 )
 
-// lastAppliedAnnotation can embed the full submitted object (incl. env
-// values Trim drops); retaining it defeats the trim and the drop.
+// lastAppliedAnnotation can embed the full submitted object, including
+// env values the trim drops; retaining it defeats the trim.
 const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 
 // TrimPodForCache is a cache TransformFunc for Pods. It keeps only the fields
-// EPP consumers read: identity/labels/annotations (datastore,
-// discovery), deletionTimestamp + Ready condition (podutil.IsPodReady),
-// status.podIP/hostIP (datastore endpoint metadata), spec.nodeName
-// (topology extractor), spec.containers[].{name,command,args,ports}
-// (engine-capacity extractor). Everything else (managedFields, env,
-// volumeMounts, resources, probes, containerStatuses, ...) is dropped
-// before the object enters the informer cache, on every replica.
-// Init/ephemeral containers are dropped too (census must confirm no
-// consumer). Kept slices/maps are shared with the pre-trim object:
-// consumers must not mutate cached objects (aliasing contract).
-// Idempotent: re-trimming a trimmed Pod is a no-op in effect.
+// EPP consumers read (identity, labels, annotations, deletionTimestamp, Ready
+// condition, status phase/podIP/hostIP, spec.nodeName, container
+// name/command/args/ports) and drops the rest (managedFields, env, resources,
+// probes, containerStatuses, init/ephemeral containers) before the object
+// enters the informer cache. Kept slices/maps are shared with the pre-trim
+// object, so consumers must not mutate cached objects. Trimming is idempotent.
 func TrimPodForCache(in any) (any, error) {
 	switch pod := in.(type) {
 	case *corev1.Pod:
@@ -65,18 +59,16 @@ func TrimPodForCache(in any) (any, error) {
 		if pod == nil {
 			return in, nil
 		}
-		// Missing kind passes through untouched (fail-open): wiring must
-		// guarantee kind is set, or the object bypasses trim. A Pod kind
-		// with a non-v1 apiVersion is a different type; leave it alone.
+		// Fail open on a missing kind or a non-v1 Pod: neither is the
+		// typed Pod the cache is configured for.
 		if pod.GetKind() != "Pod" || (pod.GetAPIVersion() != "" && pod.GetAPIVersion() != "v1") {
 			return in, nil
 		}
 		trimUnstructuredPod(pod.Object)
 		return pod, nil
-	case cache.DeletedFinalStateUnknown, *cache.DeletedFinalStateUnknown:
-		// Inner object was already transformed before caching.
-		return in, nil
 	default:
+		// Includes cache tombstones, whose inner object was already
+		// transformed before caching.
 		return in, nil
 	}
 }
@@ -96,22 +88,17 @@ func trimUnstructuredPod(obj map[string]any) {
 		if v, ok := spec["nodeName"]; ok {
 			kept["nodeName"] = v
 		}
-		// Always set containers (possibly empty) for typed parity:
-		// typed path yields non-nil [], never an absent field.
+		// Always set containers (possibly empty), matching the typed
+		// path, which yields a non-nil slice.
 		out := []any{}
 		if containers, ok := spec["containers"].([]any); ok {
 			for _, raw := range containers {
-				c, ok := raw.(map[string]any)
-				if !ok {
-					// Preserve container count (typed path does);
-					// placeholder carries no kept fields.
-					out = append(out, map[string]any{})
-					continue
-				}
 				nc := map[string]any{}
-				for _, k := range []string{"name", "command", "args", "ports"} {
-					if v, ok := c[k]; ok {
-						nc[k] = v
+				if c, ok := raw.(map[string]any); ok {
+					for _, k := range []string{"name", "command", "args", "ports"} {
+						if v, ok := c[k]; ok {
+							nc[k] = v
+						}
 					}
 				}
 				out = append(out, nc)
