@@ -23,38 +23,50 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
-func TestValidateSchedulingProfilesScorerWeights(t *testing.T) {
-	cfgWithWeights := func(weights ...*float64) *configapiv1.EndpointPickerConfig {
-		cfg := &configapiv1.EndpointPickerConfig{}
-		profile := configapiv1.SchedulingProfile{Name: "default"}
-		for i, w := range weights {
-			name := string(rune('a' + i))
-			cfg.Plugins = append(cfg.Plugins, configapiv1.PluginSpec{Name: name, Type: "scorer"})
-			profile.Plugins = append(profile.Plugins, configapiv1.SchedulingPlugin{PluginRef: name, Weight: w})
-		}
-		cfg.SchedulingProfiles = []configapiv1.SchedulingProfile{profile}
-		return cfg
-	}
+// Weights are set on the parsed config because a configuration file cannot
+// hold NaN or Inf values. The picker weight case guards the documented
+// contract that Weight applies only to scorers.
+func TestInstantiateScorerWeights(t *testing.T) {
+	const text = "apiVersion: llm-d.ai/v1\nkind: EndpointPickerConfig\nplugins:\n- name: scorer-a\n  type: test-scorer\n- name: scorer-b\n  type: test-scorer\n- type: max-score-picker\nschedulingProfiles:\n- name: default\n  plugins:\n  - pluginRef: scorer-a\n  - pluginRef: scorer-b\n  - pluginRef: max-score-picker\n"
 
 	for _, tc := range []struct {
-		name    string
-		weights []*float64
-		wantErr string
+		name         string
+		scorerA      *float64
+		scorerB      *float64
+		pickerWeight *float64
+		wantErr      string
 	}{
-		{name: "positive", weights: []*float64{ptr.To(2.0), ptr.To(3.0)}},
-		{name: "zero_disables_one_scorer", weights: []*float64{ptr.To(0.0), ptr.To(1.0)}},
-		{name: "unset_defaults", weights: []*float64{nil, ptr.To(0.0)}},
-		{name: "negative_inverts_scorer", weights: []*float64{ptr.To(-1.0)}, wantErr: "weight must be finite and non-negative"},
-		{name: "nan_poisons_total", weights: []*float64{ptr.To(math.NaN())}, wantErr: "weight must be finite and non-negative"},
-		{name: "inf_poisons_total", weights: []*float64{ptr.To(math.Inf(1))}, wantErr: "weight must be finite and non-negative"},
+		{name: "positive", scorerA: ptr.To(2.0), scorerB: ptr.To(3.0)},
+		{name: "zero_disables_one_scorer", scorerA: ptr.To(0.0), scorerB: ptr.To(1.0)},
+		{name: "unset_defaults", scorerB: ptr.To(0.0)},
+		{name: "picker_weight_ignored", scorerA: ptr.To(1.0), scorerB: ptr.To(1.0), pickerWeight: ptr.To(math.NaN())},
+		{name: "negative_inverts_scorer", scorerA: ptr.To(-1.0), scorerB: ptr.To(1.0), wantErr: "weight must be finite and non-negative"},
+		{name: "nan_poisons_total", scorerA: ptr.To(math.NaN()), scorerB: ptr.To(1.0), wantErr: "weight must be finite and non-negative"},
+		{name: "inf_poisons_total", scorerA: ptr.To(math.Inf(1)), scorerB: ptr.To(1.0), wantErr: "weight must be finite and non-negative"},
+		{name: "neg_inf_poisons_total", scorerA: ptr.To(math.Inf(-1)), scorerB: ptr.To(1.0), wantErr: "weight must be finite and non-negative"},
+		{name: "all_zero_scorers", scorerA: ptr.To(0.0), scorerB: ptr.To(0.0), wantErr: "all scorer weights are zero"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateSchedulingProfiles(cfgWithWeights(tc.weights...))
+			registerTestPlugins(t)
+			logger := logging.NewTestLogger()
+			rawConfig, _, err := LoadRawConfig([]byte(text), logger)
+			require.NoError(t, err)
+			for i := range rawConfig.SchedulingProfiles[0].Plugins {
+				plugin := &rawConfig.SchedulingProfiles[0].Plugins[i]
+				switch plugin.PluginRef {
+				case "scorer-a":
+					plugin.Weight = tc.scorerA
+				case "scorer-b":
+					plugin.Weight = tc.scorerB
+				case "max-score-picker":
+					plugin.Weight = tc.pickerWeight
+				}
+			}
+			_, err = InstantiateAndConfigure(rawConfig, testutils.NewTestHandle(t.Context()), logger)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {
@@ -62,14 +74,4 @@ func TestValidateSchedulingProfilesScorerWeights(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestInstantiateRejectsAllZeroScorerWeights(t *testing.T) {
-	registerTestPlugins(t)
-	const text = "apiVersion: llm-d.ai/v1\nkind: EndpointPickerConfig\nplugins:\n- type: test-scorer\n- type: max-score-picker\nschedulingProfiles:\n- name: default\n  plugins:\n  - pluginRef: test-scorer\n    weight: 0\n  - pluginRef: max-score-picker\n"
-	logger := logging.NewTestLogger()
-	rawConfig, _, err := LoadRawConfig([]byte(text), logger)
-	require.NoError(t, err)
-	_, err = InstantiateAndConfigure(rawConfig, testutils.NewTestHandle(t.Context()), logger)
-	require.ErrorContains(t, err, "all scorer weights are zero")
 }

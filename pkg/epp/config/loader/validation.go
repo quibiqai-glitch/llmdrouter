@@ -213,11 +213,6 @@ func validateSchedulingProfiles(cfg *configapiv1.EndpointPickerConfig) error {
 				return fmt.Errorf("schedulingProfiles[%s] references undefined plugin '%s'",
 					profile.Name, pluginRef.PluginRef)
 			}
-			if pluginRef.Weight != nil {
-				if err := validateScorerWeight(*pluginRef.Weight); err != nil {
-					return fmt.Errorf("schedulingProfiles[%s].plugins[%s]: %w", profile.Name, pluginRef.PluginRef, err)
-				}
-			}
 		}
 	}
 	return nil
