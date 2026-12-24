@@ -49,6 +49,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
@@ -500,7 +501,7 @@ func (s *P2PSyncer) Start(ctx context.Context) error {
 	if err := s.ctx.Err(); err != nil {
 		return fmt.Errorf("p2p-syncer: closed before start: %w", err)
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.listenAddress)
+	listener, err := sockopt.Listen(ctx, "tcp", s.listenAddress)
 	if err != nil {
 		return fmt.Errorf("p2p-syncer: listen on %s: %w", s.listenAddress, err)
 	}

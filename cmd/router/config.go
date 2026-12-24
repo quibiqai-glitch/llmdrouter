@@ -36,7 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"

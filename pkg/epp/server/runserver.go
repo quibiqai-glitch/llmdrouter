@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/internal/runnable"
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
@@ -262,7 +263,7 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		lis := r.GrpcListener
 		if lis == nil {
 			var err error
-			lis, err = net.Listen("tcp", fmt.Sprintf(":%d", r.GrpcPort))
+			lis, err = sockopt.Listen(ctx, "tcp", fmt.Sprintf(":%d", r.GrpcPort))
 			if err != nil {
 				return fmt.Errorf("ext-proc gRPC server failed to listen - %w", err)
 			}

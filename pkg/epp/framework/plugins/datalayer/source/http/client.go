@@ -28,6 +28,8 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
 )
 
 // Client is an interface for retrieving the data from an endpoint URL.
@@ -64,7 +66,7 @@ const (
 )
 
 var (
-	baseDialer = &net.Dialer{Timeout: dialTimeout}
+	baseDialer = &net.Dialer{Timeout: dialTimeout, Control: sockopt.Control}
 
 	baseTransport = &http.Transport{
 		MaxIdleConns:        maxIdleConnections,

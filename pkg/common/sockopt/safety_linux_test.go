@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt/sockopttest"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt/sockopttest"
 )
 
 // Per-site safety: every network a wired site can bind/dial must either get

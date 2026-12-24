@@ -263,10 +263,10 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Census and per-network safety (race)
-        run: go test -race -count=1 -v -run 'TestListenerDialerCensus|TestControlPerNetworkSafety' ./pkg/coordinator/common/sockopt/
+        run: go test -race -count=1 -v -run 'TestListenerDialerCensus|TestControlPerNetworkSafety|Test.*TCPUserTimeout' ./pkg/common/sockopt/
       - name: Control dial overhead bench (before/after, count=10)
         run: |
-          go test -run '^$' -bench BenchmarkControlDial -benchmem -count=10 -cpu=1 ./pkg/coordinator/common/sockopt/ | tee sockopt-bench.txt
+          go test -run '^$' -bench BenchmarkControlDial -benchmem -count=10 -cpu=1 ./pkg/common/sockopt/ | tee sockopt-bench.txt
           python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
           import statistics
           rows = {}

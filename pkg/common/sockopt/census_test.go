@@ -36,37 +36,36 @@ import (
 // Classes:
 //
 //	wired        Control: sockopt.Control (30s dead-peer bound)
-//	slice-target unwired today; a follow-up wires L2/L4/L8/L9 + D4
 //	metrics      metrics/health listener; follow-up slice, low risk
 //	composed     Control already owned by another guard (SSRF); needs composition
 //	library      dialer owned by grpc-go; keepalive is the bound, not Control
 var census = map[string]string{
 	// listeners
-	"pkg/coordinator/server/server.go#ListenConfig[0]":                                   "wired",
-	"pkg/coordinator/server/server.go#ListenConfig[1]":                                   "slice-target L2 callback",
-	"pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go#ListenConfig[0]": "slice-target L8 p2p",
-	"pkg/epp/server/runserver.go#net.Listen[0]":                                          "slice-target L4 ext-proc",
-	"pkg/sidecar/proxy/proxy_helpers.go#net.Listen[0]":                                   "slice-target L9 sidecar proxy",
-	"pkg/sidecar/proxy/dns_metrics.go#net.Listen[0]":                                     "metrics",
-	"internal/runnable/grpc.go#net.Listen[0]":                                            "metrics health grpc",
-	"cmd/coordinator/main.go#ListenAndServeTLS[0]":                                       "metrics",
-	"cmd/coordinator/main.go#ListenAndServe[0]":                                          "metrics",
-	"cmd/coordinator/main.go#ListenAndServe[1]":                                          "metrics",
-	"cmd/epp/runner/runner.go#ListenAndServe[0]":                                         "metrics",
-	"cmd/router/serve.go#ListenAndServe[0]":                                              "indirect wired coordinator server",
-	"cmd/router/serve.go#ListenAndServe[1]":                                              "metrics",
+	"pkg/coordinator/server/server.go#ListenConfig[0]":                                     "wired",
+	"pkg/coordinator/server/server.go#sockopt.Listen[0]":                                   "wired",
+	"pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go#sockopt.Listen[0]": "wired",
+	"pkg/epp/server/runserver.go#sockopt.Listen[0]":                                        "wired",
+	"pkg/sidecar/proxy/proxy_helpers.go#sockopt.Listen[0]":                                 "wired",
+	"pkg/sidecar/proxy/dns_metrics.go#net.Listen[0]":                                       "metrics",
+	"internal/runnable/grpc.go#net.Listen[0]":                                              "metrics health grpc",
+	"cmd/coordinator/main.go#ListenAndServeTLS[0]":                                         "metrics",
+	"cmd/coordinator/main.go#ListenAndServe[0]":                                            "metrics",
+	"cmd/coordinator/main.go#ListenAndServe[1]":                                            "metrics",
+	"cmd/epp/runner/runner.go#ListenAndServe[0]":                                           "metrics",
+	"cmd/router/serve.go#ListenAndServe[0]":                                                "indirect wired coordinator server",
+	"cmd/router/serve.go#ListenAndServe[1]":                                                "metrics",
 	// dialers
 	"pkg/coordinator/gateway/client.go#Dialer[0]":                                          "wired",
 	"pkg/coordinator/steps/render.go#Dialer[0]":                                            "wired",
 	"cmd/router/config.go#Dialer[0]":                                                       "wired",
-	"pkg/epp/framework/plugins/datalayer/source/http/client.go#Dialer[0]":                  "slice-target D4 datalayer http",
+	"pkg/epp/framework/plugins/datalayer/source/http/client.go#Dialer[0]":                  "wired",
 	"pkg/coordinator/steps/replace_media_urls.go#Dialer[0]":                                "composed SSRF dialControl",
 	"pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go#grpc.NewClient[0]": "library",
 	"pkg/epp/framework/plugins/datalayer/source/kvevents/server_info.go#grpc.NewClient[0]": "library",
 }
 
 func TestListenerDialerCensus(t *testing.T) {
-	root := filepath.Join("..", "..", "..", "..")
+	root := filepath.Join("..", "..", "..")
 	found := map[string]bool{} // key -> wired
 	counts := map[string]int{}
 	fset := token.NewFileSet()
@@ -76,7 +75,7 @@ func TestListenerDialerCensus(t *testing.T) {
 				return err
 			}
 			rel, _ := filepath.Rel(root, path)
-			if strings.Contains(rel, "grpctest") {
+			if strings.Contains(rel, "grpctest") || strings.HasPrefix(rel, filepath.Join("pkg", "common", "sockopt")) {
 				return nil // test helper, not a production bind site
 			}
 			src, err := os.ReadFile(path)
@@ -125,6 +124,9 @@ func TestListenerDialerCensus(t *testing.T) {
 						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "net" {
 							kind = "net." + name
 						}
+						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "sockopt" {
+							kind = "sockopt.Listen"
+						}
 					case "ListenAndServe", "ListenAndServeTLS":
 						kind = name
 					case "NewClient":
@@ -137,7 +139,7 @@ func TestListenerDialerCensus(t *testing.T) {
 					}
 					key := fmt.Sprintf("%s#%s[%d]", rel, kind, counts[rel+"#"+kind])
 					counts[rel+"#"+kind]++
-					found[key] = false
+					found[key] = kind == "sockopt.Listen"
 				}
 				return true
 			})

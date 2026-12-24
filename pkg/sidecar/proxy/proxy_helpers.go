@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -46,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
@@ -56,7 +56,7 @@ func (s *Server) startHTTP(ctx context.Context) error {
 	ln := s.HTTPListener
 	var err error
 	if ln == nil {
-		ln, err = net.Listen("tcp", ":"+s.config.Port)
+		ln, err = sockopt.Listen(ctx, "tcp", ":"+s.config.Port)
 		if err != nil {
 			s.logger.Error(err, "Failed to start")
 			return err

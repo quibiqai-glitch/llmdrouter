@@ -22,10 +22,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Control sets TCP_USER_TIMEOUT to UserTimeout. It has the signature of
-// net.Dialer.Control and net.ListenConfig.Control; accepted connections
-// inherit the option from the listening socket.
-func Control(_, _ string, c syscall.RawConn) error {
+// Control sets TCP_USER_TIMEOUT to UserTimeout on TCP sockets. It has the
+// signature of net.Dialer.Control and net.ListenConfig.Control; accepted
+// connections inherit the option from the listening socket. Non-TCP
+// networks are a no-op: the option does not exist there and setsockopt
+// would fail the bind/dial (EOPNOTSUPP on unix, ENOPROTOOPT on udp).
+func Control(network, _ string, c syscall.RawConn) error {
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+	default:
+		return nil
+	}
 	var sockErr error
 	if err := c.Control(func(fd uintptr) {
 		sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(UserTimeout.Milliseconds()))
