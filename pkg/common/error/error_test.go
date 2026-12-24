@@ -19,8 +19,10 @@ package error
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -321,5 +323,44 @@ func TestFormatError_HeadersAreCopied(t *testing.T) {
 	got.Headers[reqcommon.HeaderContentType] = reqcommon.ContentTypeJSON
 	if want := map[string]string{RetryAfterHeaderKey: "5"}; !maps.Equal(failure.Headers, want) {
 		t.Errorf("error headers = %v, want %v", failure.Headers, want)
+	}
+}
+
+func TestFormatError_ModelServerCodesSanitized(t *testing.T) {
+	for _, tt := range []struct {
+		code       string
+		wantStatus int
+		wantBody   string
+	}{
+		{ModelServerError, http.StatusBadGateway, "model server error"},
+		{ModelServerClientError, http.StatusBadRequest, "model server client error"},
+	} {
+		got, err := FormatError(Error{Code: tt.code, Msg: "upstream secret",
+			Headers: map[string]string{"x-debug": "secret"}}, reqcommon.APITypeCompletions, "req-1")
+		if err != nil || got.StatusCode != tt.wantStatus || len(got.Headers) != 0 ||
+			!strings.Contains(string(got.Body), tt.wantBody) ||
+			strings.Contains(string(got.Body), "secret") {
+			t.Errorf("%s: got %+v err %v, want sanitized %d", tt.code, got, err, tt.wantStatus)
+		}
+	}
+}
+
+func TestFormatError_HeaderBounds(t *testing.T) {
+	headers := map[string]string{RetryAfterHeaderKey: "5", RequestDroppedReasonHeaderKey: "rejected",
+		"x-exact": strings.Repeat("v", 2048), "x-over": strings.Repeat("v", 2049),
+		strings.Repeat("k", 129): "v", "bad key": "v", "x-ctrl": "a\x01b"}
+	for i := range 100 {
+		headers[fmt.Sprintf("aaa-%03d", i)] = "v"
+	}
+	got, err := FormatError(Error{Code: ResourceExhausted, Msg: "no capacity", Headers: headers},
+		reqcommon.APITypeCompletions, "")
+	if err != nil || len(got.Headers) != 16 || got.Headers[RetryAfterHeaderKey] != "5" ||
+		got.Headers[RequestDroppedReasonHeaderKey] != "rejected" {
+		t.Errorf("headers = %v err %v, want 16 incl. contract headers", got.Headers, err)
+	}
+	for _, dropped := range []string{"x-over", "bad key", "x-ctrl"} {
+		if _, ok := got.Headers[dropped]; ok {
+			t.Errorf("header %q kept: %v", dropped, got.Headers)
+		}
 	}
 }
