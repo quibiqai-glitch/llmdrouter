@@ -709,8 +709,8 @@ func FuzzValidateServerNameR4(f *testing.F) {
 			return
 		}
 		for _, r := range name {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
-				r == '-' || r == '.' || r == ':') {
+			if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') &&
+				r != '-' && r != '.' && r != ':' {
 				t.Fatalf("accepted serverName %q has never-match byte %q", name, r)
 			}
 		}
