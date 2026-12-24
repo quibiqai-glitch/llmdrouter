@@ -148,9 +148,12 @@ func BenchmarkRefreshAggregate(b *testing.B) {
 // small headroom for toolchain variation. Measured values: apply unchanged
 // refresh 0, SetBatch unchanged 611 for 32 endpoints (read and encode run
 // before the byte comparison), heartbeat 23, expire no-op 0, aggregate
-// refresh 12 for 8 peers. A failure means a refresh, heartbeat, or expiry
-// path started allocating more per tick; fix the allocation or re-measure
-// and justify the new ceiling in the commit.
+// refresh 12 for 8 peers. Race instrumentation raises the SetBatch and
+// heartbeat floors deterministically, so those two ceilings are defined
+// per build mode in alloc_budget_race_test.go and
+// alloc_budget_norace_test.go. A failure means a refresh, heartbeat, or
+// expiry path started allocating more per tick; fix the allocation or
+// re-measure and justify the new ceiling in the commit.
 func TestAllocBudgets(t *testing.T) {
 	// minAllocs: AllocsPerRun is polluted by parallel package tests;
 	// min of 5 measurements is the deterministic floor.
@@ -184,14 +187,14 @@ func TestAllocBudgets(t *testing.T) {
 
 	t.Run("setbatch_unchanged_endpoints32", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 32)
-		assertBudget(t, 640, minAllocs(50, func() {
+		assertBudget(t, setBatchAllocCeiling, minAllocs(50, func() {
 			allocBenchSink = f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second)
 		}))
 	})
 
 	t.Run("send_heartbeat_no_links", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 1)
-		assertBudget(t, 26, minAllocs(50, func() {
+		assertBudget(t, heartbeatAllocCeiling, minAllocs(50, func() {
 			f.syncer.sendHeartbeat()
 		}))
 	})
