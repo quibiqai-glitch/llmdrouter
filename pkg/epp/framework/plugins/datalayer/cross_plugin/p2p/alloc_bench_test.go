@@ -31,7 +31,7 @@ import (
 
 // Allocation benchmarks for the steady-state paths that run on every refresh
 // tick even when nothing changed: unchanged peer refreshes under recvMu,
-// SetBatch encode-before-compare, heartbeat encoding, no-op expiry, and
+// SetBatch unchanged republication, heartbeat encoding, no-op expiry, and
 // aggregate refresh. All in-process: the syncer is never Started, so no
 // sockets or goroutines are involved. Heartbeat therefore measures the
 // encode+enqueue core with zero links (v1 gob path); the socket write is
@@ -94,8 +94,8 @@ func BenchmarkApplyUnchangedRefresh(b *testing.B) {
 }
 
 // BenchmarkSetBatchUnchanged republishes unchanged local values inside the
-// refresh interval: every value is read and encoded before the byte
-// comparison decides nothing is sent.
+// refresh interval: every value is read and compared against the clone of
+// the last sent value, so nothing is encoded or sent.
 func BenchmarkSetBatchUnchanged(b *testing.B) {
 	f := newAllocBenchFixture(b, 32)
 	b.Run("endpoints=32", func(b *testing.B) {
@@ -146,8 +146,10 @@ func BenchmarkRefreshAggregate(b *testing.B) {
 
 // Allocation budgets: ceilings are the measured steady-state allocs/op plus
 // small headroom for toolchain variation. Measured values: apply unchanged
-// refresh 0, SetBatch unchanged 611 for 32 endpoints (read and encode run
-// before the byte comparison), heartbeat 23, expire no-op 0, aggregate
+// refresh 0, SetBatch unchanged 34 for 32 endpoints (one Read allocation
+// per endpoint plus the failures map and recent-values slice; unchanged
+// values are recognised against the clone of the last sent value, so
+// nothing is encoded), heartbeat 23, expire no-op 0, aggregate
 // refresh 12 for 8 peers. A failure means a refresh, heartbeat, or expiry
 // path started allocating more per tick; fix the allocation or re-measure
 // and justify the new ceiling in the commit.
@@ -173,7 +175,7 @@ func TestAllocBudgets(t *testing.T) {
 
 	t.Run("setbatch_unchanged_endpoints32", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 32)
-		assertBudget(t, 640, testing.AllocsPerRun(50, func() {
+		assertBudget(t, 38, testing.AllocsPerRun(50, func() {
 			allocBenchSink = f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second)
 		}))
 	})
