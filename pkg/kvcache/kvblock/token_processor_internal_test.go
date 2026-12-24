@@ -121,10 +121,10 @@ func TestHashCBORFNVExtrasMatchesMarshaledHash(t *testing.T) {
 // The streaming hasher encodes MMHash as the single-entry map
 // {"Hash": value}; a new field must update fnvCBORMMHash in the same change.
 func TestMMHashShapeMatchesStreamingEncoder(t *testing.T) {
-	typ := reflect.TypeOf(MMHash{})
-	require.Equal(t, 1, typ.NumField())
-	require.Equal(t, "Hash", typ.Field(0).Name)
-	require.Equal(t, reflect.String, typ.Field(0).Type.Kind())
+	mmHashType := reflect.TypeOf(MMHash{})
+	require.Equal(t, 1, mmHashType.NumField())
+	require.Equal(t, "Hash", mmHashType.Field(0).Name)
+	require.Equal(t, reflect.String, mmHashType.Field(0).Type.Kind())
 }
 
 // Invalid UTF-8 in the model name, an extra hash, or the cache salt is an
