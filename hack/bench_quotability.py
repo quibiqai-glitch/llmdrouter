@@ -170,7 +170,7 @@ def main(argv):
         worst = min(old) / max(new)
         alloc_old = data[2].get(b, {}).get("allocs/op", [])
         alloc_new = data[3].get(b, {}).get("allocs/op", [])
-        alloc_ok, alloc_msg = True, "allocs n/a"
+        alloc_ok, alloc_msg = False, "allocs missing (required)"
         if alloc_old and alloc_new:
             ao, an = statistics.median(alloc_old), statistics.median(alloc_new)
             alloc_ok = not (an - ao > 0.5 and an - ao > 0.01 * ao)
