@@ -48,7 +48,7 @@ func retainedFixturePod() *corev1.Pod {
 	mf := make([]metav1.ManagedFieldsEntry, 4)
 	for i := range mf {
 		mf[i] = metav1.ManagedFieldsEntry{Manager: "kube-controller-manager", Operation: "Update",
-			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:containers":{"k:{\"name\":\"vllm\"}":{}}}}`)}}
+			FieldsV1: metav1.NewFieldsV1(`{"f:spec":{"f:containers":{"k:{\"name\":\"vllm\"}":{}}}}`)}
 	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "vllm-abc", Namespace: "inference",
