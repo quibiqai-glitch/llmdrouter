@@ -31,6 +31,14 @@
 # benchstat when available and never fails the gate on a shared runner.
 # Writes base.txt, pr.txt, summary.md, heap escape files, and a static
 # index.html report (bench_report.py) into the output directory.
+#
+# TAIL (default 1) adds an open-loop tail-latency pass
+# (BenchmarkFlowController_OpenLoopTail, cpu=2, TAIL_ROUNDS default 5
+# interleaved rounds per side, benchtime=1x). Tail percentiles are
+# report-only: wall-clock tails on a shared runner are not a gate. The
+# pass fails only if a run errors or reports errors > 0, meaning
+# requests did not dispatch. A base tree without the benchmark (the PR
+# that introduces it) reports that instead of failing.
 
 set -euo pipefail
 
@@ -42,6 +50,8 @@ WARMUP_ROUNDS=${WARMUP_ROUNDS:-1}
 MIN_SAMPLES=${MIN_SAMPLES:-8}
 BENCHTIME=${BENCHTIME:-100ms}
 ESCAPE=${ESCAPE:-1}
+TAIL=${TAIL:-1}
+TAIL_ROUNDS=${TAIL_ROUNDS:-5}
 
 # Hot-path packages with deterministic, service-free benchmarks. Sub-cases
 # are named explicitly so the gate stays in single-digit minutes; the
@@ -131,6 +141,42 @@ GO_VERSION=$(go version 2>/dev/null || echo unknown)
 EFFECTIVE_GOMAXPROCS=${GOMAXPROCS:-$(nproc 2>/dev/null || echo unknown)}
 phase rounds
 
+tail_status=0
+if [ "$TAIL" = 1 ]; then
+  TAIL_PKG="pkg/epp/flowcontrol/benchmark"
+  PIN2=()
+  if command -v taskset >/dev/null 2>&1; then
+    PIN2=(taskset -c 0,1)
+  fi
+  for side in base pr; do
+    dir=$BASE_DIR
+    [ "$side" = pr ] && dir=$PR_DIR
+    echo "compiling $side $TAIL_PKG (tail)"
+    (cd "$dir" && go test -c -o "$OUT_DIR/$side-tail.test" "./$TAIL_PKG/")
+    : >"$OUT_DIR/tail-$side.txt"
+  done
+  for round in $(seq 1 "$TAIL_ROUNDS"); do
+    for side in base pr; do
+      {
+        echo "pkg: github.com/llm-d/llm-d-router/$TAIL_PKG"
+        "${PIN2[@]}" "$OUT_DIR/$side-tail.test" \
+          -test.run='^$' -test.bench='BenchmarkFlowController_OpenLoopTail$' \
+          -test.benchtime=1x -test.cpu=2
+      } >>"$OUT_DIR/tail-$side.txt" || tail_status=1
+    done
+    echo "tail round $round/$TAIL_ROUNDS done"
+  done
+  # errors is a ReportMetric count of requests that did not dispatch; any
+  # nonzero value on either side fails the pass. Percentiles never fail it.
+  for side in base pr; do
+    if awk '{for (i = 2; i <= NF; i++) if ($i == "errors" && $(i-1) + 0 > 0) bad = 1}
+            END {exit bad ? 0 : 1}' "$OUT_DIR/tail-$side.txt"; then
+      echo "tail pass: $side reported errors > 0" >&2
+      tail_status=1
+    fi
+  done
+fi
+
 {
   echo "## Interleaved benchmark gate"
   echo
@@ -184,6 +230,27 @@ if [ "$ESCAPE" = 1 ]; then
   phase escape
 fi
 
+if [ "$TAIL" = 1 ]; then
+  {
+    echo
+    echo "### Open-loop tail latency (report-only, cpu: 2, $TAIL_ROUNDS rounds/side)"
+    echo
+    echo "Intended-arrival to dispatch latency, seeded Poisson+burst arrivals."
+    echo "Percentiles do not gate; the pass fails only on errors > 0."
+    echo
+    echo '```text'
+    if grep -q 'BenchmarkFlowController_OpenLoopTail' "$OUT_DIR/tail-base.txt" &&
+      command -v benchstat >/dev/null 2>&1; then
+      benchstat "$OUT_DIR/tail-base.txt" "$OUT_DIR/tail-pr.txt" || true
+    else
+      if ! grep -q 'BenchmarkFlowController_OpenLoopTail' "$OUT_DIR/tail-base.txt"; then
+        echo "base has no BenchmarkFlowController_OpenLoopTail (introduced by this PR); PR side only:"
+      fi
+      grep 'BenchmarkFlowController_OpenLoopTail' "$OUT_DIR/tail-pr.txt" || true
+    fi
+    echo '```'
+  } >>"$OUT_DIR/summary.md"
+fi
 # The report is review tooling: a failure here must not mask the gate
 # verdict, so warn and keep the gate exit status.
 python3 "$SCRIPT_DIR/bench_report.py" "$OUT_DIR" --gate-status "$gate_status" \
@@ -191,4 +258,7 @@ python3 "$SCRIPT_DIR/bench_report.py" "$OUT_DIR" --gate-status "$gate_status" \
 phase report
 
 cat "$OUT_DIR/summary.md"
-exit "$gate_status"
+if [ "$gate_status" -ne 0 ]; then
+  exit "$gate_status"
+fi
+exit "$tail_status"
