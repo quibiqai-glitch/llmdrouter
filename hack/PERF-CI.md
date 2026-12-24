@@ -1,4 +1,5 @@
 # Common GitHub Actions for perf/RFC items (origin only, never upstream)
+STATE 2026-12-24: rows 1-3,9,10 merged in PR1; rows 4-8 branch-local/design, not merged. Coverage 0/10 full, 1/10 partial.
 Clone: git clone https://github.com/quibiqai-glitch/llmdrouter.git
 Guard every job: if: github.repository == 'quibiqai-glitch/llmdrouter'
 
