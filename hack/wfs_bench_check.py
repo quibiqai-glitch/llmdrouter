@@ -2,7 +2,7 @@
 """P4-10 G4 bench arithmetic checker (desk only, no measurement).
 
 Usage: g4-check.py bench-before.txt bench-after.txt
-Parses `go test -bench` result lines, requires exactly the 10 P410
+Parses `go test -bench` result lines, requires exactly the 10 WFS
 leaves x count=10 in each arm with the README split benchtime
 (stall leaves 10 iters, Pick100 20000, Complete1 200000), and prints
 median delta + exact two-sided Mann-Whitney p per leaf.
@@ -64,7 +64,7 @@ max allocs >= before median+5, or after max B/op >3x before
 median (+>1024B), now tags ALLOC-TAIL rc=1 (real max +2 allocs,
 B max 660 vs median >=423). (3) foreign Benchmark lines,
 `Found N data race(s)` and `--- SKIP` appended to a valid arm
-passed rc=0 YES; any Benchmark line not matching a P410 leaf
+passed rc=0 YES; any Benchmark line not matching a WFS leaf
 and those markers now exit 1.
 Wave20: (1) alloc fields stripped from BOTH arms passed rc=0
 YES, hiding a 100x alloc regression — README split commands all
@@ -126,30 +126,30 @@ from collections import Counter, defaultdict
 from math import comb
 
 LEAVES = {  # leaf -> required iterations per run (README split)
-    "BenchmarkP410Prune1kFresh": 10, "BenchmarkP410Prune1kStale": 10,
-    "BenchmarkP410Prune10kFresh": 10, "BenchmarkP410Prune10kMix1pct": 10,
-    "BenchmarkP410Prune10kStale": 10, "BenchmarkP410MaybePrune10kFresh": 10,
-    "BenchmarkP410MaybePrune10kMix1pct": 10,
-    "BenchmarkP410MaybePrune10kStale": 10,
-    "BenchmarkP410Pick100": 20000, "BenchmarkP410Complete1": 200000,
+    "BenchmarkWFSPrune1kFresh": 10, "BenchmarkWFSPrune1kStale": 10,
+    "BenchmarkWFSPrune10kFresh": 10, "BenchmarkWFSPrune10kMix1pct": 10,
+    "BenchmarkWFSPrune10kStale": 10, "BenchmarkWFSMaybePrune10kFresh": 10,
+    "BenchmarkWFSMaybePrune10kMix1pct": 10,
+    "BenchmarkWFSMaybePrune10kStale": 10,
+    "BenchmarkWFSPick100": 20000, "BenchmarkWFSComplete1": 200000,
 }
 RETURN = [k for k in LEAVES if "MaybePrune" in k]
-TAX = ["BenchmarkP410Pick100", "BenchmarkP410Complete1"]
-PAT = re.compile(r"^(BenchmarkP410\w+)-(\d+)\s+(\d+)\s+(\d+(?:\.\d+)?) ns/op"
+TAX = ["BenchmarkWFSPick100", "BenchmarkWFSComplete1"]
+PAT = re.compile(r"^(BenchmarkWFS\w+)-(\d+)\s+(\d+)\s+(\d+(?:\.\d+)?) ns/op"
                  r"(?:\s+(\d+) B/op\s+(\d+) allocs/op)?$")
 PRUNE = [k for k in LEAVES if "Prune" in k and "MaybePrune" not in k]
 # Wave22 physical median floors (ns/op, either arm), 7-31x below
 # wave2b medians: below these the line cannot be this harness
 # (units/label/fabrication), whatever the relative deltas say.
 FLOOR = {
-    "BenchmarkP410Prune1kFresh": 2000, "BenchmarkP410Prune1kStale": 20000,
-    "BenchmarkP410Prune10kFresh": 20000,
-    "BenchmarkP410Prune10kMix1pct": 20000,
-    "BenchmarkP410Prune10kStale": 200000,
-    "BenchmarkP410MaybePrune10kFresh": 1000,
-    "BenchmarkP410MaybePrune10kMix1pct": 1000,
-    "BenchmarkP410MaybePrune10kStale": 1000,
-    "BenchmarkP410Pick100": 1000, "BenchmarkP410Complete1": 20,
+    "BenchmarkWFSPrune1kFresh": 2000, "BenchmarkWFSPrune1kStale": 20000,
+    "BenchmarkWFSPrune10kFresh": 20000,
+    "BenchmarkWFSPrune10kMix1pct": 20000,
+    "BenchmarkWFSPrune10kStale": 200000,
+    "BenchmarkWFSMaybePrune10kFresh": 1000,
+    "BenchmarkWFSMaybePrune10kMix1pct": 1000,
+    "BenchmarkWFSMaybePrune10kStale": 1000,
+    "BenchmarkWFSPick100": 1000, "BenchmarkWFSComplete1": 20,
 }
 
 HDR = ("pkg:", "cpu:", "goos:", "goarch:")
@@ -172,7 +172,7 @@ def parse(path):
                      "(arm is not a clean bench run, G4 UNKNOWN)")
         if s.startswith("Benchmark") and not PAT.match(s):
             sys.exit(f"{path}: foreign/malformed benchmark line: {s[:80]} "
-                     "(arm is not a clean P410 split extract, G4 UNKNOWN)")
+                     "(arm is not a clean WFS split extract, G4 UNKNOWN)")
         for h in HDR:
             if s.startswith(h):
                 if h in hdr and hdr[h] != s:
@@ -353,7 +353,7 @@ def main():
             allocs_before = st.median(x[1] for x in alloc_b[leaf])
             allocs_after = st.median(x[1] for x in alloc_a[leaf])
             if max(allocs_before, allocs_after) > 20 or max(bytes_before, bytes_after) > 4096 or \
-                    (leaf != "BenchmarkP410Complete1" and
+                    (leaf != "BenchmarkWFSComplete1" and
                      (min(allocs_before, allocs_after) < 2 or min(bytes_before, bytes_after) < 64)):
                 tag = (tag + " " if tag else "") + \
                     f"ALLOC-CONTROL (median B/op {bytes_before:.0f}->{bytes_after:.0f}, allocs {allocs_before:.0f}->{allocs_after:.0f}; harness bound 64-4096B/2-20, Complete1 exempt low)"
