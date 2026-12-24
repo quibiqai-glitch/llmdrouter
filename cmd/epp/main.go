@@ -25,11 +25,13 @@ limitations under the License.
 package main
 
 import (
+	"fmt"
 	"os"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/cmd/epp/runner"
+	"github.com/llm-d/llm-d-router/internal/runtimebudget"
 )
 
 func main() {
@@ -37,6 +39,7 @@ func main() {
 }
 
 func run() int {
+	fmt.Println(runtimebudget.Apply())
 	ctx := ctrl.SetupSignalHandler()
 
 	if err := runner.NewRunner().
