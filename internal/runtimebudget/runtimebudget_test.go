@@ -30,6 +30,14 @@ import (
 
 const giB = int64(1) << 30
 
+// applyFile is the test seam: production Apply reads only the fixed
+// cgroup path, so tests read their temp file here and pass the
+// contents (and any read error) in.
+func applyFile(path string) string {
+	raw, err := os.ReadFile(path)
+	return apply(raw, err)
+}
+
 func TestEffectiveLimit(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -90,13 +98,13 @@ func TestApplyClampsAndRespectsOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	debug.SetMemoryLimit(16 * giB)
-	report := apply(path)
+	report := applyFile(path)
 	if got, want := debug.SetMemoryLimit(-1), int64(15461882265); got != want {
 		t.Fatalf("after Apply limit = %d, want %d (report %q)", got, want, report)
 	}
 	t.Setenv("GOMEMLIMIT", "off")
 	debug.SetMemoryLimit(16 * giB)
-	_ = apply(path)
+	_ = applyFile(path)
 	if got := debug.SetMemoryLimit(-1); got != 16*giB {
 		t.Fatalf("GOMEMLIMIT=off overridden: limit = %d", got)
 	}
@@ -105,7 +113,7 @@ func TestApplyClampsAndRespectsOff(t *testing.T) {
 	t.Setenv("GOMEMLIMIT", "")
 	t.Setenv(modeEnv, "")
 	debug.SetMemoryLimit(16 * giB)
-	if report := apply(filepath.Join(t.TempDir(), "missing")); !strings.Contains(report, "unreadable") || !strings.Contains(report, "NOT protected") {
+	if report := applyFile(filepath.Join(t.TempDir(), "missing")); !strings.Contains(report, "unreadable") || !strings.Contains(report, "NOT protected") {
 		t.Fatalf("missing cgroup file report = %q, want unreadable", report)
 	}
 	if got := debug.SetMemoryLimit(-1); got != 16*giB {
@@ -116,13 +124,13 @@ func TestApplyClampsAndRespectsOff(t *testing.T) {
 	if err := os.WriteFile(noBound, []byte("max\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if report := apply(noBound); !strings.Contains(report, "no cgroup bound") || strings.Contains(report, "at or below") {
+	if report := applyFile(noBound); !strings.Contains(report, "no cgroup bound") || strings.Contains(report, "at or below") {
 		t.Fatalf("no-bound report = %q", report)
 	}
 	// Operator value above cap: lowered, and the report says so.
 	t.Setenv("GOMEMLIMIT", "17179869184")
 	debug.SetMemoryLimit(16 * giB)
-	if report := apply(path); !strings.Contains(report, "GOMEMLIMIT=17179869184 set") {
+	if report := applyFile(path); !strings.Contains(report, "GOMEMLIMIT=17179869184 set") {
 		t.Fatalf("operator override not reported: %q", report)
 	}
 	// Tiny cgroup whose cap floors to 0 must not claim protection.
@@ -133,7 +141,7 @@ func TestApplyClampsAndRespectsOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	debug.SetMemoryLimit(536870912)
-	if report := apply(tiny); !strings.Contains(report, "NOT protected") || strings.Contains(report, "at or below") {
+	if report := applyFile(tiny); !strings.Contains(report, "NOT protected") || strings.Contains(report, "at or below") {
 		t.Fatalf("tiny cgroup report = %q", report)
 	}
 	if got := debug.SetMemoryLimit(-1); got != 536870912 {
@@ -141,13 +149,13 @@ func TestApplyClampsAndRespectsOff(t *testing.T) {
 	}
 	// GOMEMLIMIT=0 is deliberate, never raised to the cap.
 	debug.SetMemoryLimit(0)
-	_ = apply(path)
+	_ = applyFile(path)
 	if got := debug.SetMemoryLimit(-1); got != 0 {
 		t.Fatalf("zero limit raised to %d", got)
 	}
 	// Idempotent: second Apply at cap changes nothing.
 	debug.SetMemoryLimit(15461882265)
-	if report := apply(path); !strings.Contains(report, "at or below") {
+	if report := applyFile(path); !strings.Contains(report, "at or below") {
 		t.Fatalf("second Apply report = %q", report)
 	}
 }
@@ -210,7 +218,7 @@ func TestApplyConcurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); _ = apply(path) }()
+		go func() { defer wg.Done(); _ = applyFile(path) }()
 	}
 	wg.Wait()
 	if got, want := debug.SetMemoryLimit(-1), int64(15461882265); got != want {
@@ -229,7 +237,7 @@ func TestApplyUnboundedAndZeroReports(t *testing.T) {
 		t.Fatal(err)
 	}
 	debug.SetMemoryLimit(16 * giB)
-	if report := apply(path); !strings.Contains(report, "effectively unbounded") || strings.Contains(report, "too small") {
+	if report := applyFile(path); !strings.Contains(report, "effectively unbounded") || strings.Contains(report, "too small") {
 		t.Fatalf("unbounded report = %q", report)
 	}
 	if got := debug.SetMemoryLimit(-1); got != 16*giB {
@@ -239,7 +247,7 @@ func TestApplyUnboundedAndZeroReports(t *testing.T) {
 	if err := os.WriteFile(path, []byte("0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if report := apply(path); !strings.Contains(report, "NOT protected") {
+	if report := applyFile(path); !strings.Contains(report, "NOT protected") {
 		t.Fatalf("zero cgroup report = %q", report)
 	}
 }
@@ -259,7 +267,7 @@ func TestApplyNeverRaisesConcurrentLower(t *testing.T) {
 	for i := 0; i < 2000; i++ {
 		debug.SetMemoryLimit(16 * giB)
 		done := make(chan struct{})
-		go func() { defer close(done); _ = apply(path) }()
+		go func() { defer close(done); _ = applyFile(path) }()
 		runtime.Gosched() // let Apply read current before the lower lands
 		debug.SetMemoryLimit(1 * giB)
 		<-done
@@ -335,7 +343,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 	// Shadow: would-clamp reported with metric, limit untouched.
 	t.Setenv(modeEnv, "shadow")
 	debug.SetMemoryLimit(16 * giB)
-	report := apply(path)
+	report := applyFile(path)
 	if got := debug.SetMemoryLimit(-1); got != 16*giB {
 		t.Fatalf("shadow changed limit to %d (report %q)", got, report)
 	}
@@ -349,7 +357,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 	// Off: opt-out preserves the operator limit (unlike GOMEMLIMIT=off).
 	t.Setenv(modeEnv, "off")
 	debug.SetMemoryLimit(16 * giB)
-	report = apply(path)
+	report = applyFile(path)
 	if got := debug.SetMemoryLimit(-1); got != 16*giB {
 		t.Fatalf("mode=off changed limit to %d (report %q)", got, report)
 	}
@@ -361,7 +369,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 	// Invalid mode: no override on a typo, value never echoed.
 	t.Setenv(modeEnv, "shdaow\nFAKE")
 	debug.SetMemoryLimit(16 * giB)
-	report = apply(path)
+	report = applyFile(path)
 	if got := debug.SetMemoryLimit(-1); got != 16*giB {
 		t.Fatalf("invalid mode changed limit to %d (report %q)", got, report)
 	}
@@ -374,7 +382,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 	// Enforce metric: exact headroom oracle 17179869184-15461882265.
 	t.Setenv(modeEnv, "")
 	debug.SetMemoryLimit(16 * giB)
-	report = apply(path)
+	report = applyFile(path)
 	for _, want := range []string{"mode=enforce action=clamped", "gomemlimit_after=15461882265",
 		"gomemlimit_target=15461882265", "headroom_bytes=1717986919", "RUNTIMEBUDGET_MODE=off to opt out"} {
 		if !strings.Contains(report, want) {
@@ -387,7 +395,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 	t.Setenv("GOMEMLIMIT", "off")
 	t.Setenv(modeEnv, "shadow")
 	debug.SetMemoryLimit(math.MaxInt64)
-	report = apply(path)
+	report = applyFile(path)
 	if got := debug.SetMemoryLimit(-1); got != math.MaxInt64 {
 		t.Fatalf("shadow+GOMEMLIMIT=off changed limit to %d (report %q)", got, report)
 	}
@@ -399,7 +407,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 	}
 	t.Setenv(modeEnv, "")
 	debug.SetMemoryLimit(math.MaxInt64)
-	report = apply(path)
+	report = applyFile(path)
 	if got := debug.SetMemoryLimit(-1); got != math.MaxInt64 {
 		t.Fatalf("enforce+GOMEMLIMIT=off changed limit to %d (report %q)", got, report)
 	}
@@ -452,7 +460,7 @@ func TestApplyBoundField(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(modeEnv, tc.mode)
 			debug.SetMemoryLimit(16 * giB)
-			report := apply(tc.path)
+			report := applyFile(tc.path)
 			if !strings.Contains(report, tc.want) || strings.Count(report, "bound=") != 1 {
 				t.Fatalf("report = %q, want exactly one %q", report, tc.want)
 			}
@@ -467,7 +475,7 @@ func TestApplyBoundField(t *testing.T) {
 	// Enforce clamp line is bound=ok by construction.
 	t.Setenv(modeEnv, "")
 	debug.SetMemoryLimit(16 * giB)
-	if report := apply(write("17179869184\n")); !strings.Contains(report, "action=clamped bound=ok cgroup_max=17179869184") {
+	if report := applyFile(write("17179869184\n")); !strings.Contains(report, "action=clamped bound=ok cgroup_max=17179869184") {
 		t.Fatalf("clamped report = %q", report)
 	}
 }

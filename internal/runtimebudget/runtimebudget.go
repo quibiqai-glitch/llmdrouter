@@ -132,23 +132,24 @@ func boundState(contents string, readErr error) string {
 // Apply clamps the Go soft memory limit to 90% of the cgroup limit
 // and logs the result.
 func Apply() {
-	report := apply(defaultCgroupMemoryMaxPath)
+	raw, readErr := os.ReadFile(defaultCgroupMemoryMaxPath)
+	report := apply(raw, readErr)
 	slog.Info("runtime memory limit", "report", report, "gomemlimit", debug.SetMemoryLimit(-1))
 }
 
-// apply reads the cgroup limit at path and lowers the Go soft memory
+// apply takes the cgroup limit contents Apply read from the fixed
+// cgroup path and lowers the Go soft memory
 // limit to effectiveLimit when that is below the current limit. An
 // explicit GOMEMLIMIT=off is respected and never overridden. Any read
 // failure reports no bound and changes nothing: local runs without a
 // cgroup limit keep the runtime default.
-func apply(path string) string {
+func apply(raw []byte, readErr error) string {
 	mode := os.Getenv(modeEnv)
 	if mode == "" {
 		mode = "enforce"
 	}
 	current := debug.SetMemoryLimit(-1)
-	// Read the bound before mode branches so every report carries it.
-	raw, readErr := os.ReadFile(path)
+	// The bound is read before mode branches so every report carries it.
 	cgroupMax := int64(0)
 	if readErr == nil {
 		cgroupMax = parseCgroupMemoryMax(string(raw))

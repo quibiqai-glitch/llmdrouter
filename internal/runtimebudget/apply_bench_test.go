@@ -36,6 +36,6 @@ func BenchmarkApplyClamp(b *testing.B) {
 	defer debug.SetMemoryLimit(prev)
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = apply(path)
+		_ = applyFile(path)
 	}
 }
