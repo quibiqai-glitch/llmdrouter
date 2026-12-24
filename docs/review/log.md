@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-24
+
+* **Update**: Routed `pkg/common/sockopt/*.go` to [unencoded_runtime_hazards.md](rules/unencoded_runtime_hazards.md) and `pkg/common/sockopt/sockopttest/**` to `None (AGENTS.md and repo search only)` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) when adding the shared socket-option package, and regenerated [`docs/review_playbook.md`](../review_playbook.md).
+
 ## 2026-12-22
 
 * **Update**: Settled [Plugin panics recovered at the call, failing the affected request](decisions/plugin_panic_isolation.md) with Position A, as decided in `#5567`: moved it from `open_questions/` to `decisions/` and updated [unencoded_runtime_hazards.md](rules/unencoded_runtime_hazards.md), [open_questions/index.md](open_questions/index.md) and [decisions/index.md](decisions/index.md) (`#2105`).
