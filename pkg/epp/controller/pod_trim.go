@@ -27,7 +27,7 @@ import (
 const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 
 // TrimPodForCache is a cache TransformFunc for Pods. It keeps only the fields
-// EPP consumers read at bd03302: identity/labels/annotations (datastore,
+// EPP consumers read: identity/labels/annotations (datastore,
 // discovery), deletionTimestamp + Ready condition (podutil.IsPodReady),
 // status.podIP/hostIP (datastore endpoint metadata), spec.nodeName
 // (topology extractor), spec.containers[].{name,command,args,ports}
@@ -36,7 +36,7 @@ const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 // before the object enters the informer cache, on every replica.
 // Init/ephemeral containers are dropped too (census must confirm no
 // consumer). Kept slices/maps are shared with the pre-trim object:
-// consumers must not mutate cached objects (aliasing contract, F7).
+// consumers must not mutate cached objects (aliasing contract).
 // Idempotent: re-trimming a trimmed Pod is a no-op in effect.
 func TrimPodForCache(in any) (any, error) {
 	switch pod := in.(type) {
