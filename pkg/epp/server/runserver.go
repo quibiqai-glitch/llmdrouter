@@ -20,7 +20,6 @@ package server
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -42,7 +41,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/internal/runnable"
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
-	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
@@ -58,15 +57,17 @@ type ExtProcServerRunner struct {
 	// When set, GrpcPort is ignored. Reserving the port in advance of this
 	// runnable starting closes the window in which another process can take a
 	// port that was selected but not yet bound.
-	GrpcListener            net.Listener
-	ControllerCfg           controller.ControllerConfig
-	SecureServing           bool
-	HealthChecking          bool
-	CertPath                string
-	EnableCertReload        bool
-	TLSMinVersion           uint16
-	TLSCipherSuites         []uint16
-	ClientCAs               *x509.CertPool
+	GrpcListener     net.Listener
+	ControllerCfg    controller.ControllerConfig
+	SecureServing    bool
+	HealthChecking   bool
+	CertPath         string
+	EnableCertReload bool
+	TLSMinVersion    uint16
+	TLSCipherSuites  []uint16
+	// ClientCAFile, when set, requires verified client certificates
+	// against this CA bundle (rotating); empty accepts any client.
+	ClientCAFile            string
 	GRPCMaxRecvMsgSize      int
 	GRPCMaxSendMsgSize      int
 	RequestBodyTimeout      time.Duration
@@ -101,7 +102,7 @@ func NewExtProcServerRunner(
 		EnableCertReload:        opts.EnableCertReload,
 		TLSMinVersion:           opts.TLSMinVersionValue(),
 		TLSCipherSuites:         opts.TLSCipherSuiteValues(),
-		ClientCAs:               opts.ClientCAPool(),
+		ClientCAFile:            opts.ClientCAFile,
 		GRPCMaxRecvMsgSize:      opts.GRPCMaxRecvMsgSize,
 		GRPCMaxSendMsgSize:      opts.GRPCMaxSendMsgSize,
 		RequestBodyTimeout:      opts.RequestBodyTimeout,
@@ -159,6 +160,34 @@ func KeepaliveEnforcementPolicy() grpc.ServerOption {
 // credentials, gRPC server, listener) and is serving.
 func (r *ExtProcServerRunner) Serving() bool { return r.serving.Load() }
 
+// listenerTLSConfig builds the serving listener's TLS config from the
+// runner's overrides through the shared profile: TLS 1.2 floor (a lower
+// configured minimum is clamped up, never honored), configured cipher
+// suites, h2 ALPN, and client-certificate verification iff ClientCAFile
+// is set (empty keeps accepting any client, the existing default). With
+// cert reload the leaf pair is reloaded per handshake by the profile;
+// otherwise cert is the static leaf loaded by the caller.
+func (r *ExtProcServerRunner) listenerTLSConfig(cert tls.Certificate) (*tls.Config, error) {
+	src := tlsprofile.Source{
+		CAFile:       r.ClientCAFile,
+		CipherSuites: r.TLSCipherSuites,
+		NextProtos:   []string{"h2"},
+	}
+	if r.TLSMinVersion > tls.VersionTLS12 {
+		// Only an upgrade is passed through: the profile floor is
+		// TLS 1.2 and rejects lower values, where the legacy
+		// override clamped them up to the floor.
+		src.MinVersion = r.TLSMinVersion
+	}
+	if r.CertPath != "" && r.EnableCertReload {
+		src.CertFile = filepath.Join(r.CertPath, "tls.crt")
+		src.KeyFile = filepath.Join(r.CertPath, "tls.key")
+	} else {
+		src.Leaf = &cert
+	}
+	return src.ListenerConfig()
+}
+
 // AsRunnable returns a Runnable that can be used to start the ext-proc gRPC server.
 // The runnable implements LeaderElectionRunnable with leader election disabled.
 func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
@@ -186,30 +215,14 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 				}
 			}
 
-			if r.CertPath != "" && r.EnableCertReload {
-				reloader, err := common.NewCertReloader(ctx, r.CertPath, &cert)
-				if err != nil {
-					return fmt.Errorf("start certificate reloader: %w", err)
-				}
-				tlsCfg := &tls.Config{
-					GetCertificate: func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
-						return reloader.Get(), nil
-					},
-					NextProtos: []string{"h2"},
-				}
-				r.applyTLSOverrides(tlsCfg)
-				creds = credentials.NewTLS(tlsCfg)
-			} else {
-				tlsCfg := &tls.Config{
-					Certificates: []tls.Certificate{cert},
-					NextProtos:   []string{"h2"},
-				}
-				r.applyTLSOverrides(tlsCfg)
-				creds = credentials.NewTLS(tlsCfg)
+			tlsCfg, err := r.listenerTLSConfig(cert)
+			if err != nil {
+				return fmt.Errorf("build listener TLS config: %w", err)
 			}
+			creds = credentials.NewTLS(tlsCfg)
 		}
 
-		logger.Info("server TLS", "tls", r.SecureServing, "cert_path", r.CertPath, "client_ca", r.ClientCAs != nil)
+		logger.Info("server TLS", "tls", r.SecureServing, "cert_path", r.CertPath, "client_ca", r.ClientCAFile != "")
 
 		var grpcOpts []grpc.ServerOption
 		if creds != nil {
@@ -296,21 +309,4 @@ func grpcReceiveWindows(bodyLimit int64) (streamWin, connWin int32) {
 	cw := min(max(bodyLimit/8, minWindow), maxConnWin)
 	sw := min(cw, maxStreamWin)
 	return int32(sw), int32(cw) //#nosec G115 -- both values are bounded in [256 KiB, 16 MiB]
-}
-
-// applyTLSOverrides sets MinVersion, CipherSuites and client certificate
-// verification on cfg. MinVersion is a literal so gosec/CodeQL can resolve it
-// statically; the configured value applies only as an upgrade.
-func (r *ExtProcServerRunner) applyTLSOverrides(cfg *tls.Config) {
-	cfg.MinVersion = tls.VersionTLS12
-	if r.TLSMinVersion > tls.VersionTLS12 {
-		cfg.MinVersion = r.TLSMinVersion
-	}
-	if len(r.TLSCipherSuites) > 0 {
-		cfg.CipherSuites = r.TLSCipherSuites
-	}
-	if r.ClientCAs != nil {
-		cfg.ClientCAs = r.ClientCAs
-		cfg.ClientAuth = tls.RequireAndVerifyClientCert
-	}
 }

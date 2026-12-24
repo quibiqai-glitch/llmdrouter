@@ -36,7 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -350,24 +350,20 @@ func serveMetrics(ctx context.Context, port int, certDir string, lis net.Listene
 	return nil
 }
 
-// metricsTLSConfig loads and reloads the certificate used by the metrics server.
-func metricsTLSConfig(ctx context.Context, certDir string) (*tls.Config, error) {
-	certFile := filepath.Join(certDir, "tls.crt")
-	keyFile := filepath.Join(certDir, "tls.key")
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, fmt.Errorf("%w: load key pair from cert %q and key %q: %w", errMetricsTLS, certFile, keyFile, err)
+// metricsTLSConfig loads and reloads the certificate used by the metrics
+// server through the shared tlsprofile:
+// rotation is stat per handshake, and a failed reload fails that
+// handshake closed and retries on the next, where the old fsnotify
+// reloader kept serving the previous certificate. No client CA is
+// configured here today, so client authentication stays accept-any.
+func metricsTLSConfig(_ context.Context, certDir string) (*tls.Config, error) {
+	src := tlsprofile.Source{
+		CertFile: filepath.Join(certDir, "tls.crt"),
+		KeyFile:  filepath.Join(certDir, "tls.key"),
 	}
-
-	reloader, err := common.NewCertReloader(ctx, certDir, &cert)
+	cfg, err := src.ListenerConfig()
 	if err != nil {
-		return nil, fmt.Errorf("%w: start certificate reloader: %w", errMetricsTLS, err)
+		return nil, fmt.Errorf("%w: load key pair from cert %q and key %q: %w", errMetricsTLS, src.CertFile, src.KeyFile, err)
 	}
-
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			return reloader.Get(), nil
-		},
-	}, nil
+	return cfg, nil
 }

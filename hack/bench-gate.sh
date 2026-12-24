@@ -70,6 +70,18 @@ PROFILE_BUDGET_S=${PROFILE_BUDGET_S:-120}
 # EXTRA_SELECTION: space-separated pkg|regex entries from the changed-file
 # selector; capped at 3 so a wide PR cannot become the nightly suite.
 EXTRA_SELECTION=${EXTRA_SELECTION:-}
+# BENCH_GATE_ALLOW_MISSING: comma-separated packages whose benchmarks
+# may be one-sided (e.g. a package this PR introduces, absent on base).
+# The checker warns on those instead of failing; the shell must not die
+# compiling a package directory that does not exist on one side.
+BENCH_GATE_ALLOW_MISSING=${BENCH_GATE_ALLOW_MISSING:-}
+
+allow_missing() {
+  case ",$BENCH_GATE_ALLOW_MISSING," in
+    *",$1,"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 # Hot-path packages with deterministic, service-free benchmarks. Sub-cases
 # are named explicitly so the gate stays in single-digit minutes; the
@@ -136,6 +148,10 @@ for entry in "${SELECTION[@]}"; do
   for side in base pr; do
     dir=$BASE_DIR
     [ "$side" = pr ] && dir=$PR_DIR
+    if [ ! -d "$dir/$pkg" ] && allow_missing "$pkg"; then
+      echo "skipping $side $pkg: package absent on $side (one-sided, allowlisted)"
+      continue
+    fi
     echo "compiling $side $pkg"
     (cd "$dir" && go test -c -o "$OUT_DIR/$side-$(slug "$pkg").test" "./$pkg/")
   done
@@ -149,6 +165,10 @@ run_side() {
   local -a benches
   for entry in "${SELECTION[@]}"; do
     pkg=${entry%%|*}
+    # One-sided allowlisted package: no binary on this side, nothing
+    # to run; the other side's samples still land in its file and the
+    # checker reports them as an allowlisted one-sided warning.
+    [ -x "$OUT_DIR/$side-$(slug "$pkg").test" ] || continue
     IFS='|' read -ra benches <<<"${entry#*|}"
     for bench in "${benches[@]}"; do
       {
@@ -246,11 +266,13 @@ set -e
 phase gate
 
 if [ "$ESCAPE" = 1 ]; then
-  pkgs=()
-  for entry in "${SELECTION[@]}"; do pkgs+=("./${entry%%|*}/"); done
   for side in base pr; do
     dir=$BASE_DIR
     [ "$side" = pr ] && dir=$PR_DIR
+    pkgs=()
+    for entry in "${SELECTION[@]}"; do
+      [ -d "$dir/${entry%%|*}" ] && pkgs+=("./${entry%%|*}/")
+    done
     # Strip line:col so unrelated line shifts do not churn the diff;
     # keep occurrence counts so a new escape site still shows.
     (cd "$dir" && go build -gcflags='-m' "${pkgs[@]}" 2>&1 \

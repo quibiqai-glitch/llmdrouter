@@ -25,7 +25,7 @@ import (
 	"slices"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
-	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 )
 
 // tlsProfile holds the parsed form of the TLS version and cipher suite
@@ -62,43 +62,40 @@ func parseTLSProfile(minVersion string, cipherSuites []string) (tlsProfile, erro
 	return profile, nil
 }
 
-// listenerTLSConfig builds the TLS configuration for the inference listener.
-// With a certificate directory the key pair is loaded from tls.crt and tls.key
-// and rotation is picked up without a restart. Without it, a self-signed
-// certificate is generated, which is often used for testing.
-func (s *Server) listenerTLSConfig(ctx context.Context) (*tls.Config, error) {
-	cfg := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
+// listenerTLSConfig builds the TLS configuration for the inference listener
+// through the shared tlsprofile. With a
+// certificate directory the key pair is loaded from tls.crt and tls.key
+// and rotation is picked up without a restart (stat per handshake; a
+// failed reload fails that handshake closed and retries on the next,
+// where the old fsnotify reloader kept serving the previous certificate).
+// Without it, a self-signed certificate is generated, which is often used
+// for testing. No client CA is configured on this listener today, so
+// client authentication stays accept-any: no default is flipped.
+// parseTLSProfile already rejects a configured version below TLS 1.2;
+// the profile floor is TLS 1.2 and only ever upgrades it.
+func (s *Server) listenerTLSConfig(_ context.Context) (*tls.Config, error) {
+	src := tlsprofile.Source{
 		CipherSuites: s.tls.cipherSuites,
 	}
-	// MinVersion is a literal so gosec/CodeQL can resolve it statically;
-	// parseTLSProfile already rejects a configured version below TLS 1.2.
+	// Only an upgrade is passed through: the profile floor is TLS 1.2,
+	// exactly the legacy clamp.
 	if s.tls.minVersion > tls.VersionTLS12 {
-		cfg.MinVersion = s.tls.minVersion
+		src.MinVersion = s.tls.minVersion
 	}
-
 	if s.certPath == "" {
 		cert, err := tlsutil.CreateSelfSignedTLSCertificate(serverLog)
 		if err != nil {
 			return nil, fmt.Errorf("create self-signed certificate: %w", err)
 		}
-		cfg.Certificates = []tls.Certificate{cert}
-		return cfg, nil
+		src.Leaf = &cert
+		return src.ListenerConfig()
 	}
 
-	certFile := filepath.Join(s.certPath, "tls.crt")
-	keyFile := filepath.Join(s.certPath, "tls.key")
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	src.CertFile = filepath.Join(s.certPath, "tls.crt")
+	src.KeyFile = filepath.Join(s.certPath, "tls.key")
+	cfg, err := src.ListenerConfig()
 	if err != nil {
-		return nil, fmt.Errorf("load key pair from cert %q and key %q: %w", certFile, keyFile, err)
-	}
-
-	reloader, err := common.NewCertReloader(ctx, s.certPath, &cert)
-	if err != nil {
-		return nil, fmt.Errorf("start certificate reloader: %w", err)
-	}
-	cfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		return reloader.Get(), nil
+		return nil, fmt.Errorf("load key pair from cert %q and key %q: %w", src.CertFile, src.KeyFile, err)
 	}
 	return cfg, nil
 }

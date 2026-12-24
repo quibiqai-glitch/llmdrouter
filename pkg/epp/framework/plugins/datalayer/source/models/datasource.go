@@ -50,6 +50,10 @@ type modelsDatasourceParams struct {
 	// target can require+verify the client.
 	ClientCertPath string `json:"clientCertPath"`
 	ClientKeyPath  string `json:"clientKeyPath"`
+	// ServerName is the name verified on the target certificate instead of the dial address.
+	ServerName string `json:"serverName"`
+	// AllowedURIPrefixes requires a target URI SAN with one of these prefixes.
+	AllowedURIPrefixes []string `json:"allowedURIPrefixes"`
 	// Interval is the scrape period (e.g. "5s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
@@ -99,10 +103,12 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 	// discovery modes point at a separate metrics listener.
 	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
-			SkipVerify:     cfg.InsecureSkipVerify,
-			CACertPath:     cfg.CACertPath,
-			ClientCertPath: cfg.ClientCertPath,
-			ClientKeyPath:  cfg.ClientKeyPath,
+			SkipVerify:         cfg.InsecureSkipVerify,
+			CACertPath:         cfg.CACertPath,
+			ClientCertPath:     cfg.ClientCertPath,
+			ClientKeyPath:      cfg.ClientKeyPath,
+			ServerName:         cfg.ServerName,
+			AllowedURIPrefixes: cfg.AllowedURIPrefixes,
 		},
 		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint(), intervalOpt, sharedOpt)
 	if err != nil {

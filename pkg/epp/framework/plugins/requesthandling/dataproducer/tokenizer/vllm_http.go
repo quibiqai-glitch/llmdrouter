@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +32,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -44,6 +44,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/time/rate"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
@@ -307,6 +308,10 @@ func newRenderTransport(cfg *vllmConfig) (*http.Transport, error) {
 			return nil, err
 		}
 		t.TLSClientConfig = tlsCfg
+		// Inject the dial host as verification name so a verified
+		// render endpoint dialed by IP checks the IP SAN, as the
+		// legacy static check did.
+		t.DialTLSContext = tlsprofile.DialTLSContext(tlsCfg, t.DialContext, t.TLSHandshakeTimeout)
 	}
 	return t, nil
 }
@@ -316,26 +321,48 @@ func (c *vllmConfig) hasTLS() bool {
 }
 
 func renderTLSConfig(cfg *vllmConfig) (*tls.Config, error) {
-	tc := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify} //#nosec
-
-	if !cfg.InsecureSkipVerify && cfg.CACertPath != "" {
-		pem, err := os.ReadFile(cfg.CACertPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading render CA cert %s: %w", cfg.CACertPath, err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("no valid CA certs in %s", cfg.CACertPath)
-		}
-		tc.RootCAs = pool
+	// The render dialer goes through the
+	// shared tlsprofile, mapping the three legacy states exactly, no
+	// default flipped: insecureSkipVerify stays explicit unverified
+	// dialing (a configured CA bundle was already ignored in that
+	// state, and still is; the client leaf is still presented),
+	// caCertPath verifies against that bundle (now resolved per
+	// handshake, so CA and leaf rotation land without a restart), and
+	// neither verifies against the system roots and the dial hostname.
+	// The profile adds the TLS 1.2 floor this dialer previously lacked
+	// (it set no MinVersion, so Go's default applied) and a client
+	// session cache.
+	if cfg.InsecureSkipVerify {
+		log.Log.Info("insecureSkipVerify: render endpoint certificate is not verified",
+			"source", "tokenizer/vllm-render")
 	}
-
-	if cfg.ClientCertPath != "" || cfg.ClientKeyPath != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.ClientCertPath, cfg.ClientKeyPath)
-		if err != nil {
+	src := tlsprofile.Source{
+		CertFile:           cfg.ClientCertPath,
+		KeyFile:            cfg.ClientKeyPath,
+		SystemRoots:        !cfg.InsecureSkipVerify && cfg.CACertPath == "",
+		InsecureSkipVerify: cfg.InsecureSkipVerify,
+	}
+	if !cfg.InsecureSkipVerify {
+		src.CAFile = cfg.CACertPath
+	}
+	tc, err := src.ClientConfig()
+	if err != nil {
+		// Preserve the legacy error identity callers and tests match
+		// on; the profile sentinels cover missing files too. When
+		// both the CA bundle and the client leaf are bad, the leaf
+		// error now wins (the profile loads it first), where the
+		// legacy code reported the CA first.
+		switch {
+		case errors.Is(err, tlsprofile.ErrNoValidCA):
+			return nil, fmt.Errorf("no valid CA certs in %s: %w", cfg.CACertPath, err)
+		case errors.Is(err, tlsprofile.ErrLoadLeaf),
+			(cfg.ClientCertPath == "") != (cfg.ClientKeyPath == ""):
 			return nil, fmt.Errorf("loading render client cert: %w", err)
+		case cfg.CACertPath != "" && !cfg.InsecureSkipVerify:
+			return nil, fmt.Errorf("reading render CA cert %s: %w", cfg.CACertPath, err)
+		default:
+			return nil, err
 		}
-		tc.Certificates = []tls.Certificate{cert}
 	}
 	return tc, nil
 }

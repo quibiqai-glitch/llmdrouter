@@ -18,7 +18,6 @@ limitations under the License.
 package server
 
 import (
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -39,6 +38,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 )
@@ -471,6 +471,8 @@ var (
 )
 
 // ConfigureMetricsTLS enables TLS, and optional client mTLS, on the metrics server.
+// The client-auth and TLS-floor policy is the shared tlsprofile delegated
+// listener; controller-runtime keeps leaf ownership.
 func ConfigureMetricsTLS(opts *Options, mo *metricsserver.Options) error {
 	if opts.MetricsCertDir == "" && opts.MetricsClientCAFile == "" {
 		return nil
@@ -479,24 +481,23 @@ func ConfigureMetricsTLS(opts *Options, mo *metricsserver.Options) error {
 	if opts.MetricsCertDir != "" {
 		mo.CertDir = opts.MetricsCertDir
 	}
-	var clientCAs *x509.CertPool
-	if opts.MetricsClientCAFile != "" {
-		caPEM, err := os.ReadFile(opts.MetricsClientCAFile)
-		if err != nil {
-			return fmt.Errorf("%w %s: %v", errReadMetricsClientCA, opts.MetricsClientCAFile, err)
-		}
-		clientCAs = x509.NewCertPool()
-		if !clientCAs.AppendCertsFromPEM(caPEM) {
+	// controller-runtime owns the metrics listener and its CertDir leaf
+	// (loaded/watched after TLSOpts run); the profile contributes only
+	// the mutator closure. Validation and the eager client-CA load
+	// happen here, where an error can still be returned. No identity
+	// prefixes: there is no flag plumbing for them in this slice.
+	apply, err := tlsprofile.Source{CAFile: opts.MetricsClientCAFile}.DelegatedListener()
+	if err != nil {
+		switch {
+		case errors.Is(err, tlsprofile.ErrNoValidCA):
 			return fmt.Errorf("%w: %s", errNoValidMetricsCA, opts.MetricsClientCAFile)
+		case errors.Is(err, tlsprofile.ErrReadCA):
+			return fmt.Errorf("%w %s: %v", errReadMetricsClientCA, opts.MetricsClientCAFile, err)
+		default:
+			return err
 		}
 	}
-	mo.TLSOpts = append(mo.TLSOpts, func(c *tls.Config) {
-		c.MinVersion = tls.VersionTLS12
-		if clientCAs != nil {
-			c.ClientCAs = clientCAs
-			c.ClientAuth = tls.RequireAndVerifyClientCert
-		}
-	})
+	mo.TLSOpts = append(mo.TLSOpts, apply)
 	return nil
 }
 

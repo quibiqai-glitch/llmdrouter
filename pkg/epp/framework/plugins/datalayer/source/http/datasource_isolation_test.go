@@ -42,6 +42,7 @@ func TestHTTPDataSource_ClientIsolation(t *testing.T) {
 	assert.True(t, ok)
 	assert.NotNil(t, t1.TLSClientConfig)
 	assert.False(t, t1.TLSClientConfig.InsecureSkipVerify)
+	assert.NotNil(t, t1.TLSClientConfig.VerifyConnection)
 
 	// Verify ds2 uses isolated transport config and does not pollute ds1
 	cl2, ok := ds2.client.(*client)
@@ -50,7 +51,10 @@ func TestHTTPDataSource_ClientIsolation(t *testing.T) {
 	assert.True(t, ok)
 	assert.NotNil(t, t2.TLSClientConfig)
 	assert.True(t, t2.TLSClientConfig.InsecureSkipVerify)
+	assert.Nil(t, t2.TLSClientConfig.VerifyConnection)
+	assert.NotSame(t, t1.TLSClientConfig, t2.TLSClientConfig)
 
 	// Verify ds1 remains false (no configuration pollution)
 	assert.False(t, t1.TLSClientConfig.InsecureSkipVerify)
+	assert.NotNil(t, t1.TLSClientConfig.VerifyConnection)
 }
