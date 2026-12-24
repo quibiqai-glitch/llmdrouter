@@ -55,9 +55,16 @@ def slope(points):
 
 
 def main(argv):
+    if len(argv) < 2:
+        print("FAIL no input files")
+        return 1
     rc = 0
     for path in argv[1:]:
         data, alloc_bad = parse(path)
+        if not data:
+            rc = 1
+            print(f"FAIL no benchmark lines parsed in {path}")
+            continue
         print(f"== {path} ==")
         if alloc_bad:
             rc = 1
