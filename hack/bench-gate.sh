@@ -171,7 +171,7 @@ if [ "$TAIL" = 1 ]; then
   TAIL_PKG="pkg/epp/flowcontrol/benchmark"
   PIN2=()
   if command -v taskset >/dev/null 2>&1; then
-    PIN2=(taskset -c 0,1)
+    PIN2=(taskset -c "0,1")
   fi
   for side in base pr; do
     dir=$BASE_DIR
