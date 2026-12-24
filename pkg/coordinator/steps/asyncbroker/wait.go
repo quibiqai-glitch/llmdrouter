@@ -27,6 +27,15 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// resultPubSub is the pub/sub surface the waiter uses. The concrete
+// implementation is *redis.PubSub.
+type resultPubSub interface {
+	Subscribe(ctx context.Context, channels ...string) error
+	Unsubscribe(ctx context.Context, channels ...string) error
+	Channel(opts ...redis.ChannelOption) <-chan *redis.Message
+	Close() error
+}
+
 // asyncResultWaiter implements the multiplexed wait-mode wake-up: one Redis
 // pub/sub connection per coordinator replica, on which each waiting handler
 // subscribes to its own result key's keyspace-notification channel before
@@ -35,7 +44,7 @@ import (
 // are fire and forget, so waiters keep a slow backup poll.
 type asyncResultWaiter struct {
 	rdb    *redis.Client
-	pubsub *redis.PubSub
+	pubsub resultPubSub
 	prefix string // keyspace channel prefix, "__keyspace@<db>__:"
 
 	mu sync.Mutex
@@ -44,6 +53,11 @@ type asyncResultWaiter struct {
 	// channel name keeps a list and the pub/sub subscription is held until
 	// the last waiter leaves.
 	waiters map[string][]chan struct{}
+	// closing holds one done channel per channel whose last waiter left
+	// and whose unsubscribe is still in flight. A register for that
+	// channel waits on the done channel so its subscribe is ordered
+	// after the unsubscribe. Guarded by mu.
+	closing map[string]chan struct{}
 }
 
 // asyncNotificationsEnabled reports whether the Redis server's keyspace
@@ -63,6 +77,7 @@ func newAsyncResultWaiter(ctx context.Context, rdb *redis.Client, db int, logger
 		rdb:     rdb,
 		prefix:  fmt.Sprintf("__keyspace@%d__:", db),
 		waiters: make(map[string][]chan struct{}),
+		closing: make(map[string]chan struct{}),
 	}
 	w.pubsub = rdb.Subscribe(ctx)
 	go w.receive(ctx, logger)
@@ -96,53 +111,88 @@ func (w *asyncResultWaiter) receive(ctx context.Context, logger logr.Logger) {
 // register subscribes to the key's notification channel and returns a wake
 // channel plus a cleanup func. Callers must check the key AFTER register
 // returns: a result that landed before the subscription is only found by
-// that check.
+// that check. If the channel's previous subscription is still being torn
+// down, register waits for that unsubscribe to finish before subscribing,
+// so the subscribe is ordered after it on the connection; context
+// cancellation during that wait returns an error and registers nothing.
 func (w *asyncResultWaiter) register(ctx context.Context, key string) (<-chan struct{}, func(), error) {
 	channel := w.prefix + key
 	wake := make(chan struct{}, 1)
-	w.mu.Lock()
-	first := len(w.waiters[channel]) == 0
-	w.waiters[channel] = append(w.waiters[channel], wake)
-	w.mu.Unlock()
-	if first {
-		if err := w.pubsub.Subscribe(ctx, channel); err != nil {
-			w.mu.Lock()
-			w.removeWaiter(channel, wake)
-			w.mu.Unlock()
-			return nil, nil, err
-		}
-	}
-	cleanup := func() {
-		// Unsubscribe with a fresh context: cleanup runs on request exit,
-		// when the request context may already be canceled. The lock is held
-		// across the unsubscribe so a waiter registering concurrently either
-		// sees remaining waiters (no unsubscribe) or an empty list (it
-		// re-subscribes, ordered after this unsubscribe on the connection).
-		unsubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+	for {
 		w.mu.Lock()
-		defer w.mu.Unlock()
-		if w.removeWaiter(channel, wake) == 0 {
+		if done, ok := w.closing[channel]; ok {
+			w.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		first := len(w.waiters[channel]) == 0
+		w.waiters[channel] = append(w.waiters[channel], wake)
+		w.mu.Unlock()
+		if first {
+			if err := w.pubsub.Subscribe(ctx, channel); err != nil {
+				w.mu.Lock()
+				_, _ = w.removeWaiter(channel, wake)
+				w.mu.Unlock()
+				return nil, nil, err
+			}
+		}
+		cleanup := func() {
+			w.mu.Lock()
+			remaining, removed := w.removeWaiter(channel, wake)
+			if !removed || remaining > 0 {
+				w.mu.Unlock()
+				return
+			}
+			if w.closing == nil {
+				w.closing = make(map[string]chan struct{})
+			}
+			done := make(chan struct{})
+			w.closing[channel] = done
+			w.mu.Unlock()
+			// The unsubscribe runs outside w.mu so a slow teardown does
+			// not stall registers or wake delivery on other channels.
+			// The closing entry orders a same-channel register after
+			// this unsubscribe. It is cleared even when the unsubscribe
+			// fails or times out: the next register's subscribe
+			// re-asserts the subscription.
+			defer func() {
+				w.mu.Lock()
+				if w.closing[channel] == done {
+					delete(w.closing, channel)
+					close(done)
+				}
+				w.mu.Unlock()
+			}()
+			// Unsubscribe with a fresh context: cleanup runs on request
+			// exit, when the request context may already be canceled.
+			unsubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
 			_ = w.pubsub.Unsubscribe(unsubCtx, channel)
 		}
+		return wake, cleanup, nil
 	}
-	return wake, cleanup, nil
 }
 
 // removeWaiter drops wake from the channel's list and reports how many
-// waiters remain. The caller holds w.mu.
-func (w *asyncResultWaiter) removeWaiter(channel string, wake chan struct{}) int {
+// waiters remain and whether wake was present. The caller holds w.mu.
+func (w *asyncResultWaiter) removeWaiter(channel string, wake chan struct{}) (int, bool) {
 	list := w.waiters[channel]
+	removed := false
 	for i, c := range list {
 		if c == wake {
 			list = append(list[:i], list[i+1:]...)
+			removed = true
 			break
 		}
 	}
 	if len(list) == 0 {
 		delete(w.waiters, channel)
-		return 0
+		return 0, removed
 	}
 	w.waiters[channel] = list
-	return len(list)
+	return len(list), removed
 }
