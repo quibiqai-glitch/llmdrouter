@@ -107,6 +107,10 @@ if [ -n "$EXTRA_SELECTION" ]; then
     for core in "${SELECTION[@]}"; do
       [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
     done
+    # The selector emits "<pkg>|Benchmark" meaning every benchmark in the
+    # package; expand the bare prefix or the anchored -test.bench below
+    # (^Benchmark$) matches nothing and the package gates vacuously.
+    [ "${entry#*|}" = "Benchmark" ] && entry="${entry%|*}|Benchmark.*"
     if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
   done
   echo "extra selection: $extra_count changed-package entries (cap 3)"
@@ -197,6 +201,20 @@ for round in $(seq 1 "$ROUNDS"); do
 done
 KEPT_ROUNDS=$((ROUNDS - WARMUP_ROUNDS))
 
+# A selected package that produced no benchmark lines on the PR side
+# measured nothing (bad regex, skipped benchmark): fail, never pass
+# vacuously. Base may legitimately be one-sided; PR may not.
+ZERO_BENCH=()
+for entry in "${SELECTION[@]}"; do
+  pkg=${entry%%|*}
+  n=$(awk -v want="pkg: github.com/llm-d/llm-d-router/$pkg" '
+    $0 == want { in_pkg = 1; next }
+    /^pkg: / { in_pkg = 0 }
+    in_pkg && /^Benchmark/ { count++ }
+    END { print count + 0 }' "$OUT_DIR/pr.txt")
+  [ "$n" -gt 0 ] || ZERO_BENCH+=("$pkg")
+done
+
 CPU_MODEL=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)
 [ -n "$CPU_MODEL" ] || CPU_MODEL=$(uname -m)
 GO_VERSION=$(go version 2>/dev/null || echo unknown)
@@ -246,6 +264,10 @@ fi
   echo
   echo "Runner: CPU \`$CPU_MODEL\` ($(nproc 2>/dev/null || echo '?') cores, $(uname -m)), \`$GO_VERSION\`, GOMAXPROCS=$EFFECTIVE_GOMAXPROCS"
   echo
+  if [ "${#ZERO_BENCH[@]}" -gt 0 ]; then
+    echo "ERROR: selected packages with zero PR benchmark lines (vacuous gate): ${ZERO_BENCH[*]}"
+    echo
+  fi
   if [ "${#ONE_SIDED[@]}" -gt 0 ]; then
     echo "One-sided packages (allow-missing, present side only, no base delta): ${ONE_SIDED[*]}"
     echo
@@ -266,6 +288,7 @@ python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
 set -e
+[ "${#ZERO_BENCH[@]}" -eq 0 ] || gate_status=1
 phase gate
 
 if [ "$ESCAPE" = 1 ]; then
