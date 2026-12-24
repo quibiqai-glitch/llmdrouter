@@ -61,14 +61,22 @@ jobs:
           cache-dependency-path: head/go.sum
 
       - name: Record session identity (G7 packet header)
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DISPATCHER: ${{ github.actor }}
+          BASE_REF: ${{ inputs.base_ref || 'main' }}
+          HEAD_REF: ${{ inputs.head_ref || github.head_ref }}
+          CENSUS_REF: ${{ inputs.census_ref || 'UNKNOWN' }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
         run: |
           mkdir -p out
           {
-            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo "dispatcher: ${{ github.actor }}"
-            echo "base_ref: ${{ inputs.base_ref || 'main' }} head_ref: ${{ inputs.head_ref || github.head_ref }}"
-            echo "census_ref (G6, recorded only): ${{ inputs.census_ref || 'UNKNOWN' }}"
-            echo "runner: ${{ runner.os }} ${{ runner.arch }}"
+            echo "run: $RUN_URL"
+            echo "dispatcher: $DISPATCHER"
+            echo "base_ref: $BASE_REF head_ref: $HEAD_REF"
+            echo "census_ref (G6, recorded only): $CENSUS_REF"
+            echo "runner: $RUNNER_OS $RUNNER_ARCH"
           } | tee out/session.txt
 
       - name: Ensure bench harness present in both arms
