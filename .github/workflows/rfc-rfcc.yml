@@ -18,3 +18,7 @@ jobs:
         run: |
           go test -race -count=1 -timeout=10m ./pkg/common/error/ ./pkg/common/envoy/ ./pkg/epp/metrics/
           go test -count=1 -timeout=10m ./pkg/epp/handlers/ ./pkg/epp/proxy/
+      - name: Proof oracle + bench (exact status table, allocs)
+        run: |
+          go test -count=1 -run 'TestFormatError_ExactStatusOracle|TestFormatError_TotalOverDeclaredCodes' -v ./pkg/common/error/
+          go test -run '^$' -bench 'BenchmarkFormatError|BenchmarkBuildErrResponse' -benchmem -count=10 ./pkg/common/error/ ./pkg/common/envoy/

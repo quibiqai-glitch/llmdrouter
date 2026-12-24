@@ -321,3 +321,39 @@ func TestFormatError_InvalidHeadersDropped(t *testing.T) {
 		t.Errorf("headers = %v, want only retry-after=5", got.Headers)
 	}
 }
+
+// Exact oracle: every declared code maps to one stated HTTP status.
+// Range checks alone would pass a wrong-but-4xx mapping.
+func TestFormatError_ExactStatusOracle(t *testing.T) {
+	for code, want := range map[string]int{
+		Unknown: 500, BadRequest: 400, Unauthorized: 401, Forbidden: 403,
+		NotFound: 404, PreconditionFailed: 412, PayloadTooLarge: 413,
+		RequestTimeout: 408, Internal: 500, ServiceUnavailable: 503,
+		ModelServerError: 502, ResourceExhausted: 429, ModelServerClientError: 400,
+	} {
+		got, err := FormatError(Error{Code: code, Msg: "m"}, reqcommon.APITypeCompletions, "req-1")
+		if err != nil || got.StatusCode != want {
+			t.Errorf("code %s: got %d, %v; want %d", code, got.StatusCode, err, want)
+		}
+	}
+}
+
+func BenchmarkFormatError(b *testing.B) {
+	for _, bm := range []struct {
+		name string
+		err  error
+	}{
+		{"mapped", Error{Code: ResourceExhausted, Msg: "no capacity"}},
+		{"unmapped_plain", errors.New("boom")},
+		{"joined", errors.Join(Error{Code: BadRequest, Msg: "bad"}, errors.New("boom"))},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := FormatError(bm.err, reqcommon.APITypeCompletions, "req-1"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
