@@ -17,7 +17,8 @@ concurrency:
 jobs:
   benchmarks:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # -count=10 below: 10 samples of every benchmark, so allow for it.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -38,25 +39,29 @@ jobs:
             echo "::warning::No stored benchmark history, so this run only seeds it."
             exit 0
           fi
-          gh run download "$run_id" --repo "${{ github.repository }}" --name go-benchmark-history --dir .
+          # bench-prev/ keeps the previous raw samples for benchstat; only the
+          # history JSON belongs in the working directory root.
+          gh run download "$run_id" --repo "${{ github.repository }}" --name go-benchmark-history --dir bench-prev
+          cp bench-prev/benchmark-data.json .
 
       # ./pkg/... because the benchmarks under test/ need envtest or a live server.
+      # -count=10: one sample cannot tell a 5% regression from runner noise;
+      # ten samples let benchstat test significance (next step) and the
+      # history store the median instead of a single noisy run.
       - name: Run the benchmarks
         shell: bash
-        run: go test -short -run='^$' -bench=. -benchmem -timeout=30m ./pkg/... | tee bench-raw.txt
+        run: go test -short -run='^$' -bench=. -benchmem -count=10 -timeout=60m ./pkg/... | tee bench-raw.txt
 
-      # The go tool treats every unit as smaller-is-better, which inverts MB/s and the other rates.
-      - name: Keep ns/op only
-        shell: bash
-        run: |
-          grep -E '^pkg: |^Benchmark.* ns/op' bench-raw.txt | sed -E 's# ns/op.*# ns/op#' > bench.txt
-
-      - name: Extract B/op and allocs/op
+      # Median ns/op only: the go tool treats every unit as smaller-is-better,
+      # which inverts MB/s and the other rates, and the history holds one
+      # entry per benchmark however many samples -count took.
+      - name: Extract median ns/op, B/op and allocs/op
         id: parse-mem
         shell: bash
         run: |
           python3 hack/parse_go_bench_mem.py \
             --input bench-raw.txt \
+            --ns-output bench.txt \
             --bytes-output bench-bytes.json \
             --allocs-output bench-allocs.json
 
@@ -120,3 +125,30 @@ jobs:
           path: |
             benchmark-data.json
             bench-raw.txt
+
+      # Last, so a gate failure still leaves tonight saved as the baseline
+      # (same reasoning as the save step above) instead of failing nightly
+      # on one regression. Fail only on a regression benchstat calls
+      # significant (p<0.05) and at least 5% on the median; skipped until
+      # the previous night also stored -count=10 samples, because
+      # check_benchstat.py ignores thin baselines. benchstat is pinned so
+      # a new x/perf release cannot change gate semantics overnight, and
+      # -ignore cpu because the runner cpu: string drifts night to night
+      # and would otherwise split benchstat into zero comparisons.
+      - name: benchstat gate vs previous night
+        if: ${{ hashFiles('bench-prev/bench-raw.txt') != '' }}
+        shell: bash
+        run: |
+          go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
+          # Normalize both nights to config+Benchmark lines first: a
+          # cold-cache night's `go: downloading...` lines otherwise
+          # split benchstat into disjoint tables (zero comparisons).
+          # `|| true`: an all-noise file must reach the gate and fail
+          # closed there (exit 2), not die as a grep step failure.
+          grep -E '^(goos|goarch|pkg|cpu): |^Benchmark' bench-prev/bench-raw.txt > bench-prev-norm.txt || true
+          grep -E '^(goos|goarch|pkg|cpu): |^Benchmark' bench-raw.txt > bench-norm.txt || true
+          "$(go env GOPATH)/bin/benchstat" -alpha=0.05 -ignore cpu -format=csv \
+            bench-prev-norm.txt bench-norm.txt > benchstat.csv
+          cat benchstat.csv
+          python3 hack/check_benchstat.py < benchstat.csv
+
