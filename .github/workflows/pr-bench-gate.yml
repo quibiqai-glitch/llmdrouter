@@ -1,0 +1,248 @@
+name: PR Bench Gate
+
+# Interleaved base/PR benchmarks on one runner. The gate fails only on a
+# median allocs/op increase; ns/op is reported, not gated, because shared
+# runners measure host variance as much as code. See hack/bench-gate.sh.
+
+on:
+  pull_request:
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'hack/bench-gate.sh'
+      - 'hack/bench_gate_check.py'
+      - 'hack/select_bench_packages.py'
+      - 'hack/bench_report.py'
+      - '.github/workflows/pr-bench-gate.yml'
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Base ref to compare against'
+        required: true
+        default: 'main'
+      rounds:
+        description: 'Samples per side (20+ before claiming a speedup)'
+        required: true
+        default: '10'
+      benchtime:
+        description: 'Per-benchmark benchtime'
+        required: true
+        default: '100ms'
+      trace:
+        description: 'Capture execution traces in the profile pass'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interleaved-bench:
+    # Origin-only gate. This workflow must never run on the upstream
+    # official repository.
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.base_ref || github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: pr/go.mod
+          cache-dependency-path: |
+            pr/go.sum
+            base/go.sum
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
+      # Changed packages gate too (cap 3 in bench-gate.sh); core
+      # selection always runs. New benchmarks in changed packages are
+      # one-sided vs base, so they warn via BENCH_GATE_ALLOW_MISSING
+      # while existing benchmarks in those packages still gate allocs.
+      - name: Benchmark package selection
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          pkgs=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
+            | python3 pr/hack/select_bench_packages.py --root pr --cap 3 || true)
+          extra=""
+          allow=""
+          for raw in $pkgs; do
+            pkg=${raw#./}; pkg=${pkg%/}
+            extra="$extra $pkg|Benchmark"
+            allow="${allow:+$allow,}$pkg"
+          done
+          echo "EXTRA_SELECTION=$extra" >> "$GITHUB_ENV"
+          echo "BENCH_GATE_ALLOW_MISSING=${allow:+$allow,}pkg/epp/framework/plugins/datalayer/discovery/endpointslice,pkg/epp/framework/plugins/datalayer/cross_plugin/p2p" >> "$GITHUB_ENV"
+          echo "changed-package selection:$extra"
+
+      - name: Interleaved base/PR benchmarks
+        env:
+          ROUNDS: ${{ inputs.rounds || '11' }}
+          BENCHTIME: ${{ inputs.benchtime || '100ms' }}
+          TRACE: ${{ inputs.trace && '1' || '0' }}
+          PROFILE: '0' # demoted: rent budget exceeded in CI, dispatch only
+        run: |
+          GOPATH_BIN="$(go env GOPATH)/bin"
+          export PATH="$PATH:$GOPATH_BIN"
+          pr/hack/bench-gate.sh base pr bench-out
+
+      - name: Publish summary
+        if: ${{ !cancelled() }}
+        run: cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-gate-${{ github.event.pull_request.number || github.run_id }}
+          path: |
+            bench-out/base.txt
+            bench-out/pr.txt
+            bench-out/summary.md
+            bench-out/index.html
+            bench-out/base_escape.txt
+            bench-out/pr_escape.txt
+            bench-out/profiles/*.prof
+            bench-out/profiles/*.trace
+            bench-out/profiles/*.log
+            bench-out/profiles/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  sticky-comment:
+    # Origin-only, same-repository PRs only (fork tokens cannot comment).
+    # Posts summary.md as one comment updated in place, found by marker.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+      && github.repository == 'quibiqai-glitch/llmdrouter'
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    needs: interleaved-bench
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: bench-gate-${{ github.event.pull_request.number }}
+          path: bench-out
+      - name: Post or update bench-gate comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          marker='<!-- bench-gate -->'
+          { echo "$marker"; cat bench-out/summary.md; } > comment.md
+          existing=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.body | startswith(\"$marker\")) | .id" \
+            | head -n 1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH \
+              "repos/$GITHUB_REPOSITORY/issues/comments/$existing" \
+              -F body=@comment.md >/dev/null
+            echo "updated bench-gate comment $existing"
+          else
+            gh api -X POST \
+              "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              -F body=@comment.md >/dev/null
+            echo "created bench-gate comment"
+          fi
+  concurrency:
+    # Race/shuffle/fuzz signal for the gate packages, in parallel with
+    # the benchmark job. Origin-only, same guard as above. Budget: the
+    # 5-minute job timeout caps the added wall time; fuzz steps run
+    # only when their paths change, 30s per target.
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          persist-credentials: false
+
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            gate:
+              - 'pkg/kvcache/kvblock/**'
+              - 'pkg/epp/flowcontrol/queue/**'
+              - 'pkg/common/request/**'
+              - 'pkg/common/testutils/**'
+              - 'pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/**'
+              - 'go.mod'
+              - 'go.sum'
+              - '.github/workflows/pr-bench-gate.yml'
+            fuzz-request:
+              - 'pkg/common/request/**'
+            fuzz-parser:
+              - 'pkg/epp/framework/plugins/requesthandling/parsers/**'
+            fuzz-tokenizer:
+              - 'pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/**'
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true' || steps.filter.outputs.fuzz-parser == 'true' || steps.filter.outputs.fuzz-tokenizer == 'true'
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Race and shuffle gate packages
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
+        run: >-
+          go test -race -shuffle=on -count=2 -timeout=5m
+          ./pkg/kvcache/kvblock/...
+          ./pkg/epp/flowcontrol/queue/...
+          ./pkg/common/request/...
+          ./pkg/common/testutils/...
+          ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
+
+      - name: Race benchmark bodies (1x smoke)
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
+        run: >-
+          go test -race -run '^$' -bench . -benchtime=1x -timeout=5m
+          ./pkg/kvcache/kvblock/...
+          ./pkg/epp/flowcontrol/queue/...
+          ./pkg/common/request/...
+          ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
+
+      - name: Fuzz request targets
+        if: steps.filter.outputs.fuzz-request == 'true'
+        run: |
+          for target in FuzzDecodeRequestBodyMatchesUnmarshal FuzzSplitJSONObjectMatchesUnmarshal FuzzMarshalRequestBody; do
+            go test -run '^$' -fuzz "^${target}$" -fuzztime=30s ./pkg/common/request/
+          done
+
+      - name: Fuzz parser targets
+        if: steps.filter.outputs.fuzz-parser == 'true'
+        run: >-
+          go test -run '^$' -fuzz '^FuzzJSONMapAcceptance$' -fuzztime=30s
+          ./pkg/epp/framework/plugins/requesthandling/parsers/util/
+
+      - name: Fuzz tokenizer targets
+        if: steps.filter.outputs.fuzz-tokenizer == 'true'
+        run: |
+          for target in FuzzPackString FuzzTokenPacker; do
+            go test -run '^$' -fuzz "^${target}$" -fuzztime=30s ./pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/
+          done
