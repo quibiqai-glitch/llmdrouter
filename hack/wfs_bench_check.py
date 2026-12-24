@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""P4-10 G4 bench arithmetic checker (desk only, no measurement).
+"""Weighted fair share benchmark arithmetic checker (no measurement).
 
-Usage: g4-check.py bench-before.txt bench-after.txt
+Usage: wfs_bench_check.py bench-before.txt bench-after.txt
 Parses `go test -bench` result lines, requires exactly the 10 WFS
 leaves x count=10 in each arm with the README split benchtime
 (stall leaves 10 iters, Pick100 20000, Complete1 200000), and prints
@@ -10,7 +10,7 @@ median delta + exact two-sided Mann-Whitney p per leaf.
 This checks ARITHMETIC ONLY. It cannot verify the quiet >=2-CPU host
 precondition, same host/session, or patch sha: the verifier records
 those (VERIFIER-PACKET.md). A PASS here on a loaded/1-CPU host is
-still G4 UNKNOWN. Exit 1 on any structural mismatch (missing/extra
+still result UNKNOWN. Exit 1 on any structural mismatch (missing/extra
 leaf, wrong count/iterations, malformed/non-positive ns/op, mixed or
 mismatched GOMAXPROCS suffix between arms) so a partial or cross-host
 bench cannot pass silently. Prune leaves (sweep itself, unchanged by
@@ -22,7 +22,7 @@ applies to the return collapse and the tax tag — a median collapse
 at p~0.31 (bimodal arms) previously printed RETURN-COLLAPSE/YES
 rc=0, and TAX<=+5% at p~0.74; both now read NSIG/INCONCLUSIVE and
 a non-significant collapse exits 1. Wave15: a -1 GOMAXPROCS suffix
-(1-CPU arm, below the >=2-CPU G4 floor) and FAIL/panic/DATA RACE
+(1-CPU arm, below the >=2-CPU benchmark floor) and FAIL/panic/DATA RACE
 lines in either arm previously passed rc=0 YES; both now exit 1.
 Wave16: (1) median+p collapse laundered a tail stall — 2/10 after
 MaybePrune samples at 20ms (worse than before) still printed YES
@@ -125,7 +125,7 @@ import re
 import statistics as st
 import sys
 from collections import Counter, defaultdict
-from math import comb
+from math import comb, isfinite
 
 LEAVES = {  # leaf -> required iterations per run (README split)
     "BenchmarkWFSPrune1kFresh": 10, "BenchmarkWFSPrune1kStale": 10,
@@ -171,10 +171,10 @@ def parse(path):
                          "exit status", "signal:")) or \
                 (s.startswith("Found ") and "data race" in s):
             sys.exit(f"{path}: failure marker in bench arm: {s[:80]} "
-                     "(arm is not a clean bench run, G4 UNKNOWN)")
+                     "(arm is not a clean bench run, result UNKNOWN)")
         if s.startswith("Benchmark") and not PAT.match(s):
             sys.exit(f"{path}: foreign/malformed benchmark line: {s[:80]} "
-                     "(arm is not a clean WFS split extract, G4 UNKNOWN)")
+                     "(arm is not a clean WFS split extract, result UNKNOWN)")
         for h in HDR:
             if s.startswith(h):
                 if h in hdr and hdr[h] != s:
@@ -185,7 +185,7 @@ def parse(path):
             leaf, cpu = m.group(1), int(m.group(2))
             iters, ns = int(m.group(3)), float(m.group(4))
             cpus.add(cpu)
-            if not (ns > 0) or ns != ns or ns == float("inf"):
+            if ns <= 0 or not isfinite(ns):
                 sys.exit(f"{path}: {leaf} ns/op={ns} not positive finite")
             if leaf not in LEAVES:
                 sys.exit(f"{path}: unknown leaf {leaf}")
@@ -198,7 +198,7 @@ def parse(path):
                 if (b_op == 0) != (a_op == 0):
                     sys.exit(f"{path}: {leaf} {b_op} B/op {a_op} allocs/op "
                              "inconsistent (go -benchmem cannot print "
-                             "one zero without the other, G4 UNKNOWN)")
+                             "one zero without the other, result UNKNOWN)")
                 alloc[leaf].append((b_op, a_op))
                 nalloc += 1
     for leaf in LEAVES:
@@ -207,7 +207,7 @@ def parse(path):
         dup = Counter(data[leaf]).most_common(1)[0][1]
         if dup > 3 and sorted(data[leaf])[5] > 1000:
             sys.exit(f"{path}: {leaf} {dup}/10 identical ns/op samples "
-                     "(duplicated/fabricated arm, G4 UNKNOWN)")
+                     "(duplicated/fabricated arm, result UNKNOWN)")
     if len(cpus) != 1:
         sys.exit(f"{path}: mixed GOMAXPROCS suffixes {sorted(cpus)}, need one")
     return data, cpus.pop(), hdr, alloc, nalloc
@@ -245,7 +245,7 @@ def aa_main(before_path, after_path):
     """A/A control: same code both arms, one session. A return
     collapse or large tax here invalidates the session (drift,
     contamination, mislabelled arms), so the paired A/B verdict
-    from the same dispatch must not be trusted (G4 UNKNOWN)."""
+    from the same dispatch must not be trusted (result UNKNOWN)."""
     before, cpu_b, hdr_b, _alloc_b, na_b = parse(before_path)
     after, cpu_a, hdr_a, _alloc_a, na_a = parse(after_path)
     if na_b != 100 or na_a != 100:
@@ -283,19 +283,19 @@ def main():
     if na_b != 100 or na_a != 100:
         sys.exit(f"alloc fields missing: before {na_b}/100 after {na_a}/100 "
                  "lines carry B/op+allocs/op (README split mandates "
-                 "-benchmem; alloc cost uncheckable, G4 UNKNOWN)")
+                 "-benchmem; alloc cost uncheckable, result UNKNOWN)")
     for h in HDR:
         if hdr_b.get(h) != hdr_a.get(h):
             sys.exit(f"header mismatch {h} before={hdr_b.get(h)!r} "
                      f"after={hdr_a.get(h)!r}: arms not same pkg/host "
-                     "shape, G4 UNKNOWN")
+                     "shape, result UNKNOWN")
     if cpu_b != cpu_a:
         sys.exit(f"GOMAXPROCS mismatch before=-{cpu_b} after=-{cpu_a}: "
-                 "arms not same host/session shape, G4 UNKNOWN")
+                 "arms not same host/session shape, result UNKNOWN")
     if cpu_b < 2:
-        sys.exit(f"GOMAXPROCS=-{cpu_b} below >=2-CPU G4 floor: "
-                 "1-CPU bench is smoke only, G4 UNKNOWN")
-    print("G4 arithmetic only: host quiet/>=2CPU/same-session NOT verified here")
+        sys.exit(f"GOMAXPROCS=-{cpu_b} below >=2-CPU benchmark floor: "
+                 "1-CPU bench is smoke only, result UNKNOWN")
+    print("Arithmetic only: host quiet/>=2CPU/same-session NOT verified here")
     ok, prune_reg, tail, alloc_reg, btail, control, tax_inc = True, 0, 0, 0, 0, 0, 0
     extreme, alloc_ctl, prune_deltas, scale_ctl = 0, 0, [], 0
     for leaf in LEAVES:
@@ -387,7 +387,7 @@ def main():
     print(f"extreme-cost>+40% leaves: {extreme}; alloc-control leaves: "
           f"{alloc_ctl}; prune-control: {prune_ctl}; scale-control leaves: "
           f"{scale_ctl} (>0 any = INCONCLUSIVE rerun)")
-    print("G4 PASS still needs: quiet >=2-CPU host record + tax p<0.05 "
+    print("PASS still needs: quiet >=2-CPU host record + tax p<0.05 "
           "delta<=+5% or tax reported as cost + verifier != author.")
     sys.exit(0 if ok and not tail and not alloc_reg and not btail
              and not control and not tax_inc and not extreme

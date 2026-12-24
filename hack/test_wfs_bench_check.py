@@ -3,8 +3,8 @@
 
 Synthetic arms only: identical arms must PASS the control, an arm
 where MaybePrune collapses (impossible for identical code) must FAIL.
-Run: python3 -m unittest hack.test_wfs_g4_check (from repo root)
-or:  cd hack && python3 -m unittest test_wfs_g4_check
+Run: python3 -m unittest hack.test_wfs_bench_check (from repo root)
+or:  cd hack && python3 -m unittest test_wfs_bench_check
 """
 import subprocess
 import sys
