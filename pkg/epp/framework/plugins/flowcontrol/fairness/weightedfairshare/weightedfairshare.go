@@ -130,11 +130,7 @@ type weightedFairShare struct {
 	// True while a background idle sweep is running, so sweeps never overlap.
 	pruning atomic.Bool
 
-	// Serializes per-flow gauge publish/delete against state creation and
-	// prune-delete, so a sweep cannot delete a returning flow's recreated
-	// series and a delayed publish cannot recreate a pruned flow's series.
-	// Taken on creation, on a raised Pick, on every completion, and per
-	// expired entry in a sweep; never to rank an existing live flow.
+	// Serializes gauge creation, publish, and prune-delete by flow generation.
 	gaugeMu sync.Mutex
 
 	// Per-instance so that several instances can share one registry.
@@ -295,13 +291,8 @@ type flowState struct {
 	mu             sync.Mutex
 	virtualService float64
 	lastSeen       time.Time
-	// pruned is set by a sweep, under mu, once the flow is idle past the TTL.
-	// From then on charge/catchUp refuse to mutate this state, so a flow
-	// returning mid-sweep retries on a fresh state instead of having its
-	// update land on a state the sweep is about to delete. Atomic so the
-	// stateFor hot path can test it without taking mu a second time;
-	// tryCharge/tryCatchUp still re-check it under mu, which is what makes
-	// claim-vs-charge atomic.
+	// Set under mu when a sweep claims this state. Later updates retry on a
+	// fresh state; tryCharge and tryCatchUp re-check it under mu.
 	pruned atomic.Bool
 }
 
@@ -348,9 +339,7 @@ func (s *flowState) tryCatchUp(minVS float64, now time.Time) (vs float64, raised
 
 func (s *flowState) isPruned() bool { return s.pruned.Load() }
 
-// claimIfIdle atomically marks the state pruned if it has been untouched for
-// longer than ttl at now, reporting whether the caller now owns its deletion.
-// A zero timestamp is a freshly created entry Pick has not read yet.
+// claimIfIdle marks an idle state pruned. A zero lastSeen is not yet read by Pick.
 func (s *flowState) claimIfIdle(now time.Time, ttl time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -361,9 +350,7 @@ func (s *flowState) claimIfIdle(now time.Time, ttl time.Duration) bool {
 	return true
 }
 
-// chargeFlow charges key's flow, retrying on a fresh state if a background
-// sweep claimed the previous one between lookup and charge. The returned
-// state identifies the generation charged, for publishVService.
+// chargeFlow retries on a fresh state if a sweep claimed the previous one.
 func (p *weightedFairShare) chargeFlow(key flowcontrol.FlowKey, delta float64, now time.Time) (float64, *flowState) {
 	for {
 		st, ok := p.lookupState(key)
@@ -402,13 +389,9 @@ func (p *weightedFairShare) lookupState(key flowcontrol.FlowKey) (*flowState, bo
 	return st, ok
 }
 
-// publishVService sets key's virtual-service gauge only if st is unclaimed.
-// A caller delayed past the TTL between charge and publish would otherwise
-// recreate a deleted series or overwrite a fresh generation's value. The
-// pruned check is sufficient identity: a state leaves the map only after a
-// claim (deleteClaimed and the stateFor help-delete both follow claimIfIdle),
-// so an unclaimed st is still current. gaugeMu makes the check atomic
-// against prune-delete and creation publish.
+// publishVService ignores a claimed generation, so a delayed publish cannot
+// recreate its series or overwrite a fresh generation. gaugeMu makes the
+// check atomic against creation and prune-delete.
 func (p *weightedFairShare) publishVService(key flowcontrol.FlowKey, st *flowState, vs float64) {
 	p.gaugeMu.Lock()
 	defer p.gaugeMu.Unlock()
@@ -424,11 +407,7 @@ func (p *weightedFairShare) stateFor(key flowcontrol.FlowKey) *flowState {
 				if !st.isPruned() {
 					return st
 				}
-				// Claimed by a sweep; help it out of the map and retry so
-				// the caller gets a live state. The sweep deletes the
-				// gauges only if it wins this same compare-and-delete
-				// under gaugeMu, so it cannot delete the series the
-				// fresh state below is about to publish.
+				// Remove the claimed generation and retry with a live state.
 				p.state.CompareAndDelete(key, st)
 				continue
 			}
@@ -461,9 +440,7 @@ func (p *weightedFairShare) weightFor(key flowcontrol.FlowKey) float64 {
 	return p.cfg.DefaultFlowWeight
 }
 
-// maybePrune spawns an idle sweep in the background at most once per
-// sweepSeconds (spawn decisions, not sweep starts: a delayed goroutine
-// still blocks overlap via pruning), so a sweep never stalls Pick.
+// maybePrune starts a background idle sweep at most once per sweep interval.
 func (p *weightedFairShare) maybePrune(now time.Time) {
 	if p.idleTTL <= 0 {
 		return
@@ -472,9 +449,7 @@ func (p *weightedFairShare) maybePrune(now time.Time) {
 	if last != 0 && now.UnixNano()-last < int64(p.sweep) {
 		return
 	}
-	// Claim the sweep slot before the interval: if a sweep is still running,
-	// this interval is not consumed, so the next Pick after it finishes
-	// retries at once instead of waiting a further sweepSeconds.
+	// Claim the sweep slot first so a busy skip does not consume the interval.
 	if !p.pruning.CompareAndSwap(false, true) {
 		return
 	}
@@ -484,9 +459,7 @@ func (p *weightedFairShare) maybePrune(now time.Time) {
 	}
 	go func() {
 		defer p.pruning.Store(false)
-		// Expiry is judged when the sweep actually runs, not when Pick
-		// spawned it: under load the goroutine may start late, and a
-		// stale now would keep just-expired flows for another interval.
+		// Judge expiry when the sweep runs, which may be after Pick returns.
 		p.prune(time.Now())
 	}()
 }
@@ -507,10 +480,8 @@ func (p *weightedFairShare) prune(now time.Time) {
 	})
 }
 
-// deleteClaimed removes a claimed state and its gauge series, but only on
-// winning the compare-and-delete under gaugeMu: if a returning flow already
-// swapped in a fresh state and republished its series, neither the fresh
-// state nor its series is the sweep's to delete.
+// deleteClaimed removes a claimed state and its series only if it is still
+// current; a fresh generation and its series are left alone.
 func (p *weightedFairShare) deleteClaimed(key any, st *flowState) {
 	p.gaugeMu.Lock()
 	defer p.gaugeMu.Unlock()
