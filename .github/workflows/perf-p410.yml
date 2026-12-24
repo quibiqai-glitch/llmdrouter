@@ -1,0 +1,110 @@
+name: Perf P4-10 (single-session A/A + A/B)
+
+# P4-10 weightedfairshare async prune: G4 bench + G3 race evidence in
+# ONE dispatch session on ONE runner, so host/session shape is a fact
+# of the run record instead of a claim. A/A control (base vs base,
+# ABBA-interleaved) runs first; if identical code collapses or drifts,
+# the checker voids the A/B verdict. Raw logs + env record upload as
+# the rerunnable packet an independent verifier (G7) re-checks; the
+# dispatcher is recorded by GitHub, so author != verifier is auditable.
+# G6 census/prevalence is NOT unlocked here: it needs a filing, and
+# this workflow only timestamps the claim via the census_ref input.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Base ref (pre-patch, must contain p410 bench harness or it is copied in)'
+        required: true
+        default: 'main'
+      head_ref:
+        description: 'Head ref (patched)'
+        required: true
+      census_ref:
+        description: 'G6 census filing URL/ref (recorded only, not verified here)'
+        required: false
+        default: 'UNKNOWN'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-p410
+  cancel-in-progress: false
+
+jobs:
+  p410:
+    # Origin-only. This workflow must never run on the upstream
+    # official repository.
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head_ref }}
+          path: head
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.base_ref }}
+          path: base
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: head/go.mod
+          cache-dependency-path: head/go.sum
+
+      - name: Record session identity (G7 packet header)
+        run: |
+          mkdir -p out
+          {
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "dispatcher: ${{ github.actor }}"
+            echo "base_ref: ${{ inputs.base_ref }} head_ref: ${{ inputs.head_ref }}"
+            echo "census_ref (G6, recorded only): ${{ inputs.census_ref }}"
+            echo "runner: ${{ runner.os }} ${{ runner.arch }}"
+          } | tee out/session.txt
+
+      - name: Ensure bench harness present in both arms
+        run: |
+          WFS=pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare
+          for d in base head; do
+            cp -n head/$WFS/p410_bench_test.go $d/$WFS/p410_bench_test.go || true
+            test -f $d/$WFS/p410_bench_test.go
+          done
+          # Harness must be identical in both arms or arms are incomparable.
+          cmp base/$WFS/p410_bench_test.go head/$WFS/p410_bench_test.go
+
+      - name: A/A control + A/B bench (one session, ABBA-interleaved)
+        run: head/hack/p410-bench.sh base head out
+
+      - name: Check A/A control (voids A/B on collapse/drift)
+        run: python3 head/hack/p410_g4_check.py --aa out/aa-a.txt out/aa-b.txt | tee out/aa-check.txt
+
+      - name: Check A/B (G4 arithmetic)
+        run: python3 head/hack/p410_g4_check.py out/bench-before.txt out/bench-after.txt | tee out/g4-check.txt
+
+      - name: Race + full package tests on head (G3, after bench)
+        run: |
+          cd head
+          go test -count=1 -timeout 15m ./pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare/ 2>&1 | tee ../out/full.txt
+          go test -race -count=1 -timeout 20m ./pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare/ 2>&1 | tee ../out/race.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## P4-10 single-session dispatch'
+            echo '```'
+            cat out/session.txt out/env.txt 2>/dev/null || true
+            echo '--- A/A control ---'; cat out/aa-check.txt 2>/dev/null || echo 'not run'
+            echo '--- G4 A/B ---'; cat out/g4-check.txt 2>/dev/null || echo 'not run'
+            echo '```'
+            echo 'G6 census: recorded only, still owed a filing. G7: verifier != dispatcher re-checks artifact.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: perf-p410-${{ github.run_id }}
+          path: out/
+          retention-days: 90
