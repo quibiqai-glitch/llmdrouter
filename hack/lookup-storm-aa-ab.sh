@@ -5,7 +5,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#   http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Interleaved A/A + A/B protocol for the cat04 Lookup storm benchmark.
+# Interleaved A/A + A/B protocol for the Lookup storm benchmark.
 #
-# Usage: hack/cat04-aa-ab.sh <old-test-binary> <new-test-binary> <out-dir>
-# Env: ROUNDS=20 BENCHTIME=200x BENCH=BenchmarkCat04LookupDuringAddStorm$
+# Usage: hack/lookup-storm-aa-ab.sh <old-test-binary> <new-test-binary> <out-dir>
+# Env: ROUNDS=20 BENCHTIME=200x BENCH=BenchmarkLookupStormLookupDuringAddStorm$
 #
 # Four arms run once per round in rotating order (aa1, aa2, old, new;
 # rotated left by one each round), so slow host drift is shared across
@@ -33,7 +33,7 @@ NEW_BIN=${2:?new test binary}
 OUT=${3:?out dir}
 ROUNDS=${ROUNDS:-20}
 BENCHTIME=${BENCHTIME:-200x}
-BENCH=${BENCH:-BenchmarkCat04LookupDuringAddStorm$}
+BENCH=${BENCH:-BenchmarkLookupStormLookupDuringAddStorm$}
 mkdir -p "$OUT"
 for arm in aa1 aa2 old new; do : >"$OUT/$arm.txt"; done
 

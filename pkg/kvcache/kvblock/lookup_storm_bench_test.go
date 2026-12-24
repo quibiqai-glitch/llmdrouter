@@ -32,7 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// cat04 storm harness (conversion2138): concurrent Lookup convoy p99,
+// Lookup storm harness: concurrent Lookup convoy p99,
 // old vs patched, same job/machine serial A/B. Compiles against unpatched
 // bd03302 (no new symbols). Discard logger: TRACE test logger measures zap,
 // not the lock. Writer: 10k-key Add bursts (ristretto Wait convoy source).
@@ -42,7 +42,7 @@ import (
 // ristretto processor contend for 2 cores, so this is a relative convoy
 // signal, not a production p99.
 
-func cat04StormSetup(tb testing.TB) (*CostAwareMemoryIndex, []BlockHash, PodEntry) {
+func lookup-stormStormSetup(tb testing.TB) (*CostAwareMemoryIndex, []BlockHash, PodEntry) {
 	tb.Helper()
 	cfg := DefaultCostAwareMemoryIndexConfig()
 	cfg.Size = "64MiB"
@@ -59,7 +59,7 @@ func cat04StormSetup(tb testing.TB) (*CostAwareMemoryIndex, []BlockHash, PodEntr
 	return index, hot, entry
 }
 
-func cat04StormWriter(index *CostAwareMemoryIndex, entry PodEntry, stop <-chan struct{}, bursts *atomic.Int64, wg *sync.WaitGroup) {
+func lookup-stormStormWriter(index *CostAwareMemoryIndex, entry PodEntry, stop <-chan struct{}, bursts *atomic.Int64, wg *sync.WaitGroup) {
 	defer wg.Done()
 	ctx := log.IntoContext(context.Background(), logr.Discard())
 	base := uint64(1_000_000)
@@ -79,14 +79,14 @@ func cat04StormWriter(index *CostAwareMemoryIndex, entry PodEntry, stop <-chan s
 	}
 }
 
-func BenchmarkCat04LookupDuringAddStorm(b *testing.B) {
-	index, hot, entry := cat04StormSetup(b)
+func BenchmarkLookupStormLookupDuringAddStorm(b *testing.B) {
+	index, hot, entry := lookup-stormStormSetup(b)
 	ctx := log.IntoContext(b.Context(), logr.Discard())
 	stop := make(chan struct{})
 	var bursts atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go cat04StormWriter(index, entry, stop, &bursts, &wg)
+	go lookup-stormStormWriter(index, entry, stop, &bursts, &wg)
 	lat := make([]time.Duration, 0, b.N)
 	b.ResetTimer()
 	for range b.N {
@@ -108,7 +108,7 @@ func BenchmarkCat04LookupDuringAddStorm(b *testing.B) {
 	b.ReportMetric(float64(bursts.Load()), "bursts")
 }
 
-func TestCat04LookupLatencyDuringAddStorm(t *testing.T) {
+func TestLookupStormLookupLatencyDuringAddStorm(t *testing.T) {
 	if os.Getenv("CAT04_STORM") != "1" {
 		t.Skip("set CAT04_STORM=1")
 	}
@@ -120,13 +120,13 @@ func TestCat04LookupLatencyDuringAddStorm(t *testing.T) {
 	if maxSamples <= 0 {
 		maxSamples = 300
 	}
-	index, hot, entry := cat04StormSetup(t)
+	index, hot, entry := lookup-stormStormSetup(t)
 	ctx := log.IntoContext(t.Context(), logr.Discard())
 	stop := make(chan struct{})
 	var bursts atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go cat04StormWriter(index, entry, stop, &bursts, &wg)
+	go lookup-stormStormWriter(index, entry, stop, &bursts, &wg)
 	lat := make([]time.Duration, 0, maxSamples)
 	deadline := time.Now().Add(time.Duration(budgetS) * time.Second)
 	for len(lat) < maxSamples && time.Now().Before(deadline) {

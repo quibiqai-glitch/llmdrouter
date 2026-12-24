@@ -6,7 +6,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#   http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,7 +17,7 @@
 """Quotability gate for tail-latency (p99-ms) benchmark claims.
 
 A large raw CV does not by itself kill a claim, and a large median ratio
-does not by itself prove one. Example (cat04 BK42): new-arm p99-ms CV
+does not by itself prove one. Example (example): new-arm p99-ms CV
 126% from one outlier rep, median ratio 110.98x, worst pair 9.51x, but
 no A/A control, so not quotable. This checker makes the decision on
 log scale, where multiplicative noise is additive:
