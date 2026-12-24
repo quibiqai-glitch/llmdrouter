@@ -158,10 +158,11 @@ def parse(path):
     data, cpus, hdr = defaultdict(list), set(), {}
     alloc, nalloc = defaultdict(list), 0  # leaf -> [(B/op, allocs/op)]
     try:
-        fh = open(path, errors="replace")
+        with open(path, errors="replace") as fh:
+            lines = fh.readlines()
     except OSError as ex:
         sys.exit(f"{path}: {ex.strerror}")
-    for ln in fh:
+    for ln in lines:
         s = ln.strip()
         if s.startswith(("FAIL", "--- FAIL", "--- SKIP", "panic:",
                          "WARNING: DATA RACE", "fatal error:",
@@ -275,8 +276,8 @@ def main():
         aa_main(sys.argv[2], sys.argv[3]); return
     if len(sys.argv) != 3:
         sys.exit("usage: p410_g4_check.py [--aa] bench-before.txt bench-after.txt")
-    before, cpu_b, hdr_b, alloc_b, na_b = parse(sys.argv[1])
-    after, cpu_a, hdr_a, alloc_a, na_a = parse(sys.argv[2])
+    before, cpu_b, hdr_b, _alloc_b, na_b = parse(sys.argv[1])
+    after, cpu_a, hdr_a, _alloc_a, na_a = parse(sys.argv[2])
     if na_b != 100 or na_a != 100:
         sys.exit(f"alloc fields missing: before {na_b}/100 after {na_a}/100 "
                  "lines carry B/op+allocs/op (README split mandates "
@@ -347,25 +348,25 @@ def main():
                  f"after {max(after[leaf]) / min(after[leaf]):.1f}x)")
             btail += 1
         if na_b:
-            bb = st.median(x[0] for x in alloc_b[leaf])
-            ba = st.median(x[0] for x in alloc_a[leaf])
-            ab = st.median(x[1] for x in alloc_b[leaf])
-            aa = st.median(x[1] for x in alloc_a[leaf])
-            if max(ab, aa) > 20 or max(bb, ba) > 4096 or \
+            bytes_before = st.median(x[0] for x in alloc_b[leaf])
+            bytes_after = st.median(x[0] for x in alloc_a[leaf])
+            allocs_before = st.median(x[1] for x in alloc_b[leaf])
+            allocs_after = st.median(x[1] for x in alloc_a[leaf])
+            if max(allocs_before, allocs_after) > 20 or max(bytes_before, bytes_after) > 4096 or \
                     (leaf != "BenchmarkP410Complete1" and
-                     (min(ab, aa) < 2 or min(bb, ba) < 64)):
+                     (min(allocs_before, allocs_after) < 2 or min(bytes_before, bytes_after) < 64)):
                 tag = (tag + " " if tag else "") + \
-                    f"ALLOC-CONTROL (median B/op {bb:.0f}->{ba:.0f}, allocs {ab:.0f}->{aa:.0f}; harness bound 64-4096B/2-20, Complete1 exempt low)"
+                    f"ALLOC-CONTROL (median B/op {bytes_before:.0f}->{bytes_after:.0f}, allocs {allocs_before:.0f}->{allocs_after:.0f}; harness bound 64-4096B/2-20, Complete1 exempt low)"
                 alloc_ctl += 1
-            if aa - ab >= 3 or (ba > 2 * bb and ba - bb > 512):
+            if allocs_after - allocs_before >= 3 or (bytes_after > 2 * bytes_before and bytes_after - bytes_before > 512):
                 tag = (tag + " " if tag else "") + \
-                    f"ALLOC-REGRESSION (B/op {bb:.0f}->{ba:.0f}, allocs {ab:.0f}->{aa:.0f})"
+                    f"ALLOC-REGRESSION (B/op {bytes_before:.0f}->{bytes_after:.0f}, allocs {allocs_before:.0f}->{allocs_after:.0f})"
                 alloc_reg += 1
             bmax = max(x[0] for x in alloc_a[leaf])
             amax = max(x[1] for x in alloc_a[leaf])
-            if amax - ab >= 5 or (bmax > 3 * bb and bmax - bb > 1024):
+            if amax - allocs_before >= 5 or (bmax > 3 * bytes_before and bmax - bytes_before > 1024):
                 tag = (tag + " " if tag else "") + \
-                    f"ALLOC-TAIL (after max {bmax} B/op {amax} allocs vs before median {bb:.0f}/{ab:.0f})"
+                    f"ALLOC-TAIL (after max {bmax} B/op {amax} allocs vs before median {bytes_before:.0f}/{allocs_before:.0f})"
                 alloc_reg += 1
         print(f"{leaf:38} before={mb:12.0f}ns after={ma:12.0f}ns "
               f"delta={delta:+7.2f}% p~{p:.2g} {tag}")

@@ -1,4 +1,19 @@
 #!/usr/bin/env bash
+#
+# Copyright 2026 The llm-d Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
 # P4-10 single-session bench: A/A control then A/B, ABBA-interleaved.
 #
 # Usage: hack/p410-bench.sh <base-dir> <head-dir> <out-dir>
@@ -7,7 +22,7 @@
 # One job, one runner, precompiled test binaries per arm. Each round
 # runs one count=1 sample per arm with the README split benchtime
 # (stall 10x, Pick100 20000x, Complete1 200000x); arm order alternates
-# AB/BA per round so host drift hits both arms. The A/A control runs
+# A/B then B/A per round so host drift hits both arms. The A/A control runs
 # base-vs-base first: if identical code "collapses" or drifts, the
 # session is invalid and the A/B verdict must not be read (checker
 # --aa enforces this). GOMAXPROCS=2 meets the >=2-CPU G4 floor;

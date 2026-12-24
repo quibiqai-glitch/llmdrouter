@@ -49,7 +49,7 @@ def run_aa(a_text, b_text):
         b.write_text(b_text)
         return subprocess.run(
             [sys.executable, str(CHECKER), "--aa", str(a), str(b)],
-            capture_output=True, text=True,
+            check=False, capture_output=True, text=True,
         )
 
 
