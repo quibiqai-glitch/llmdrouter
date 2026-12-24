@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // Director drives request scheduling and response lifecycle hooks.
@@ -258,7 +260,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
 			}
 			sess.RecordError(err)
-			return sendRequestError(ctx, srv, sess, logger, err)
+			return sendRequestError(ctx, srv, sess, logger, err, "")
 		case <-sessDone:
 			if reply := sess.EvictionReply(); reply != nil {
 				return srv.Send(localReplyToImmediateResponse(reply))
@@ -283,7 +285,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		case (*extProcPb.ProcessingRequest_RequestHeaders)(nil), (*extProcPb.ProcessingRequest_RequestBody)(nil),
 			(*extProcPb.ProcessingRequest_RequestTrailers)(nil), (*extProcPb.ProcessingRequest_ResponseHeaders)(nil),
 			(*extProcPb.ProcessingRequest_ResponseBody)(nil), (*extProcPb.ProcessingRequest_ResponseTrailers)(nil):
-			return status.Error(codes.InvalidArgument, "missing ext-proc request message")
+			return sendProtocolError(ctx, srv, sess, logger)
 		}
 
 		var err error
@@ -452,11 +454,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				st.respTrailerResp.DynamicMetadata = dynMeta
 			}
 		default:
-			return status.Error(codes.InvalidArgument, "missing ext-proc request message")
+			return sendProtocolError(ctx, srv, sess, logger)
 		}
 
 		if err != nil {
-			return sendRequestError(ctx, srv, sess, logger, err)
+			return sendRequestError(ctx, srv, sess, logger, err, "")
 		}
 		if loggerTrace.Enabled() {
 			loggerTrace.Info("checking", "request state", st.requestState)
@@ -479,7 +481,23 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	}
 }
 
-func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, sess *engine.Session, logger logr.Logger, requestErr error) error {
+// sendProtocolError answers a frame that violates the ext_proc
+// processing-mode contract with a 400 ImmediateResponse. A stream error
+// would be indistinguishable from an unreachable processor under Envoy
+// failure_mode_allow.
+func sendProtocolError(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, sess *engine.Session, logger logr.Logger) error {
+	err := errcommon.Error{Code: errcommon.BadRequest, Msg: "missing ext-proc request message"}
+	sess.RecordError(err)
+	return sendRequestError(ctx, srv, sess, logger, err, metrics.ExtProcFailOpenCauseProtocol)
+}
+
+// sendRequestError answers a reachable-processor error with an
+// ImmediateResponse. The fail-open cause counter increments only after
+// the answer is sent: a cancelled stream, an encode failure, or a failed
+// send delivered no answer, and counting it would mix attempted answers
+// into the shadow-mode usage the counter exists to measure. cause is the
+// counter label for this answer, or "" to derive it from the error.
+func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, sess *engine.Session, logger logr.Logger, requestErr error, cause string) error {
 	if ctx.Err() == context.Canceled {
 		logger.V(logutil.DEBUG).Info("Request stream cancelled")
 		return ctx.Err()
@@ -490,29 +508,49 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 		return err
 	}
 	appendCorrelationHeaders(sess, resp.GetImmediateResponse())
-	return sendImmediateResponse(ctx, srv, logger, resp)
+	if err := sendImmediateResponse(ctx, srv, logger, resp); err != nil {
+		return err
+	}
+	if cause == "" && errcommon.Unmapped(requestErr) {
+		cause = metrics.ExtProcFailOpenCauseErroredUnmapped
+	}
+	if cause != "" {
+		metrics.RecordExtProcFailOpenCause(cause)
+	}
+	return nil
 }
 
 // appendCorrelationHeaders adds the session's correlation headers to a reply the
-// engine did not build. BuildErrResponse sets the content type and the error's
-// own headers, neither of which is a correlation header, so appending cannot
-// leave the client with two values under one key.
+// engine did not build. An error header under either correlation key, in any
+// casing, is removed first, matching the engine and proxy paths: the client
+// receives the session's value exactly once.
 func appendCorrelationHeaders(sess *engine.Session, imm *extProcPb.ImmediateResponse) {
 	requestID, traceparent := sess.CorrelationHeaders()
 	if imm == nil || (requestID == "" && traceparent == "") {
 		return
 	}
-	set := make(map[string]string, 2)
-	if requestID != "" {
-		set[reqcommon.RequestIDHeaderKey] = requestID
-	}
-	if traceparent != "" {
-		set[reqcommon.TraceparentHeaderKey] = traceparent
-	}
 	if imm.Headers == nil {
 		imm.Headers = &extProcPb.HeaderMutation{}
 	}
-	imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, envoy.GenerateHeadersMutation(set)...)
+	kept := imm.Headers.SetHeaders[:0]
+	for _, header := range imm.Headers.SetHeaders {
+		key := header.GetHeader().GetKey()
+		if (requestID != "" && strings.EqualFold(key, reqcommon.RequestIDHeaderKey)) ||
+			(traceparent != "" && strings.EqualFold(key, reqcommon.TraceparentHeaderKey)) {
+			continue
+		}
+		kept = append(kept, header)
+	}
+	imm.Headers.SetHeaders = kept
+	// Fixed order, not map order, so the reply is byte-stable.
+	if requestID != "" {
+		imm.Headers.SetHeaders = append(imm.Headers.SetHeaders,
+			envoy.GenerateHeadersMutation(map[string]string{reqcommon.RequestIDHeaderKey: requestID})...)
+	}
+	if traceparent != "" {
+		imm.Headers.SetHeaders = append(imm.Headers.SetHeaders,
+			envoy.GenerateHeadersMutation(map[string]string{reqcommon.TraceparentHeaderKey: traceparent})...)
+	}
 }
 
 // sendIfNeeded sends queued responses in FULL_DUPLEX_STREAMING order: Header -> Body -> Trailer.

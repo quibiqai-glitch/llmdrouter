@@ -20,11 +20,12 @@ package error
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 
@@ -91,15 +92,6 @@ func (e Error) Error() string {
 	return fmt.Sprintf("inference error: %s - %s", e.Code, e.Msg)
 }
 
-// CanonicalCode returns the error's ErrorCode.
-func CanonicalCode(err error) string {
-	e, ok := err.(Error)
-	if ok {
-		return e.Code
-	}
-	return Unknown
-}
-
 // ModelServerStatusCode returns the error code for a model server response
 // status, or "" when the status is not an error. A status that is not a number
 // is a server error.
@@ -118,16 +110,19 @@ func ModelServerStatusCode(status string) string {
 // httpCodes maps a canonical code to the HTTP status it is answered with. The
 // envelope derives its error type from the status (reqcommon.ErrorEnvelope).
 var httpCodes = map[string]int{
-	BadRequest:         http.StatusBadRequest,
-	Unauthorized:       http.StatusUnauthorized,
-	Forbidden:          http.StatusForbidden,
-	NotFound:           http.StatusNotFound,
-	PreconditionFailed: http.StatusPreconditionFailed,
-	PayloadTooLarge:    http.StatusRequestEntityTooLarge,
-	RequestTimeout:     http.StatusRequestTimeout,
-	ResourceExhausted:  http.StatusTooManyRequests,
-	Internal:           http.StatusInternalServerError,
-	ServiceUnavailable: http.StatusServiceUnavailable,
+	Unknown:                http.StatusInternalServerError,
+	ModelServerError:       http.StatusBadGateway,
+	ModelServerClientError: http.StatusBadRequest,
+	BadRequest:             http.StatusBadRequest,
+	Unauthorized:           http.StatusUnauthorized,
+	Forbidden:              http.StatusForbidden,
+	NotFound:               http.StatusNotFound,
+	PreconditionFailed:     http.StatusPreconditionFailed,
+	PayloadTooLarge:        http.StatusRequestEntityTooLarge,
+	RequestTimeout:         http.StatusRequestTimeout,
+	ResourceExhausted:      http.StatusTooManyRequests,
+	Internal:               http.StatusInternalServerError,
+	ServiceUnavailable:     http.StatusServiceUnavailable,
 }
 
 // grpcCodes maps a canonical code to the gRPC status of the answer to a gRPC
@@ -136,16 +131,19 @@ var httpCodes = map[string]int{
 // 408, 412, 413 and 500. The coordinator reads a conditional-decode cache miss from
 // FAILED_PRECONDITION and maps these codes back to HTTP in grpcStatusToHTTPStatus.
 var grpcCodes = map[string]codes.Code{
-	BadRequest:         codes.InvalidArgument,
-	Unauthorized:       codes.Unauthenticated,
-	Forbidden:          codes.PermissionDenied,
-	NotFound:           codes.NotFound,
-	PreconditionFailed: codes.FailedPrecondition,
-	PayloadTooLarge:    codes.ResourceExhausted,
-	RequestTimeout:     codes.DeadlineExceeded,
-	ResourceExhausted:  codes.ResourceExhausted,
-	Internal:           codes.Internal,
-	ServiceUnavailable: codes.Unavailable,
+	Unknown:                codes.Internal,
+	ModelServerError:       codes.Unavailable,
+	ModelServerClientError: codes.InvalidArgument,
+	BadRequest:             codes.InvalidArgument,
+	Unauthorized:           codes.Unauthenticated,
+	Forbidden:              codes.PermissionDenied,
+	NotFound:               codes.NotFound,
+	PreconditionFailed:     codes.FailedPrecondition,
+	PayloadTooLarge:        codes.ResourceExhausted,
+	RequestTimeout:         codes.DeadlineExceeded,
+	ResourceExhausted:      codes.ResourceExhausted,
+	Internal:               codes.Internal,
+	ServiceUnavailable:     codes.Unavailable,
 }
 
 // errorBody serializes the error in the envelope of the API the request was sent to.
@@ -159,10 +157,6 @@ func errorBody(apiType reqcommon.APIType, e Error, httpCode int) ([]byte, error)
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
-
-// ErrNoHTTPStatus reports that an error carries no canonical code with an HTTP
-// status, so it has no response to the client.
-var ErrNoHTTPStatus = errors.New("error has no HTTP status")
 
 // Response is the answer to a request that failed, independent of the
 // transport that delivers it.
@@ -182,14 +176,29 @@ type Response struct {
 
 // FormatError maps an error to its HTTP status, gRPC status, headers and a JSON
 // body in the error envelope of apiType, with requestID appended to the
-// message. It returns ErrNoHTTPStatus if the error code is not recognized.
+// message. The mapping is total: every declared code has an answer, and an
+// error with no recognized code is answered as Internal with a generic
+// message. Unknown and ModelServerError keep their status but not their
+// message or headers: neither code states a client answer, so its text is
+// internal detail. Every other recognized code keeps its message,
+// including Internal, whose text the director builds for the client, so
+// constructors of those codes must not put secrets in Msg. A transport
+// must not turn a reachable error into a stream failure instead: under
+// Envoy failure_mode_allow that signal is indistinguishable from an
+// unreachable processor and bypasses admission and routing.
 func FormatError(err error, apiType reqcommon.APIType, requestID string) (Response, error) {
-	httpCode, ok := httpCodes[CanonicalCode(err)]
-	if !ok {
-		return Response{}, ErrNoHTTPStatus
+	e, typed := AsError(err)
+	httpCode, ok := httpCodes[e.Code]
+	if !typed || !ok {
+		e = Error{Code: Internal, Msg: "internal error"}
+		httpCode = http.StatusInternalServerError
 	}
-
-	e, _ := err.(Error)
+	switch e.Code {
+	case Unknown:
+		e.Msg, e.Headers = "internal error", nil
+	case ModelServerError:
+		e.Msg, e.Headers = "model server error", nil
+	}
 	e.Msg = reqcommon.WithRequestID(e.Msg, requestID)
 	body, encodeErr := errorBody(apiType, e, httpCode)
 	if encodeErr != nil {
@@ -199,7 +208,60 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 	return Response{
 		StatusCode: httpCode,
 		GRPCCode:   grpcCodes[e.Code],
-		Headers:    maps.Clone(e.Headers),
+		Headers:    validHeaders(e.Headers),
 		Body:       body,
 	}, nil
+}
+
+// validHeaders copies headers, dropping any Envoy or net/http cannot
+// serialize: an empty or non-token key, or a value holding a control
+// character. A rejected ImmediateResponse is a stream error, which
+// failure_mode_allow fails open, so a bad header must not ride the answer.
+// Case variants of one key collapse to the first in sorted order, so the
+// surviving value does not depend on map iteration order downstream.
+func validHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return maps.Clone(headers)
+	}
+	out := make(map[string]string, len(headers))
+	seen := make(map[string]struct{}, len(headers))
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		value := headers[key]
+		lower := strings.ToLower(key)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		if validHeaderKey(key) && validHeaderValue(value) {
+			seen[lower] = struct{}{}
+			out[key] = value
+		}
+	}
+	return out
+}
+
+func validHeaderKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+			c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+			c == '`' || c == '|' || c == '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }

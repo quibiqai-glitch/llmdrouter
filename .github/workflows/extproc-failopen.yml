@@ -1,0 +1,36 @@
+name: ExtProc fail-open handling
+on:
+  pull_request:
+    paths: ['pkg/common/envoy/**','pkg/common/error/**','pkg/epp/handlers/**','pkg/epp/metrics/**','pkg/epp/proxy/**','.github/workflows/extproc-failopen.yml','hack/envoy-wire/**']
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  totality:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with: {go-version-file: go.mod, cache-dependency-path: go.sum}
+      - name: Unit and race tests
+        run: |
+          go test -race -count=1 -timeout=10m ./pkg/common/error/ ./pkg/common/envoy/ ./pkg/epp/metrics/
+          go test -count=1 -timeout=10m ./pkg/epp/handlers/ ./pkg/epp/proxy/
+      - name: Status table tests and benchmarks
+        run: |
+          go test -count=1 -run 'TestFormatError_ExactStatusOracle|TestFormatError_TotalOverDeclaredCodes' -v ./pkg/common/error/
+          go test -run '^$' -bench 'BenchmarkFormatError|BenchmarkBuildErrResponse' -benchmem -count=10 ./pkg/common/error/ ./pkg/common/envoy/
+
+  envoy-wire:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with: {go-version-file: go.mod, cache-dependency-path: go.sum}
+      - name: Envoy wire test with failure_mode_allow
+        run: bash hack/envoy-wire/run.sh
