@@ -29,7 +29,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -91,16 +90,16 @@ func computeMACReference(key []byte, ts int64, profile string, bodyDigest [32]by
 			ipad[i] = keyBlock[i] ^ 0x36
 		}
 		h.Write(ipad[:])
-		io.WriteString(h, trustedCallerAuthDomain)
+		h.Write([]byte(trustedCallerAuthDomain))
 		h.Write([]byte{0})
 		h.Write(tsStr)
 		h.Write([]byte{0})
 		h.Write(lenStr)
 		h.Write([]byte{':'})
-		io.WriteString(h, profile)
+		h.Write([]byte(profile))
 		h.Write([]byte{0})
 		h.Write(bodyDigest[:])
-		io.WriteString(h, routingHeaders)
+		h.Write([]byte(routingHeaders))
 		copy(innerSum[:], h.Sum(nil))
 	}
 	var outer [96]byte
@@ -169,11 +168,15 @@ func (a *TrustedCallerAuth) verifyAtReference(headerValue, eppProfile string, bo
 	}
 	bodyDigest := sha256.Sum256(body)
 	profile := strings.TrimSpace(eppProfile)
+	// Check every key so the matching slot is not observable from
+	// how many MACs are computed.
+	matched := false
 	for _, key := range a.keys {
 		expected := computeMACReference(key, ts, profile, bodyDigest, routingHeaders)
-		if hmac.Equal(gotMAC[:], expected[:]) {
-			return nil
-		}
+		matched = hmac.Equal(gotMAC[:], expected[:]) || matched
+	}
+	if matched {
+		return nil
 	}
 	return ErrTrustedCallerAuthInvalid
 }
@@ -302,6 +305,66 @@ func TestVerifyAtReferenceAllocs(t *testing.T) {
 		benchAuthStrSink = one.signAtReference("decode", now, body)
 	}); n != 1 {
 		t.Errorf("signAtReference allocs/run=%v want 1", n)
+	}
+}
+
+// Multi-key slot parity: match in first vs last slot must both
+// verify at 0 allocs; the benchmark below measures the time side.
+func TestVerifyAtReferenceMultiKeySlots(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	keys := make([][]byte, 8)
+	for i := range keys {
+		keys[i] = bytes.Repeat([]byte{byte('a' + i)}, 32)
+	}
+	auth, err := NewTrustedCallerAuth(keys, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("x"), 1<<10)
+	for _, slot := range []int{0, 7} {
+		signer, err := NewTrustedCallerAuth([][]byte{keys[slot]}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := signer.SignAt("decode", now, body)
+		if err := auth.verifyAtReference(header, "decode", body, now, ""); err != nil {
+			t.Errorf("slot %d verify ref: %v", slot, err)
+		}
+		if n := testing.AllocsPerRun(100, func() {
+			benchAuthErrSink = auth.verifyAtReference(header, "decode", body, now, "")
+		}); n != 0 {
+			t.Errorf("slot %d verifyAtReference allocs/run=%v want 0", slot, n)
+		}
+	}
+}
+
+func BenchmarkTrustedCallerAuthReferenceMultiKey(b *testing.B) {
+	now := time.Unix(1_700_000_000, 0)
+	keys := make([][]byte, 8)
+	for i := range keys {
+		keys[i] = bytes.Repeat([]byte{byte('a' + i)}, 32)
+	}
+	auth, err := NewTrustedCallerAuth(keys, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("x"), 1<<10)
+	for _, slot := range []int{0, 7} {
+		signer, err := NewTrustedCallerAuth([][]byte{keys[slot]}, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		header := signer.SignAt("decode", now, body)
+		name := "MatchFirst"
+		if slot == 7 {
+			name = "MatchLast"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchAuthErrSink = auth.verifyAtReference(header, "decode", body, now, "")
+			}
+		})
 	}
 }
 
