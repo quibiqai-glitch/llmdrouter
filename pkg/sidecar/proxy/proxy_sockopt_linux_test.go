@@ -31,9 +31,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/sockopt/sockopttest"
 )
 
-// TestProxyListenerSetsTCPUserTimeout is L9: the main proxy
-// listener startHTTP binds itself (HTTPListener nil, the production path;
-// data-parallel clones reuse it) must carry TCP_USER_TIMEOUT.
 func TestProxyListenerSetsTCPUserTimeout(t *testing.T) {
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -57,8 +54,7 @@ func TestProxyListenerSetsTCPUserTimeout(t *testing.T) {
 		t.Fatal("timed out waiting for the proxy listener")
 	}
 
-	assert.Equal(t, 30*time.Second, sockopttest.PortUserTimeout(t, port),
-		"sidecar proxy listening socket must carry TCP_USER_TIMEOUT")
+	assert.Equal(t, 30*time.Second, sockopttest.PortUserTimeout(t, port))
 
 	cancel()
 	select {

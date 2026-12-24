@@ -28,9 +28,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/sockopt/sockopttest"
 )
 
-// TestP2PListenerSetsTCPUserTimeout is P3-06 site L8: the peer listener bound
-// in Start must carry TCP_USER_TIMEOUT on the listening socket (accepted peer
-// connections inherit it).
 func TestP2PListenerSetsTCPUserTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

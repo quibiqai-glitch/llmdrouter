@@ -29,9 +29,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/sockopt/sockopttest"
 )
 
-// TestExtProcListenerSetsTCPUserTimeout is L4: the ext-proc gRPC
-// listener the runner binds itself (GrpcListener nil, the production path)
-// must carry TCP_USER_TIMEOUT on the listening socket.
 func TestExtProcListenerSetsTCPUserTimeout(t *testing.T) {
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -52,8 +49,7 @@ func TestExtProcListenerSetsTCPUserTimeout(t *testing.T) {
 		assert.True(c, r.Serving())
 	}, 30*time.Second, 10*time.Millisecond, "Serving() stayed false after Start")
 
-	assert.Equal(t, 30*time.Second, sockopttest.PortUserTimeout(t, port),
-		"ext-proc listening socket must carry TCP_USER_TIMEOUT")
+	assert.Equal(t, 30*time.Second, sockopttest.PortUserTimeout(t, port))
 
 	cancel()
 	select {

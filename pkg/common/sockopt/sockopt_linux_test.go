@@ -31,17 +31,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/sockopt/sockopttest"
 )
 
-// TestListenBindsAndSetsTCPUserTimeout covers the listen helper used without
-// a caller-supplied Control: it must still bind, and both the listening
-// socket and the accepted connection must carry TCP_USER_TIMEOUT.
 func TestListenBindsAndSetsTCPUserTimeout(t *testing.T) {
-	assert.Equal(t, 30*time.Second, sockopt.UserTimeout, "policy value must stay 30s")
+	assert.Equal(t, 30*time.Second, sockopt.UserTimeout)
 	ln, err := sockopt.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 
-	assert.Equal(t, 30*time.Second, sockopttest.ListenerUserTimeout(t, ln),
-		"listening socket must carry TCP_USER_TIMEOUT")
+	assert.Equal(t, 30*time.Second, sockopttest.ListenerUserTimeout(t, ln))
 
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -58,16 +54,12 @@ func TestListenBindsAndSetsTCPUserTimeout(t *testing.T) {
 	select {
 	case conn := <-accepted:
 		t.Cleanup(func() { _ = conn.Close() })
-		assert.Equal(t, 30*time.Second, sockopttest.UserTimeout(t, conn),
-			"accepted connection must inherit TCP_USER_TIMEOUT")
+		assert.Equal(t, 30*time.Second, sockopttest.UserTimeout(t, conn))
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the accepted connection")
 	}
 }
 
-// TestListenTCPUserTimeoutCancelledContextFailsBind pins the L4/L9 delta: binding through
-// ListenConfig.Listen(ctx) fails fast on a cancelled ctx instead of binding
-// a socket the caller is already shutting down.
 func TestListenTCPUserTimeoutCancelledContextFailsBind(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -76,9 +68,6 @@ func TestListenTCPUserTimeoutCancelledContextFailsBind(t *testing.T) {
 	assert.Nil(t, ln)
 }
 
-// TestListenTCPUserTimeoutUnixPassesThrough: TCP_USER_TIMEOUT does not exist on
-// unix sockets (setsockopt fails EOPNOTSUPP), so Control must no-op there
-// or Listen/dial would break networks net.Listen handled before.
 func TestListenTCPUserTimeoutUnixPassesThrough(t *testing.T) {
 	addr := fmt.Sprintf("@sockopt-%d", os.Getpid()) // abstract socket: no sun_path length limit
 	ln, err := sockopt.Listen(context.Background(), "unix", addr)
@@ -106,12 +95,6 @@ func TestListenTCPUserTimeoutUnixPassesThrough(t *testing.T) {
 	}
 }
 
-// TestListenTCPUserTimeoutTCP6SetsTimeout kills M13: dropping "tcp6" from
-// Control's network switch must not silently leave a future tcp6 site
-// unwired. The plain-listen probe separates environment from code: if
-// IPv6 loopback itself cannot bind, skip (M13 inconclusive here; grader
-// must see SKIP and cap, not count a PASS); if the probe binds, the
-// sockopt.Listen below must succeed and carry the literal 30s.
 func TestListenTCPUserTimeoutTCP6SetsTimeout(t *testing.T) {
 	probe, err := net.Listen("tcp6", "[::1]:0")
 	if err != nil {
@@ -122,15 +105,9 @@ func TestListenTCPUserTimeoutTCP6SetsTimeout(t *testing.T) {
 	ln, err := sockopt.Listen(context.Background(), "tcp6", "[::1]:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
-	assert.Equal(t, 30*time.Second, sockopttest.ListenerUserTimeout(t, ln),
-		"tcp6 listening socket must carry TCP_USER_TIMEOUT")
+	assert.Equal(t, 30*time.Second, sockopttest.ListenerUserTimeout(t, ln))
 }
 
-// TestControlTCPUserTimeoutUDPPassesThrough kills M15: widening Control's
-// network switch to include "udp" survived every A test (unix covered the
-// default branch, udp was only claimed in comments), yet setsockopt there
-// fails ENOPROTOOPT and would break bind/dial. Both ListenPacket and dial
-// through Control must succeed and carry a datagram; no skip path.
 func TestControlTCPUserTimeoutUDPPassesThrough(t *testing.T) {
 	lc := &net.ListenConfig{Control: sockopt.Control}
 	pc, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")

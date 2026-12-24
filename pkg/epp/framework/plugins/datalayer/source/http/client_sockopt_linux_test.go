@@ -29,8 +29,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/sockopt/sockopttest"
 )
 
-// TestBaseDialerSetsTCPUserTimeout is P3-06 site D4: the production datalayer
-// HTTP dialer must apply sockopt.Control while keeping its dial timeout.
 func TestBaseDialerSetsTCPUserTimeout(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -45,14 +43,11 @@ func TestBaseDialerSetsTCPUserTimeout(t *testing.T) {
 		}
 	}()
 
-	assert.Equal(t, dialTimeout, baseDialer.Timeout,
-		"dial timeout must be preserved when Control is wired")
-	require.NotNil(t, baseDialer.Control,
-		"baseDialer must wire sockopt.Control")
+	assert.Equal(t, dialTimeout, baseDialer.Timeout)
+	require.NotNil(t, baseDialer.Control)
 
 	conn, err := baseDialer.DialContext(context.Background(), "tcp", ln.Addr().String())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	assert.Equal(t, 30*time.Second, sockopttest.UserTimeout(t, conn),
-		"datalayer dialed connection must carry TCP_USER_TIMEOUT")
+	assert.Equal(t, 30*time.Second, sockopttest.UserTimeout(t, conn))
 }

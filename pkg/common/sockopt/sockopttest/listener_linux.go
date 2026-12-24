@@ -40,10 +40,7 @@ func ListenerUserTimeout(t testing.TB, ln net.Listener) time.Duration {
 }
 
 // PortUserTimeout returns the TCP_USER_TIMEOUT of this process's listening
-// socket(s) bound to port, for production listeners the test cannot reach
-// directly. Every matching in-process listener must agree; a port held by
-// another process (probe-port race lost) fails distinctly instead of
-// reading a stranger's socket.
+// socket bound to port, for listeners a test cannot reach directly.
 func PortUserTimeout(t testing.TB, port int) time.Duration {
 	t.Helper()
 	inodes := map[string]bool{}
@@ -82,13 +79,7 @@ func PortUserTimeout(t testing.TB, port int) time.Duration {
 		}
 		fd, err := strconv.Atoi(entry.Name())
 		require.NoError(t, err)
-		// Dup before reading: the dup pins whatever socket fd referred to
-		// at dup time, and re-checking the dup's inode against the scan
-		// target proves it is the listener found above. Without this, fd
-		// close/reuse between the /proc scan and getsockopt could read a
-		// stranger socket. A mismatch means the scanned fd was closed and
-		// reused, so it is no longer that listener: skip it (the NotEmpty
-		// guard below still fails if no listener remains).
+		// Dup and re-check the inode so fd reuse cannot substitute a socket.
 		dup, err := unix.Dup(fd)
 		require.NoError(t, err)
 		dupTarget, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(dup))
@@ -102,11 +93,9 @@ func PortUserTimeout(t testing.TB, port int) time.Duration {
 		require.NoError(t, err)
 		found = append(found, time.Duration(ms)*time.Millisecond)
 	}
-	require.NotEmpty(t, found,
-		"port %d is listened on by another process, not this test (or its fd was reused during scan)", port)
+	require.NotEmpty(t, found, "port %d is not listened on by this process", port)
 	for _, v := range found[1:] {
-		require.Equal(t, found[0], v,
-			"listeners on port %d disagree on TCP_USER_TIMEOUT", port)
+		require.Equal(t, found[0], v)
 	}
 	return found[0]
 }

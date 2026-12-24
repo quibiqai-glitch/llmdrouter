@@ -33,8 +33,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// freePorts returns n distinct currently-free loopback ports. The probe
-// listeners are held simultaneously so the ports cannot collide.
 func freePorts(t *testing.T, n int) []int {
 	t.Helper()
 	held := make([]net.Listener, 0, n)
@@ -51,9 +49,6 @@ func freePorts(t *testing.T, n int) []int {
 	return ports
 }
 
-// TestCallbackListenerSetsTCPUserTimeoutOnAcceptedConns is L2:
-// the generation-callback listener bound inside Serve must apply
-// sockopt.Control, proven on the accepted connection, not by bind success.
 func TestCallbackListenerSetsTCPUserTimeoutOnAcceptedConns(t *testing.T) {
 	ports := freePorts(t, 3)
 	publicAddr := fmt.Sprintf("127.0.0.1:%d", ports[0])
@@ -111,8 +106,7 @@ func TestCallbackListenerSetsTCPUserTimeoutOnAcceptedConns(t *testing.T) {
 
 	select {
 	case conn := <-accepted:
-		assert.Equal(t, 30*time.Second, sockopttest.UserTimeout(t, conn),
-			"callback accepted connection must carry TCP_USER_TIMEOUT")
+		assert.Equal(t, 30*time.Second, sockopttest.UserTimeout(t, conn))
 	case <-served:
 		t.Fatalf("ListenAndServe returned early: %v", serveErr)
 	case <-time.After(5 * time.Second):
