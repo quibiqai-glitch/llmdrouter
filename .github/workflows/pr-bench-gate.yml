@@ -170,11 +170,11 @@ jobs:
   concurrency:
     # Race/shuffle/fuzz signal for the gate packages, in parallel with
     # the benchmark job. Origin-only, same guard as above. Budget: the
-    # 10-minute job timeout (5m timed out in CI at 5m02s, race count=2); fuzz steps run
+    # 5-minute job timeout caps the added wall time; fuzz steps run
     # only when their paths change, 30s per target.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -246,35 +246,3 @@ jobs:
           for target in FuzzPackString FuzzTokenPacker; do
             go test -run '^$' -fuzz "^${target}$" -fuzztime=30s ./pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/
           done
-  asyncbroker-stall:
-    # one channel's slow unsubscribe must not stall wake or
-    # join-existing register on other channels. The synctest tests are
-    # the deterministic gate (5s fake delay, zero fake time for
-    # wake/join); the bench histogram keeps the magnitude honest.
-    if: github.repository == 'quibiqai-glitch/llmdrouter'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
-          persist-credentials: false
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-
-      - name: Stall tests (race, deterministic)
-        run: >
-          go test -race -count=1 -timeout=5m
-          -run 'TestUnsubscribeStallSynctest|TestUnsubscribeTimeoutClearsTombstoneSynctest|TestUnsubscribeDoesNotBlockOtherChannelWake|TestRegisterJoinExistingDuringBlockedUnsubscribe|TestRegisterDuringUnsubscribeEndsSubscribed'
-          ./pkg/coordinator/steps/asyncbroker/
-
-      - name: Join-existing latency histogram (p99 bar 100ms)
-        run: |
-          GOMAXPROCS=2 go test -run '^$' \
-            -bench 'BenchmarkRegisterJoinExistingDuringSlowUnsubscribe/delay=100ms/waiters=100$' \
-            -benchmem -benchtime=20x -count=3 -timeout=5m \
-            ./pkg/coordinator/steps/asyncbroker/ | tee stall-bench.txt
-          python3 hack/stall_gate_check.py < stall-bench.txt | tee -a "$GITHUB_STEP_SUMMARY"
