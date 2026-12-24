@@ -10,6 +10,8 @@ name: Cat04 A/A + A/B Quotability
 # not production p99.
 
 on:
+  push:
+    branches: [agent/cat04-proof]
   pull_request:
     paths:
       - '.github/workflows/cat04-aa-ab.yml'
@@ -61,7 +63,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.new_ref || github.head_ref }}
+          ref: ${{ inputs.new_ref || 'agent/cat04-patch12' }}
           path: new
 
       - uses: actions/setup-go@v7
@@ -72,7 +74,7 @@ jobs:
       - name: Record metadata
         run: |
           {
-            echo "old_ref=${{ inputs.old_ref || 'main' }} new_ref=${{ inputs.new_ref || github.head_ref }}"
+            echo "old_ref=${{ inputs.old_ref || 'main' }} new_ref=${{ inputs.new_ref || 'agent/cat04-patch12' }}"
             echo "rounds=${{ inputs.rounds || '20' }} benchtime=${{ inputs.benchtime || '200x' }}"
             git -C old rev-parse HEAD
             git -C new rev-parse HEAD
