@@ -38,8 +38,8 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
 
-	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -426,7 +426,7 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 		_ = l.Close()
 		return err
 	}
-	callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
+	callback, err := sockopt.Listen(ctx, "tcp4", s.callbackServer.Addr)
 	if err != nil {
 		_ = l.Close()
 		return fmt.Errorf("bind generation callback: %w", err)

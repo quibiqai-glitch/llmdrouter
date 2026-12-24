@@ -34,9 +34,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/common/httplog"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 )
 

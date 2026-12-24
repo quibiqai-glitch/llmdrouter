@@ -24,8 +24,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt/sockopttest"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt"
+	"github.com/llm-d/llm-d-router/pkg/common/sockopt/sockopttest"
 )
 
 func TestRenderStepTransportSetsTCPUserTimeout(t *testing.T) {

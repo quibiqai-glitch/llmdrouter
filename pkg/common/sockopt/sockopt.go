@@ -14,10 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package sockopt sets TCP socket options on coordinator connections.
+// Package sockopt sets TCP socket options on llm-d-router connections.
 package sockopt
 
-import "time"
+import (
+	"context"
+	"net"
+	"time"
+)
 
 // UserTimeout bounds how long sent data may stay unacknowledged before the
 // kernel closes the connection. Streaming responses have no write deadline,
@@ -25,3 +29,16 @@ import "time"
 // it a vanished peer holds the connection for the full retransmission
 // timeout (tcp_retries2, about 15 minutes).
 const UserTimeout = 30 * time.Second
+
+// Listen binds network/address with Control applied, so the listening
+// socket and the connections accepted from it carry TCP_USER_TIMEOUT.
+// Non-TCP networks bind unchanged (Control is a no-op there). A cancelled
+// ctx fails the bind: ListenConfig alone would ignore ctx for literal
+// addresses (it only bounds name resolution), binding a socket the caller
+// is already shutting down.
+func Listen(ctx context.Context, network, address string) (net.Listener, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return (&net.ListenConfig{Control: Control}).Listen(ctx, network, address)
+}
