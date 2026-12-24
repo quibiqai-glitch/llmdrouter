@@ -110,7 +110,7 @@ def mde_ratio(old, new):
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         self.print_usage(sys.stderr)
-        print(f"UNPARSEABLE {message}", file=sys.stderr)
+        print(f"UNPARSABLE {message}", file=sys.stderr)
         raise SystemExit(3)
 
 
@@ -125,7 +125,7 @@ def main(argv):
     if (ns.min_count < 10 or not math.isfinite(ns.aa_max_ratio)
             or not 1.0 < ns.aa_max_ratio <= 1.2
             or not math.isfinite(ns.min_speedup) or ns.min_speedup < 5.0):
-        print("UNPARSEABLE options may only tighten bars: --min-count>=10, "
+        print("UNPARSABLE options may only tighten bars: --min-count>=10, "
               "1<--aa-max-ratio<=1.2, --min-speedup>=5")
         return 3
     paths = [ns.aa1, ns.aa2, ns.old, ns.new]
@@ -139,7 +139,7 @@ def main(argv):
             inodes.append((st.st_dev, st.st_ino))
         data = [parse(path) for path in paths]
     except OSError as exc:
-        print(f"UNPARSEABLE {exc}")
+        print(f"UNPARSABLE {exc}")
         return 3
     for i in range(4):
         for j in range(i + 1, 4):
@@ -158,7 +158,7 @@ def main(argv):
             print(f"NOT-QUOTABLE {b} n={[len(a) for a in arms]} < {ns.min_count}")
             ok = False
             continue
-        aa1, aa2, old, new = arms
+        _aa1, _aa2, old, new = arms
         med = [statistics.median(a) for a in arms]
         if min(med) <= 0:
             print(f"NOT-QUOTABLE {b} non-positive median")
