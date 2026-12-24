@@ -29,7 +29,7 @@ import (
 	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
 )
 
-// Retained-heap proof for TrimPodForCache (cat07-perf). Fixture is the
+// Retained-heap proof for TrimPodForCache . Fixture is the
 // pack harness shape verbatim (1 container, 24 env, 4 managedFields) so
 // numbers reproduce the recorded claim: retained 5829 -> 2632 B/pod
 // (-54.85%) at pods=5000, strip-managedFields-only 5093 (-12.63%).
@@ -185,7 +185,7 @@ func TestTrimPodForCacheAllocBudget(t *testing.T) {
 // F3 edge paths: nil/missing-kind/wrong-version/tombstone must never
 // panic; non-Pod and missing-kind pass through untouched (fail-open is
 // named: an unstructured Pod without kind bypasses trim, wiring must
-// guarantee kind is set — see cat07 F3).
+// guarantee kind is set — see the nil-kind guard).
 func TestTrimPodForCacheEdgePaths(t *testing.T) {
 	var nilPod *corev1.Pod
 	if out, err := TrimPodForCache(nilPod); err != nil || out.(*corev1.Pod) != nil {
