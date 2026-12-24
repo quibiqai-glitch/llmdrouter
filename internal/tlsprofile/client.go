@@ -64,7 +64,7 @@ func (s Source) ClientConfig() (*tls.Config, error) {
 	if s.InsecureSkipVerify {
 		// Explicit unverified dialing: no VerifyConnection pretending
 		// to check anything. The caller logs the warning.
-		cfg.InsecureSkipVerify = true //#nosec benchmark02 -- explicit operator opt-in, see ValidateClient
+		cfg.InsecureSkipVerify = true //#nosec G402 -- explicit operator opt-in, see ValidateClient
 		return cfg, nil
 	}
 	var roots func() (*x509.CertPool, error)
@@ -119,7 +119,7 @@ func (s Source) ClientConfig() (*tls.Config, error) {
 		// system-roots dialing keeps the static check (and
 		// InsecureSkipVerify=false, as legacy configs read), with
 		// VerifyConnection re-verifying against fresh system roots.
-		cfg.InsecureSkipVerify = true //#nosec benchmark02 -- replaced by VerifyConnection with rotating roots
+		cfg.InsecureSkipVerify = true //#nosec G402 -- replaced by VerifyConnection with rotating roots
 	}
 	cfg.VerifyConnection = func(state tls.ConnectionState) error {
 		pool, err := roots()

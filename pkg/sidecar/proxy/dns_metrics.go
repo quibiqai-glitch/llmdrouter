@@ -191,8 +191,7 @@ func (s *Server) serveMetrics(ctx context.Context) error {
 }
 
 // metricsTLSConfig loads tls.crt and tls.key from Config.MetricsCertDir for
-// the HTTPS metrics server through the shared tlsprofile (RFC-06.2
-// slice-3, row 7). Changes to either file take effect without restarting
+// the HTTPS metrics server through the shared tlsprofile. Changes to either file take effect without restarting
 // the sidecar (stat per handshake; a failed reload fails that handshake
 // closed and retries on the next, where the old fsnotify reloader kept
 // serving the previous certificate). No client CA is configured here

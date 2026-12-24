@@ -91,7 +91,7 @@ func (s *Server) startHTTP(ctx context.Context) error {
 		server.Protocols = protocols
 	}
 
-	// RFC-06.2 slice-3, row 6: the serving listener goes through the
+	// The serving listener goes through the
 	// shared tlsprofile. A certificate directory rotates by stat per
 	// handshake (a failed reload fails that handshake closed and retries
 	// on the next, where the old fsnotify reloader kept serving the

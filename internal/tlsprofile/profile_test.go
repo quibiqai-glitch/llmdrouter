@@ -402,9 +402,9 @@ func TestDelegatedListenerChainsPriorHooks(t *testing.T) {
 	}
 }
 
-// Round3: names/prefixes/ALPN that can never verify or negotiate
+// Names/prefixes/ALPN that can never verify or negotiate
 // must fail at construction, not look enforced while doing nothing.
-func TestValidateRejectsNeverMatchFormsR3(t *testing.T) {
+func TestValidateRejectsNeverMatchForms(t *testing.T) {
 	for _, src := range []Source{
 		{SystemRoots: true, ServerName: "*.example.com"},
 		{SystemRoots: true, ServerName: "[::1]"},
@@ -437,7 +437,7 @@ func TestValidateRejectsNeverMatchFormsR3(t *testing.T) {
 	}
 }
 
-func TestTicketKeyRingIdleAndBackwardsClockR3(t *testing.T) {
+func TestTicketKeyRingIdleAndBackwardsClock(t *testing.T) {
 	now := time.Now()
 	ring := &ticketKeyRing{keys: [][32]byte{{1}}, rotatedAt: now, now: func() time.Time { return now }, interval: time.Hour}
 	now = now.Add(49 * time.Hour)
@@ -450,10 +450,10 @@ func TestTicketKeyRingIdleAndBackwardsClockR3(t *testing.T) {
 	}
 }
 
-// Wave2: chain verification failure must carry the same error type
+// Chain verification failure must carry the same error type
 // crypto/tls returns, or cmd/router's errors.As check breaks when the
 // profile sits inside TLSTransport (ca_overrides_skip_verify).
-func TestVerifyPeerErrorTypeWave2(t *testing.T) {
+func TestVerifyPeerErrorType(t *testing.T) {
 	src := Source{}
 	state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{{}}}
 	err := src.verifyPeer(state, x509.NewCertPool(), x509.ExtKeyUsageServerAuth, "epp.example.com")
@@ -466,7 +466,7 @@ func TestVerifyPeerErrorTypeWave2(t *testing.T) {
 	}
 }
 
-func TestVerifyPeerNilRootsFailsClosedR3(t *testing.T) {
+func TestVerifyPeerNilRootsFailsClosed(t *testing.T) {
 	src := Source{}
 	state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{{}}}
 	err := src.verifyPeer(state, nil, x509.ExtKeyUsageServerAuth, "epp.example.com")
@@ -476,7 +476,7 @@ func TestVerifyPeerNilRootsFailsClosedR3(t *testing.T) {
 }
 
 // A rotation landing during load must not be cached as current.
-func TestFileCacheTornLoadNotCachedR3(t *testing.T) {
+func TestFileCacheTornLoadNotCached(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(path, []byte("a"), 0o600); err != nil {
 		t.Fatal(err)
@@ -502,7 +502,7 @@ func TestFileCacheTornLoadNotCachedR3(t *testing.T) {
 // Per-SNI config must not bypass the profile floor, a prior
 // VerifyPeerCertificate must not be silently dropped, and
 // overwriting the base hook after mutation must not void checks.
-func TestDelegatedListenerSNIFloorAndPeerHookR3(t *testing.T) {
+func TestDelegatedListenerSNIFloorAndPeerHook(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	defer srv.Close()
 	mutate, err := (Source{CAFile: writePEM(t, "ca.pem", srv.Certificate().Raw), MinVersion: tls.VersionTLS13}).DelegatedListener()
@@ -533,7 +533,7 @@ func TestDelegatedListenerSNIFloorAndPeerHookR3(t *testing.T) {
 	}
 }
 
-func TestConfigSlicesNotAliasedR3(t *testing.T) {
+func TestConfigSlicesNotAliased(t *testing.T) {
 	suites := []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
 	cfg, err := (Source{SystemRoots: true, CipherSuites: suites}).ClientConfig()
 	if err != nil {
@@ -545,9 +545,9 @@ func TestConfigSlicesNotAliasedR3(t *testing.T) {
 	}
 }
 
-// Round4: allowlist validation. Punctuation/control ServerNames and
+// Allowlist validation. Punctuation/control ServerNames and
 // underscore/wildcard/space identity prefixes can never match a SAN.
-func TestValidateRejectsNeverMatchFormsR4(t *testing.T) {
+func TestValidateRejectsPunctuationAndControlForms(t *testing.T) {
 	for _, src := range []Source{
 		{SystemRoots: true, ServerName: "epp!.example.com"},
 		{SystemRoots: true, ServerName: "epp\x01.example.com"},
@@ -566,7 +566,7 @@ func TestValidateRejectsNeverMatchFormsR4(t *testing.T) {
 
 // Mutating the caller's prefix slice after construction must not
 // widen (or narrow) identity authorization on the live config.
-func TestAllowedURIPrefixesNotAliasedR4(t *testing.T) {
+func TestAllowedURIPrefixesNotAliased(t *testing.T) {
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -618,7 +618,7 @@ func TestAllowedURIPrefixesNotAliasedR4(t *testing.T) {
 	}
 }
 
-func TestLeafNotAliasedR4(t *testing.T) {
+func TestLeafNotAliased(t *testing.T) {
 	leaf := &tls.Certificate{Certificate: [][]byte{{1, 2, 3}}}
 	cfg, err := (Source{Leaf: leaf}).ListenerConfig()
 	if err != nil {
@@ -636,7 +636,7 @@ func TestLeafNotAliasedR4(t *testing.T) {
 
 // A delegated owner's insecure suites/groups must not bypass the
 // profile secure list on the base or per-SNI config.
-func TestDelegatedListenerFiltersOwnerSuitesR4(t *testing.T) {
+func TestDelegatedListenerFiltersOwnerSuites(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	defer srv.Close()
 	mutate, err := (Source{CAFile: writePEM(t, "ca.pem", srv.Certificate().Raw)}).DelegatedListener()
@@ -668,7 +668,7 @@ func TestDelegatedListenerFiltersOwnerSuitesR4(t *testing.T) {
 
 // System-roots identity mode: a clone that drops VerifyConnection
 // must still statically verify, not dial unverified.
-func TestSystemRootsIdentityCarriesRootCAsR4(t *testing.T) {
+func TestSystemRootsIdentityCarriesRootCAs(t *testing.T) {
 	if _, err := x509.SystemCertPool(); err != nil {
 		t.Skipf("no system roots in this environment: %v", err)
 	}
@@ -681,7 +681,7 @@ func TestSystemRootsIdentityCarriesRootCAsR4(t *testing.T) {
 	}
 }
 
-func FuzzValidateURIPrefixR4(f *testing.F) {
+func FuzzValidateURIPrefix(f *testing.F) {
 	for _, seed := range []string{
 		"spiffe://cluster.local/ns/llm-d/sa/epp", "spiffe://cluster.local",
 		"spiffe://cluster_local/ns/x", "https://example.com/a b", "",
@@ -700,7 +700,7 @@ func FuzzValidateURIPrefixR4(f *testing.F) {
 	})
 }
 
-func FuzzValidateServerNameR4(f *testing.F) {
+func FuzzValidateServerName(f *testing.F) {
 	for _, seed := range []string{"epp.example.com", "epp.example.com.", "*.example.com", "127.0.0.1", "::1", ""} {
 		f.Add(seed)
 	}

@@ -63,7 +63,7 @@ func parseTLSProfile(minVersion string, cipherSuites []string) (tlsProfile, erro
 }
 
 // listenerTLSConfig builds the TLS configuration for the inference listener
-// through the shared tlsprofile (RFC-06.2 slice-3, row 4). With a
+// through the shared tlsprofile. With a
 // certificate directory the key pair is loaded from tls.crt and tls.key
 // and rotation is picked up without a restart (stat per handshake; a
 // failed reload fails that handshake closed and retries on the next,

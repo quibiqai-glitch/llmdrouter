@@ -351,7 +351,7 @@ func serveMetrics(ctx context.Context, port int, certDir string, lis net.Listene
 }
 
 // metricsTLSConfig loads and reloads the certificate used by the metrics
-// server through the shared tlsprofile (RFC-06.2 slice-3, row 5):
+// server through the shared tlsprofile:
 // rotation is stat per handshake, and a failed reload fails that
 // handshake closed and retries on the next, where the old fsnotify
 // reloader kept serving the previous certificate. No client CA is

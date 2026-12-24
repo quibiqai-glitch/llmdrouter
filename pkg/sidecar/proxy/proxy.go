@@ -517,7 +517,7 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 	t.MaxConnsPerHost = 0 // unlimited
 	t.IdleConnTimeout = 90 * time.Second
 	if scheme == schemeHTTPS {
-		// RFC-06.2 slice-3, row 8: the prefill/encoder/decoder dialer
+		// The prefill/encoder/decoder dialer
 		// goes through the shared tlsprofile. The two legacy states map
 		// exactly, no default flipped: insecureSkipVerify (per-stage
 		// --tls-insecure-skip-verify opt-in) stays explicit unverified

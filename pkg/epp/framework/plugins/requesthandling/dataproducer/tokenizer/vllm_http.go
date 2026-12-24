@@ -321,7 +321,7 @@ func (c *vllmConfig) hasTLS() bool {
 }
 
 func renderTLSConfig(cfg *vllmConfig) (*tls.Config, error) {
-	// RFC-06.2 slice-3, row 10: the render dialer goes through the
+	// The render dialer goes through the
 	// shared tlsprofile, mapping the three legacy states exactly, no
 	// default flipped: insecureSkipVerify stays explicit unverified
 	// dialing (a configured CA bundle was already ignored in that

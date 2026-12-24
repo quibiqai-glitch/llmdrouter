@@ -472,7 +472,7 @@ var (
 
 // ConfigureMetricsTLS enables TLS, and optional client mTLS, on the metrics server.
 // The client-auth and TLS-floor policy is the shared tlsprofile delegated
-// listener (RFC-06.2 row 3); controller-runtime keeps leaf ownership.
+// listener; controller-runtime keeps leaf ownership.
 func ConfigureMetricsTLS(opts *Options, mo *metricsserver.Options) error {
 	if opts.MetricsCertDir == "" && opts.MetricsClientCAFile == "" {
 		return nil
