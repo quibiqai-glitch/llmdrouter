@@ -17,9 +17,13 @@ limitations under the License.
 package request
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -454,4 +458,88 @@ func TestResolveTrustedCallerKeys_EnvAndFile(t *testing.T) {
 		_, err := ResolveTrustedCallerKeys("", path)
 		require.ErrorContains(t, err, "secret is empty")
 	})
+}
+
+// TestComputeTrustedCallerMAC_MatchesReference pins the hoisted message
+// layout against an independently built HMAC input, including a key
+// longer than the SHA-256 block size and both routing modes.
+func TestComputeTrustedCallerMAC_MatchesReference(t *testing.T) {
+	t.Parallel()
+	digest := sha256.Sum256([]byte("body"))
+	for _, tc := range []struct {
+		key     []byte
+		ts      int64
+		profile string
+		routing string
+	}{
+		{[]byte(testCallerAuthKey1), 1_700_000_000, "decode", ""},
+		{[]byte(testCallerAuthKey1), 1_700_000_000, " decode ", "x-rollout-revision=ready"},
+		{bytes.Repeat([]byte("k"), 100), 1_700_000_000, "prefill", "a=b"},
+		{[]byte(testCallerAuthKey1), 1_700_000_000, "", ""},
+		{[]byte(testCallerAuthKey1), 1_700_000_000, "   ", "a=b"},
+		{[]byte(testCallerAuthKey1), -1, "decode", ""},
+		{bytes.Repeat([]byte("k"), 64), 1_700_000_000, "decode", ""},
+		{bytes.Repeat([]byte("k"), 65), 1_700_000_000, "decode", ""},
+	} {
+		msg := trustedCallerMACMessage(tc.ts, tc.profile, digest, tc.routing)
+		profile := strings.TrimSpace(tc.profile)
+		var want []byte
+		want = append(want, trustedCallerAuthDomain...)
+		want = append(want, 0)
+		want = strconv.AppendInt(want, tc.ts, 10)
+		want = append(want, 0)
+		want = strconv.AppendInt(want, int64(len(profile)), 10)
+		want = append(want, ':')
+		want = append(want, profile...)
+		want = append(want, 0)
+		want = append(want, digest[:]...)
+		want = append(want, tc.routing...)
+		require.Equal(t, want, msg)
+		mac := hmac.New(sha256.New, tc.key)
+		mac.Write(want)
+		var sum [sha256.Size]byte
+		computeTrustedCallerMAC(tc.key, msg, &sum)
+		require.Equal(t, mac.Sum(nil), sum[:])
+	}
+}
+
+var benchSink error
+
+func BenchmarkTrustedCallerAuthVerify(b *testing.B) {
+	now := time.Unix(1_700_000_000, 0)
+	body := bytes.Repeat([]byte("x"), 256)
+	for _, c := range []struct {
+		nKeys int
+		match string
+	}{{1, "first"}, {2, "first"}, {8, "first"}, {8, "last"}, {8, "none"}} {
+		keys := make([][]byte, c.nKeys)
+		for i := range keys {
+			keys[i] = bytes.Repeat([]byte{byte('a' + i)}, 48)
+		}
+		auth, err := NewTrustedCallerAuth(keys, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		signKey := keys[0]
+		if c.match == "last" {
+			signKey = keys[c.nKeys-1]
+		} else if c.match == "none" {
+			signKey = bytes.Repeat([]byte("z"), 48)
+		}
+		signer, err := NewTrustedCallerAuth([][]byte{signKey}, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		header := signer.SignAt("decode", now, body)
+		verr := auth.VerifyAt(header, "decode", body, now)
+		if (c.match == "none") != (verr != nil) {
+			b.Fatalf("keys=%d match=%s verify err=%v", c.nKeys, c.match, verr)
+		}
+		b.Run(fmt.Sprintf("keys=%d/match=%s", c.nKeys, c.match), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchSink = auth.VerifyAt(header, "decode", body, now)
+			}
+		})
+	}
 }

@@ -1,0 +1,141 @@
+name: Perf 15.3 Trusted Caller Bounds
+
+# Unlocks the owed 15.3 gates (loader PASS, fuzz campaign, benchstat) on a
+# quiet hosted runner instead of the contended local fleet. Allocs gate exact;
+# sec/op is reported only. Origin-only: never runs on upstream.
+
+on:
+  pull_request:
+    paths:
+      - 'pkg/common/request/caller_auth*.go'
+      - 'pkg/common/request/cat15_*.go'
+      - 'pkg/epp/config/loader/**'
+      - 'apix/config/**'
+      - 'hack/perf153_census.sh'
+      - '.github/workflows/perf-153-trusted-caller.yml'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: 'Differential fuzz seconds (bounds fuzz is half)'
+        required: true
+        default: '120'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-153-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loader:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Loader bounds test (owed gate G-loader)
+        run: go test -p=1 -count=1 -run '^TestValidateTrustedCallerAuth_MaxSkewCap$' -v ./pkg/epp/config/loader/
+      - name: Loader package tests
+        run: go test -p=1 -count=1 ./pkg/epp/config/loader/
+
+  bounds-alloc:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Bounds, MAC reference, alloc ceilings
+        run: >-
+          go test -p=1 -count=1 -v
+          -run 'TestNewTrustedCallerAuth_Bounds|TestComputeTrustedCallerMAC_MatchesReference|TestTrustedCallerVerifyAllocBounds'
+          ./pkg/common/request/
+      - name: Race (request package)
+        run: CGO_ENABLED=1 go test -p=1 -race -count=1 ./pkg/common/request/
+
+  fuzz:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Fuzz seed corpus
+        run: go test -count=1 -run 'FuzzTrustedCallerVerifyDifferential|FuzzNewTrustedCallerAuthBounds' -v ./pkg/common/request/
+      - name: Differential fuzz campaign
+        run: go test -run '^$' -fuzz 'FuzzTrustedCallerVerifyDifferential' -fuzztime=${{ inputs.fuzz_seconds || '120' }}s ./pkg/common/request/
+      - name: Bounds fuzz campaign
+        run: go test -run '^$' -fuzz 'FuzzNewTrustedCallerAuthBounds' -fuzztime=60s ./pkg/common/request/
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: perf-153-fuzz-crash
+          path: pkg/common/request/testdata/fuzz/
+          retention-days: 14
+
+  benchstat:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          path: pr
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          path: base
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: pr/go.mod
+          cache-dependency-path: pr/go.sum
+      - name: Install benchstat (pinned)
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20251216170134-03b7a5c2e9a1 || go install golang.org/x/perf/cmd/benchstat@latest
+      - name: Interleaved bench, alloc identity gate, benchstat report
+        run: |
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          for side in base pr; do
+            (cd $side && go test -run '^$' -bench 'BenchmarkTrustedCallerAuthVerify' \
+              -benchmem -count=20 -benchtime=1s ./pkg/common/request/) > $side.txt || true
+          done
+          benchstat base.txt pr.txt | tee benchstat.txt >> "$GITHUB_STEP_SUMMARY" || true
+          # Exact alloc gate on PR side: keys=8 must be 44 allocs/op, 4032 B/op.
+          grep -E 'keys=8' pr.txt | tee alloc-gate.txt
+          awk '/keys=8/ { for (i=1;i<=NF;i++) { if ($i=="allocs/op") a=$(i-1); if ($i=="B/op") b=$(i-1) } if (a!=44 || b!=4032) { print "ALLOC GATE FAIL allocs="a" B="b; bad=1 } } END { exit bad }' pr.txt
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: perf-153-benchstat
+          path: |
+            base.txt
+            pr.txt
+            benchstat.txt
+            alloc-gate.txt
+          retention-days: 14
+
+  census:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Trusted-caller deployment census (in-repo)
+        run: |
+          hack/perf153_census.sh | tee census.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: perf-153-census
+          path: census.txt
+          retention-days: 14

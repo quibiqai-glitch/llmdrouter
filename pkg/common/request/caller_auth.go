@@ -40,6 +40,13 @@ const (
 	// MinTrustedCallerAuthKeyLen is the minimum accepted secret key length in
 	// bytes, matching the HMAC-SHA256 output size (RFC 7518 section 3.2).
 	MinTrustedCallerAuthKeyLen = sha256.Size
+	// MaxTrustedCallerAuthKeys bounds rotation overlap. Verification cost is
+	// linear in key count on every protected request, so an unbounded list
+	// (for example a mounted file with thousands of lines) is a CPU lever.
+	MaxTrustedCallerAuthKeys = 8
+	// MaxTrustedCallerAuthMaxSkew caps the acceptance window an operator can
+	// configure. Larger values need a code change, not a typo.
+	MaxTrustedCallerAuthMaxSkew = 10 * time.Minute
 
 	trustedCallerAuthVersionPrefix = "v1="
 	trustedCallerAuthDomain        = "llm-d-trusted-caller-v1"
@@ -111,8 +118,16 @@ func NewTrustedCallerAuth(keys [][]byte, maxSkew time.Duration) (*TrustedCallerA
 	if len(keys) == 0 {
 		return nil, errors.New("trusted caller auth requires at least one key")
 	}
+	if len(keys) > MaxTrustedCallerAuthKeys {
+		return nil, fmt.Errorf("trusted caller auth accepts at most %d keys, got %d", MaxTrustedCallerAuthKeys, len(keys))
+	}
 	copied := make([][]byte, len(keys))
 	for i, k := range keys {
+		for _, prev := range copied[:i] {
+			if hmac.Equal(prev, k) {
+				return nil, fmt.Errorf("trusted caller auth key %d duplicates an earlier key", i)
+			}
+		}
 		if len(k) < MinTrustedCallerAuthKeyLen {
 			return nil, fmt.Errorf("trusted caller auth key %d must be at least %d bytes, got %d", i, MinTrustedCallerAuthKeyLen, len(k))
 		}
@@ -123,6 +138,9 @@ func NewTrustedCallerAuth(keys [][]byte, maxSkew time.Duration) (*TrustedCallerA
 	}
 	if maxSkew < MinTrustedCallerAuthMaxSkew {
 		return nil, fmt.Errorf("trusted caller auth maxClockSkew must be at least %s, got %s", MinTrustedCallerAuthMaxSkew, maxSkew)
+	}
+	if maxSkew > MaxTrustedCallerAuthMaxSkew {
+		return nil, fmt.Errorf("trusted caller auth maxClockSkew must be at most %s, got %s", MaxTrustedCallerAuthMaxSkew, maxSkew)
 	}
 	return &TrustedCallerAuth{
 		keys:    copied,
@@ -192,13 +210,14 @@ func (a *TrustedCallerAuth) VerifyRoutingHeaders(proof, eppProfile string, body 
 func (a *TrustedCallerAuth) signAt(eppProfile string, now time.Time, routingHeaders string, bodySegments ...[]byte) string {
 	ts := now.Unix()
 	bodyDigest := computeBodyDigest(bodySegments...)
-	mac := computeTrustedCallerMAC(a.keys[0], ts, eppProfile, bodyDigest, routingHeaders)
+	var mac [sha256.Size]byte
+	computeTrustedCallerMAC(a.keys[0], trustedCallerMACMessage(ts, eppProfile, bodyDigest, routingHeaders), &mac)
 	var out strings.Builder
 	out.Grow(len(trustedCallerAuthVersionPrefix) + 20 + 1 + hex.EncodedLen(len(mac)))
 	out.WriteString(trustedCallerAuthVersionPrefix)
 	out.WriteString(strconv.FormatInt(ts, 10))
 	out.WriteByte('.')
-	out.WriteString(hex.EncodeToString(mac))
+	out.WriteString(hex.EncodeToString(mac[:]))
 	return out.String()
 }
 
@@ -246,11 +265,19 @@ func (a *TrustedCallerAuth) verifyAt(headerValue, eppProfile string, body []byte
 	// Hash the body once so multi-key verification during rotation does not
 	// rescan large payloads per key.
 	bodyDigest := sha256.Sum256(body)
+	// The MAC input is identical for every rotation key; build it once
+	// instead of rebuilding (and reallocating) it per key.
+	msg := trustedCallerMACMessage(ts, eppProfile, bodyDigest, routingHeaders)
+	// Check every key: returning on the first match makes response time
+	// reveal which rotation slot matched.
+	matched := false
+	var expected [sha256.Size]byte
 	for _, key := range a.keys {
-		expected := computeTrustedCallerMAC(key, ts, eppProfile, bodyDigest, routingHeaders)
-		if hmac.Equal(gotMAC, expected) {
-			return nil
-		}
+		computeTrustedCallerMAC(key, msg, &expected)
+		matched = hmac.Equal(gotMAC, expected[:]) || matched
+	}
+	if matched {
+		return nil
 	}
 	return ErrTrustedCallerAuthInvalid
 }
@@ -270,25 +297,36 @@ func computeBodyDigest(bodySegments ...[]byte) [sha256.Size]byte {
 	return sum
 }
 
-func computeTrustedCallerMAC(key []byte, ts int64, eppProfile string, bodyDigest [sha256.Size]byte, routingHeaders string) []byte {
-	mac := hmac.New(sha256.New, key)
+// trustedCallerMACMessage builds the exact byte string that is HMACed.
+// It depends on the request, not on the key, so multi-key verification
+// builds it once and reuses it for every rotation key.
+func trustedCallerMACMessage(ts int64, eppProfile string, bodyDigest [sha256.Size]byte, routingHeaders string) []byte {
 	// Match header-profile-handler: trim whitespace, keep profile case.
 	normalizedProfile := strings.TrimSpace(eppProfile)
-	var buf [64]byte
-	var zero = [1]byte{0}
+	// Capacity covers the fixed fields plus worst-case decimal widths, so
+	// the appends below never reallocate.
+	msg := make([]byte, 0, len(trustedCallerAuthDomain)+1+20+1+20+1+
+		len(normalizedProfile)+1+sha256.Size+len(routingHeaders))
+	msg = append(msg, trustedCallerAuthDomain...)
+	msg = append(msg, 0)
+	msg = strconv.AppendInt(msg, ts, 10)
+	msg = append(msg, 0)
+	msg = strconv.AppendInt(msg, int64(len(normalizedProfile)), 10)
+	msg = append(msg, ':')
+	msg = append(msg, normalizedProfile...)
+	msg = append(msg, 0)
+	msg = append(msg, bodyDigest[:]...)
+	// The fixed-length body digest keeps the routing MAC input distinct
+	// from a body-only MAC. Appending an empty routingHeaders is a no-op,
+	// so body-only and routing proofs keep their previous byte layout.
+	msg = append(msg, routingHeaders...)
+	return msg
+}
 
-	mac.Write([]byte(trustedCallerAuthDomain))
-	mac.Write(zero[:])
-	mac.Write(strconv.AppendInt(buf[:0], ts, 10))
-	mac.Write(zero[:])
-	mac.Write(strconv.AppendInt(buf[:0], int64(len(normalizedProfile)), 10))
-	mac.Write([]byte{':'})
-	mac.Write([]byte(normalizedProfile))
-	mac.Write(zero[:])
-	mac.Write(bodyDigest[:])
-	if routingHeaders != "" {
-		// The fixed-length body digest keeps the routing MAC input distinct from a body-only MAC.
-		mac.Write([]byte(routingHeaders))
-	}
-	return mac.Sum(nil)
+// computeTrustedCallerMAC writes the MAC into out, which the caller
+// reuses across rotation keys so the sum itself never allocates.
+func computeTrustedCallerMAC(key, msg []byte, out *[sha256.Size]byte) {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(msg)
+	mac.Sum(out[:0])
 }
