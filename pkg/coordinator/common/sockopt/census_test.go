@@ -120,14 +120,14 @@ func TestListenerDialerCensus(t *testing.T) {
 					}
 					name := sel.Sel.Name
 					kind := ""
-					switch {
-					case name == "Listen" || name == "ListenPacket":
+					switch name {
+					case "Listen", "ListenPacket":
 						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "net" {
 							kind = "net." + name
 						}
-					case name == "ListenAndServe" || name == "ListenAndServeTLS":
+					case "ListenAndServe", "ListenAndServeTLS":
 						kind = name
-					case name == "NewClient":
+					case "NewClient":
 						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "grpc" {
 							kind = "grpc.NewClient"
 						}
@@ -147,7 +147,7 @@ func TestListenerDialerCensus(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var keys []string
+	keys := make([]string, 0, len(found))
 	for k := range found {
 		keys = append(keys, k)
 	}

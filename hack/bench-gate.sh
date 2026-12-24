@@ -131,6 +131,19 @@ phase() {
   phase_start=$SECONDS
 }
 
+# Drop entries whose package has no tests on the base side (new
+# package in this PR): no base binary exists to compare against.
+FILTERED=()
+for entry in "${SELECTION[@]}"; do
+  pkg=${entry%%|*}
+  if compgen -G "$BASE_DIR/$pkg/*_test.go" >/dev/null; then
+    FILTERED+=("$entry")
+  else
+    echo "skipping $pkg: no base tests"
+  fi
+done
+SELECTION=("${FILTERED[@]}")
+
 for entry in "${SELECTION[@]}"; do
   pkg=${entry%%|*}
   for side in base pr; do
