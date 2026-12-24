@@ -85,6 +85,7 @@ SELECTION=(
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit|BenchmarkProduce/disjoint/pods=96|BenchmarkProduce/hotspot/pods=96"
   "pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkApplyUnchangedRefresh|BenchmarkSetBatchUnchanged/endpoints=32|BenchmarkSendHeartbeat|BenchmarkExpireNoop/peers=8|BenchmarkRefreshAggregate/peers=8"
   "pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn/unchanged_refresh/endpoints=1000|BenchmarkSliceChurn/one_endpoint_flip/endpoints=1000"
+  "pkg/kvevents|BenchmarkPoolDispatchReset/shards=4/endpoints=64$"
 )
 
 # Contention benchmarks for the profile pass. These are excluded from the
@@ -236,6 +237,20 @@ fi
   echo "### Allocation gate (median allocs/op must not increase)"
   echo
 } >"$OUT_DIR/summary.md"
+
+# BenchmarkPoolDispatchReset is in SELECTION but absent from the base
+# branch, so it is one-sided until it lands there. Exempt exactly that
+# sub-case on every entry path (pull_request and workflow_dispatch both
+# run this script); the changed-package step's whole-package pkg/kvevents
+# exemption is replaced so other one-sided kvevents benchmarks still
+# fail. Remove this block once the benchmark exists on the base branch.
+allow_missing=""
+IFS=',' read -ra allow_entries <<<"${BENCH_GATE_ALLOW_MISSING:-}"
+for entry in "${allow_entries[@]}"; do
+  [ -n "$entry" ] && [ "$entry" != "pkg/kvevents" ] || continue
+  allow_missing="${allow_missing:+$allow_missing,}$entry"
+done
+export BENCH_GATE_ALLOW_MISSING="${allow_missing:+$allow_missing,}pkg/kvevents BenchmarkPoolDispatchReset/shards=4/endpoints=64\$"
 
 set +e
 python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
