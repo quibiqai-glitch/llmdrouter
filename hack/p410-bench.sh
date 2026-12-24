@@ -33,12 +33,14 @@ build "$HEAD_DIR" "$OUT/head.test"
 
 sample() { # binary outfile : one count=1 sample, split benchtime
   local bin=$1 out=$2
-  "$bin" -test.run '^$' -test.bench 'BenchmarkP410(Prune|MaybePrune)' \
-    -test.benchtime 10x -test.count 1 -test.benchmem >>"$out"
-  "$bin" -test.run '^$' -test.bench 'BenchmarkP410Pick100' \
-    -test.benchtime 20000x -test.count 1 -test.benchmem >>"$out"
-  "$bin" -test.run '^$' -test.bench 'BenchmarkP410Complete1' \
-    -test.benchtime 200000x -test.count 1 -test.benchmem >>"$out"
+  {
+    "$bin" -test.run '^$' -test.bench 'BenchmarkP410(Prune|MaybePrune)' \
+      -test.benchtime 10x -test.count 1 -test.benchmem
+    "$bin" -test.run '^$' -test.bench 'BenchmarkP410Pick100' \
+      -test.benchtime 20000x -test.count 1 -test.benchmem
+    "$bin" -test.run '^$' -test.bench 'BenchmarkP410Complete1' \
+      -test.benchtime 200000x -test.count 1 -test.benchmem
+  } >>"$out"
 }
 
 pair() { # binA outA binB outB : ROUNDS ABBA-interleaved samples
