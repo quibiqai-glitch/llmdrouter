@@ -85,10 +85,12 @@ func MultiClusterMetricsDataSourceFactory(name string, parameters *json.Decoder,
 	parser, observer := newMetricsParser(cfg.Families)
 	return http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
-			SkipVerify:     cfg.InsecureSkipVerify,
-			CACertPath:     cfg.CACertPath,
-			ClientCertPath: cfg.ClientCertPath,
-			ClientKeyPath:  cfg.ClientKeyPath,
+			SkipVerify:         cfg.InsecureSkipVerify,
+			CACertPath:         cfg.CACertPath,
+			ClientCertPath:     cfg.ClientCertPath,
+			ClientKeyPath:      cfg.ClientKeyPath,
+			ServerName:         cfg.ServerName,
+			AllowedURIPrefixes: cfg.AllowedURIPrefixes,
 		},
 		MultiClusterMetricsDataSourceType, name, parser, intervalOpt, proxyOpt, observer,
 		http.WithEndpointPaths(MetricsPathsLabel, mergeMetricMaps))

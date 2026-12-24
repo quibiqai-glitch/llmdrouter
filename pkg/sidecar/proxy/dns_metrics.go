@@ -33,7 +33,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/metrics"
 )
 
@@ -191,25 +191,20 @@ func (s *Server) serveMetrics(ctx context.Context) error {
 }
 
 // metricsTLSConfig loads tls.crt and tls.key from Config.MetricsCertDir for
-// the HTTPS metrics server. Changes to either file take effect without
-// restarting the sidecar.
-func (s *Server) metricsTLSConfig(ctx context.Context) (*tls.Config, error) {
-	certFile := filepath.Join(s.config.MetricsCertDir, "tls.crt")
-	keyFile := filepath.Join(s.config.MetricsCertDir, "tls.key")
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, fmt.Errorf("metrics TLS: load key pair from cert %q and key %q: %w", certFile, keyFile, err)
+// the HTTPS metrics server through the shared tlsprofile (RFC-06.2
+// slice-3, row 7). Changes to either file take effect without restarting
+// the sidecar (stat per handshake; a failed reload fails that handshake
+// closed and retries on the next, where the old fsnotify reloader kept
+// serving the previous certificate). No client CA is configured here
+// today, so client authentication stays accept-any.
+func (s *Server) metricsTLSConfig(_ context.Context) (*tls.Config, error) {
+	src := tlsprofile.Source{
+		CertFile: filepath.Join(s.config.MetricsCertDir, "tls.crt"),
+		KeyFile:  filepath.Join(s.config.MetricsCertDir, "tls.key"),
 	}
-
-	reloader, err := common.NewCertReloader(ctx, s.config.MetricsCertDir, &cert)
+	cfg, err := src.ListenerConfig()
 	if err != nil {
-		return nil, fmt.Errorf("metrics TLS: start certificate reloader: %w", err)
+		return nil, fmt.Errorf("metrics TLS: load key pair from cert %q and key %q: %w", src.CertFile, src.KeyFile, err)
 	}
-
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			return reloader.Get(), nil
-		},
-	}, nil
+	return cfg, nil
 }

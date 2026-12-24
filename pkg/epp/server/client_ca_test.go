@@ -46,6 +46,7 @@ import (
 // testClientCA is a CA and one client certificate it signed.
 type testClientCA struct {
 	pool   *x509.CertPool
+	caPEM  []byte
 	client tls.Certificate
 }
 
@@ -82,6 +83,7 @@ func newTestClientCA(t *testing.T) testClientCA {
 	pool.AddCert(caCert)
 	return testClientCA{
 		pool:   pool,
+		caPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
 		client: tls.Certificate{Certificate: [][]byte{clientDER}, PrivateKey: clientKey},
 	}
 }
@@ -104,15 +106,20 @@ func writeServerCert(t *testing.T) string {
 }
 
 // startRunnerWithClientCA serves the ext_proc runner over TLS with a
-// self-signed server certificate and the given client CA, on a loopback port.
-func startRunnerWithClientCA(t *testing.T, pool *x509.CertPool) string {
+// self-signed server certificate and the given client CA bundle (nil
+// for none), on a loopback port.
+func startRunnerWithClientCA(t *testing.T, caPEM []byte) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	r := NewDefaultExtProcServerRunner()
 	r.SecureServing = true
 	r.CertPath = writeServerCert(t)
-	r.ClientCAs = pool
+	if caPEM != nil {
+		caPath := filepath.Join(t.TempDir(), "client-ca.pem")
+		require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+		r.ClientCAFile = caPath
+	}
 	r.GrpcListener = lis
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -139,7 +146,7 @@ func healthCheck(t *testing.T, addr string, clientTLS *tls.Config) codes.Code {
 // certificate from that CA, and keep it open to peers with one.
 func TestExtProcServerRequiresClientCertificateWhenClientCASet(t *testing.T) {
 	ca := newTestClientCA(t)
-	addr := startRunnerWithClientCA(t, ca.pool)
+	addr := startRunnerWithClientCA(t, ca.caPEM)
 
 	code := healthCheck(t, addr, &tls.Config{})
 	require.Equal(t, codes.Unavailable, code, "a client without a certificate must fail the handshake")

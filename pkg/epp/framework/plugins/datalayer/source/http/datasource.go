@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -111,7 +112,9 @@ type HTTPDataSource[T any] struct {
 	mu   sync.RWMutex
 	exts []fwkdl.PollingExtractor[T]
 
-	// certWatcher, when set, hot-reloads the mTLS client certificate. Start runs it.
+	// certWatcher, when set, watches the mTLS client certificate so pooled
+	// connections are dropped when it rotates. Start runs it. Loading the
+	// leaf and roots per handshake is the TLS profile's job.
 	certWatcher *certwatcher.CertWatcher
 	startOnce   sync.Once
 
@@ -135,12 +138,24 @@ type TLSOptions struct {
 	SkipVerify bool
 	// CACertPath is a PEM CA bundle used to verify the target instead of the
 	// system pool. Setting it enables verification even when SkipVerify is set.
-	// NewHTTPDataSource requires an absolute path.
+	// Must be an absolute path.
 	CACertPath string
 	// ClientCertPath and ClientKeyPath present a client certificate for mTLS.
-	// Both must be set together. NewHTTPDataSource requires absolute paths.
+	// Both must be set together. Paths must be absolute.
 	ClientCertPath string
 	ClientKeyPath  string
+	// ServerName, when set, is the name verified on the target's
+	// certificate instead of the dial address (targets are pod IPs,
+	// certificates carry DNS or SPIFFE names). Combined with SkipVerify
+	// (and no CACertPath) it is allowed and SNI-only: sent in the
+	// ClientHello, never verified.
+	ServerName string
+	// AllowedURIPrefixes, when non-empty, additionally requires the
+	// target leaf to carry a URI SAN with one of these prefixes
+	// (boundary-aware, e.g. "spiffe://cluster.local/ns/llm-d/sa/model"
+	// does not authorize ".../sa/model-evil"). With ServerName empty the
+	// DNS check is skipped and the URI identity alone authorizes.
+	AllowedURIPrefixes []string
 }
 
 // Option configures optional behaviour on an HTTPDataSource.
@@ -320,6 +335,12 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("unsupported scheme: %s", scheme)
 	}
+	if scheme == "http" && (tlsOpts.ServerName != "" || len(tlsOpts.AllowedURIPrefixes) > 0) {
+		// Identity fields are new in this slice; silently dropping them
+		// on http would leave the operator believing identity is
+		// enforced when no TLS handshake ever runs.
+		return nil, errors.New("serverName/allowedURIPrefixes require https scheme; identity fields would be silently ignored on http")
+	}
 	if tlsOpts.CACertPath != "" && !filepath.IsAbs(tlsOpts.CACertPath) {
 		return nil, fmt.Errorf("CACertPath must be an absolute filesystem path: %q", tlsOpts.CACertPath)
 	}
@@ -382,12 +403,19 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		}
 		cl.Transport = transport
 		if scheme == "https" {
+			// TLSTransport builds TLS from the shared profile, so
+			// this datasource and the router backend use the same
+			// construction.
 			rt, cw, err := TLSTransport(transport, tlsOpts)
 			if err != nil {
 				return nil, err
 			}
 			cl.Transport = rt
 			watcher = cw
+			if tlsOpts.SkipVerify && tlsOpts.CACertPath == "" {
+				log.Log.Info("insecureSkipVerify: target certificate is not verified",
+					"source", pluginType+"/"+pluginName)
+			}
 		}
 	}
 	return &HTTPDataSource[T]{
@@ -463,42 +491,111 @@ func parsePath(path string) (*url.URL, error) {
 	return target, nil
 }
 
-// TLSTransport sets the TLS client config of t from opts. With a client
-// certificate it returns, in place of t, a transport that sends requests
-// through a clone of t and re-clones it when the certificate rotates, so t must
-// be fully configured before the call. It also returns the watcher that serves
-// the certificate; rotations on disk are read only while its Start runs.
+// TLSTransport sets the TLS client config of t from opts, building it
+// from the shared TLS profile (internal/tlsprofile) via tlsClientConfig:
+// rotating CA roots re-verified per handshake, optional URI-prefix
+// identity, and a rotating mTLS leaf. NewHTTPDataSource and the
+// router backend both call it. t must be
+// fully configured before the call: when a client certificate or a CA
+// bundle is set, the returned transport sends requests through t and
+// re-clones it when the leaf or bundle rotates, so pooled connections
+// handshaken under the previous leaf or roots are dropped. It also
+// returns the watcher that serves the certificate; rotations on disk
+// are read only while its Start runs. The caller's DialContext and
+// TLSHandshakeTimeout are preserved. NextProtos is set to h2/http1.1
+// only when t.ForceAttemptHTTP2 is set (cmd/router's gRPC backend):
+// offering h2 on a transport that cannot speak it would break the
+// datasource scrape path, which leaves ALPN unset.
 func TLSTransport(t *http.Transport, opts TLSOptions) (http.RoundTripper, *certwatcher.CertWatcher, error) {
 	tlsCfg, cw, err := tlsClientConfig(opts)
 	if err != nil {
 		return nil, nil, err
 	}
+	if t.ForceAttemptHTTP2 && len(tlsCfg.NextProtos) == 0 {
+		tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+	}
 	t.TLSClientConfig = tlsCfg
-	if cw == nil {
+	// Inject the dial host as verification name so a verified dial of
+	// a pod IP checks the IP SAN;
+	// crypto/tls alone reports no ServerName for IP literals.
+	// DialTLSContext serves non-proxied requests only (net/http
+	// semantics): a proxied request to a verified IP target with no
+	// ServerName fails closed, never open.
+	dial := t.DialContext
+	if dial == nil {
+		dial = baseDialer.DialContext
+	}
+	handshakeTimeout := t.TLSHandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = tlsHandshakeTimeout
+	}
+	t.DialTLSContext = tlsprofile.DialTLSContext(tlsCfg, dial, handshakeTimeout)
+	if cw == nil && opts.CACertPath == "" {
 		return t, nil, nil
 	}
-	rt := &rotatingTransport{}
+	// Drop pooled connections when the leaf (watcher) or the CA bundle
+	// (stamp check in RoundTrip) rotates: per-handshake profile
+	// loading alone cannot evict a keep-alive connection handshaken
+	// under the previous leaf or roots.
+	rt := &rotatingTransport{caPath: opts.CACertPath}
+	rt.caStamp = stampFile(opts.CACertPath)
 	rt.current.Store(t)
-	cw.RegisterCallback(func(tls.Certificate) { rt.rotate() })
+	if cw != nil {
+		cw.RegisterCallback(func(tls.Certificate) { rt.rotate() })
+	}
 	return rt, cw, nil
 }
 
 // rotatingTransport delegates to a transport that is replaced whenever the client
-// certificate rotates, so keep-alive connections handshaken with the previous
-// certificate are not reused. Connections in flight at rotation finish on the old
-// transport and are then reaped by its idle timeout.
+// certificate or the CA bundle rotates, so keep-alive connections handshaken
+// under the previous leaf or roots are not reused. Connections in flight at
+// rotation finish on the old transport and are then reaped by its idle timeout.
+// Leaf rotation arrives via the cert watcher callback; CA rotation is detected
+// by stat-ing caPath before each request (the watcher cannot watch a bundle).
 type rotatingTransport struct {
-	mu      sync.Mutex // serializes rotate
+	mu      sync.Mutex // serializes rotate and the CA stamp
 	current atomic.Pointer[http.Transport]
+	caPath  string
+	caStamp fileStamp
+}
+
+type fileStamp struct {
+	size    int64
+	modNano int64
+	ok      bool
+}
+
+func stampFile(path string) fileStamp {
+	if path == "" {
+		return fileStamp{}
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	return fileStamp{size: fi.Size(), modNano: fi.ModTime().UnixNano(), ok: true}
 }
 
 func (t *rotatingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.caPath != "" {
+		stamp := stampFile(t.caPath)
+		t.mu.Lock()
+		if stamp != t.caStamp {
+			t.caStamp = stamp
+			t.rotateLocked()
+		}
+		t.mu.Unlock()
+	}
 	return t.current.Load().RoundTrip(req)
 }
 
 func (t *rotatingTransport) rotate() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.rotateLocked()
+}
+
+func (t *rotatingTransport) rotateLocked() {
 	old := t.current.Load()
 	t.current.Store(old.Clone())
 	old.CloseIdleConnections()
@@ -527,8 +624,10 @@ var (
 )
 
 // caCertPool loads a PEM CA bundle for TLS verification.
+// Callers must validate that path is an absolute filesystem path (NewHTTPDataSource
+// enforces this on TLSOptions.CACertPath).
 func caCertPool(path string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(path) //#nosec -- path is operator-configured
+	pem, err := os.ReadFile(path) //#nosec -- path is operator-configured and validated as absolute in NewHTTPDataSource
 	if err != nil {
 		return nil, fmt.Errorf("%w %s: %w", ErrReadCACert, path, err)
 	}
@@ -539,28 +638,53 @@ func caCertPool(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// tlsClientConfig builds a tls.Config: server verification via CACertPath (or the
-// system pool), plus an mTLS client certificate when ClientCertPath is set. The
-// client certificate is served from the returned watcher so rotations on disk are
-// picked up once it is started; the CA pool is loaded once.
+// tlsClientConfig builds the dialer tls.Config from the shared TLS profile
+// (internal/tlsprofile): server verification via CACertPath (rotating roots),
+// the system pool (zero value), or explicit SkipVerify with no CA; plus a
+// rotating mTLS client certificate when the pair is set. Setting CACertPath
+// enables verification even when SkipVerify is set. With neither ServerName
+// nor AllowedURIPrefixes, verification uses the dial hostname, as before.
+// The returned watcher only evicts pooled connections on leaf rotation; the
+// profile loads leaf and roots per handshake.
 func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
+	if (opts.ClientCertPath == "") != (opts.ClientKeyPath == "") {
+		return nil, nil, fmt.Errorf("%w: clientCertPath and clientKeyPath must be set together", ErrLoadClientCert)
+	}
 	if opts.CACertPath != "" {
-		pool, err := caCertPool(opts.CACertPath)
-		if err != nil {
+		// Eager validation keeps the legacy error identity; the profile
+		// re-reads the bundle per handshake so rotation lands.
+		if _, err := caCertPool(opts.CACertPath); err != nil {
 			return nil, nil, err
 		}
-		cfg.RootCAs = pool
 	}
-	if opts.ClientCertPath == "" && opts.ClientKeyPath == "" {
+	src := tlsprofile.Source{
+		CertFile:           opts.ClientCertPath,
+		KeyFile:            opts.ClientKeyPath,
+		CAFile:             opts.CACertPath,
+		ServerName:         opts.ServerName,
+		AllowedURIPrefixes: opts.AllowedURIPrefixes,
+		SystemRoots:        opts.CACertPath == "" && !opts.SkipVerify,
+		InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == "",
+	}
+	cfg, err := src.ClientConfig()
+	if err != nil {
+		switch {
+		case errors.Is(err, tlsprofile.ErrReadCA):
+			return nil, nil, fmt.Errorf("%w %s: %w", ErrReadCACert, opts.CACertPath, err)
+		case errors.Is(err, tlsprofile.ErrNoValidCA):
+			return nil, nil, fmt.Errorf("%w in %s: %w", ErrNoValidCACerts, opts.CACertPath, err)
+		case errors.Is(err, tlsprofile.ErrLoadLeaf):
+			return nil, nil, fmt.Errorf("%w: %w", ErrLoadClientCert, err)
+		default:
+			return nil, nil, err
+		}
+	}
+	if opts.ClientCertPath == "" {
 		return cfg, nil, nil
 	}
 	cw, err := certwatcher.New(opts.ClientCertPath, opts.ClientKeyPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrLoadClientCert, err)
-	}
-	cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		return cw.GetCertificate(nil)
 	}
 	return cfg, cw, nil
 }

@@ -39,6 +39,15 @@ type dcgmDatasourceParams struct {
 	Path               string `json:"path"`
 	Port               int    `json:"port"`
 	InsecureSkipVerify bool   `json:"insecureSkipVerify"`
+	// CACertPath is an optional PEM CA bundle to verify the target cert.
+	CACertPath string `json:"caCertPath"`
+	// ClientCertPath and ClientKeyPath present a client certificate for mTLS. Both set together.
+	ClientCertPath string `json:"clientCertPath"`
+	ClientKeyPath  string `json:"clientKeyPath"`
+	// ServerName is the name verified on the target certificate instead of the dial address.
+	ServerName string `json:"serverName"`
+	// AllowedURIPrefixes requires a target URI SAN with one of these prefixes.
+	AllowedURIPrefixes []string `json:"allowedURIPrefixes"`
 	// UseNodeAddress scrapes the node IP (DaemonSet) instead of the pod IP (sidecar).
 	UseNodeAddress bool `json:"useNodeAddress"`
 	// Interval is the scrape period (e.g. "1s"). Rounded to the nearest multiple
@@ -87,7 +96,14 @@ func DCGMDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Handl
 	parser, observer := metrics.NewFilteringParser()
 	opts = append(opts, intervalOpt, sharedOpt, observer)
 
-	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path, http.TLSOptions{SkipVerify: cfg.InsecureSkipVerify},
+	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path, http.TLSOptions{
+		SkipVerify:         cfg.InsecureSkipVerify,
+		CACertPath:         cfg.CACertPath,
+		ClientCertPath:     cfg.ClientCertPath,
+		ClientKeyPath:      cfg.ClientKeyPath,
+		ServerName:         cfg.ServerName,
+		AllowedURIPrefixes: cfg.AllowedURIPrefixes,
+	},
 		DCGMDataSourceType, name, parser, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create DCGM data source: %w", err)

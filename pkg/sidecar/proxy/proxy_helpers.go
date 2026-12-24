@@ -41,7 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
-	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -91,51 +91,42 @@ func (s *Server) startHTTP(ctx context.Context) error {
 		server.Protocols = protocols
 	}
 
-	var cert *tls.Certificate
-	if s.config.SecureServing {
-		var tempCert tls.Certificate
+	// RFC-06.2 slice-3, row 6: the serving listener goes through the
+	// shared tlsprofile. A certificate directory rotates by stat per
+	// handshake (a failed reload fails that handshake closed and retries
+	// on the next, where the old fsnotify reloader kept serving the
+	// previous certificate); without one, a self-signed leaf is presented
+	// statically, as before. No client CA is configured on this listener
+	// today, so client authentication stays accept-any: no default is
+	// flipped. Options.Complete already rejects a configured version
+	// below TLS 1.2; the clamp below preserves that floor for direct
+	// struct users, and an empty suite list leaves CipherSuites nil,
+	// which selects the crypto/tls default, matching coordinator and EPP.
+	serveTLS := s.config.SecureServing
+	if serveTLS {
+		src := tlsprofile.Source{
+			CipherSuites: s.config.TLSCipherSuites,
+		}
+		if s.config.TLSMinVersion > tls.VersionTLS12 {
+			src.MinVersion = s.config.TLSMinVersion
+		}
 		if s.config.CertPath != "" {
-			certFile := filepath.Join(s.config.CertPath, "tls.crt")
-			keyFile := filepath.Join(s.config.CertPath, "tls.key")
-			tempCert, err = tls.LoadX509KeyPair(certFile, keyFile)
+			src.CertFile = filepath.Join(s.config.CertPath, "tls.crt")
+			src.KeyFile = filepath.Join(s.config.CertPath, "tls.key")
+			server.TLSConfig, err = src.ListenerConfig()
 			if err != nil {
-				return fmt.Errorf("load key pair from cert %q and key %q: %w", certFile, keyFile, err)
+				return fmt.Errorf("load key pair from cert %q and key %q: %w", src.CertFile, src.KeyFile, err)
 			}
 		} else {
-			tempCert, err = tlsutil.CreateSelfSignedTLSCertificate(s.logger)
+			cert, err := tlsutil.CreateSelfSignedTLSCertificate(s.logger)
 			if err != nil {
 				return fmt.Errorf("create self-signed certificate: %w", err)
 			}
-		}
-		cert = &tempCert
-	}
-
-	if cert != nil {
-		getCertificate := func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			return cert, nil
-		}
-		if s.config.CertPath != "" {
-			reloader, err := common.NewCertReloader(ctx, s.config.CertPath, cert)
+			src.Leaf = &cert
+			server.TLSConfig, err = src.ListenerConfig()
 			if err != nil {
-				return fmt.Errorf("start certificate reloader: %w", err)
+				return err
 			}
-			getCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
-				return reloader.Get(), nil
-			}
-		}
-
-		// MinVersion is a literal so gosec/CodeQL can resolve it statically;
-		// Options.Complete already rejects a configured version below TLS 1.2.
-		// An empty suite list leaves CipherSuites nil, which selects the
-		// crypto/tls default, matching the coordinator and EPP.
-		minVersion := uint16(tls.VersionTLS12)
-		if s.config.TLSMinVersion > tls.VersionTLS12 {
-			minVersion = s.config.TLSMinVersion
-		}
-		server.TLSConfig = &tls.Config{
-			MinVersion:     minVersion,
-			CipherSuites:   s.config.TLSCipherSuites,
-			GetCertificate: getCertificate,
 		}
 	}
 	s.logger.Info("server TLS", "tls", s.config.SecureServing, "cert_path", s.config.CertPath)
@@ -156,7 +147,7 @@ func (s *Server) startHTTP(ctx context.Context) error {
 	}()
 
 	s.logger.Info("starting", "addr", s.addr.String())
-	if cert != nil {
+	if serveTLS {
 		if err := server.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
 			s.logger.Error(err, "failed to start")
 			return err

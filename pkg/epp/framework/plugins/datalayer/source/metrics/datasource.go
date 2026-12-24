@@ -81,6 +81,10 @@ type metricsDatasourceParams struct {
 	// target authenticates this scraper by certificate instead of a bearer token. Both set together.
 	ClientCertPath string `json:"clientCertPath"`
 	ClientKeyPath  string `json:"clientKeyPath"`
+	// ServerName is the name verified on the target certificate instead of the dial address.
+	ServerName string `json:"serverName"`
+	// AllowedURIPrefixes requires a target URI SAN with one of these prefixes.
+	AllowedURIPrefixes []string `json:"allowedURIPrefixes"`
 	// ProxyURL sends scrapes through this HTTP proxy instead of dialing the endpoint,
 	// for model servers reachable only through a proxy, such as a sidecar that adds mTLS.
 	ProxyURL string `json:"proxyURL,omitempty"`
@@ -156,10 +160,12 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 
 	return http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
-			SkipVerify:     cfg.InsecureSkipVerify,
-			CACertPath:     cfg.CACertPath,
-			ClientCertPath: cfg.ClientCertPath,
-			ClientKeyPath:  cfg.ClientKeyPath,
+			SkipVerify:         cfg.InsecureSkipVerify,
+			CACertPath:         cfg.CACertPath,
+			ClientCertPath:     cfg.ClientCertPath,
+			ClientKeyPath:      cfg.ClientKeyPath,
+			ServerName:         cfg.ServerName,
+			AllowedURIPrefixes: cfg.AllowedURIPrefixes,
 		},
 		MetricsDataSourceType, name, parser, opts...)
 }

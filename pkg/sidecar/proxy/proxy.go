@@ -36,6 +36,7 @@ import (
 	"golang.org/x/sync/singleflight"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/internal/tlsprofile"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -516,9 +517,21 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 	t.MaxConnsPerHost = 0 // unlimited
 	t.IdleConnTimeout = 90 * time.Second
 	if scheme == schemeHTTPS {
-		t.TLSClientConfig = &tls.Config{
-			InsecureSkipVerify: insecureSkipVerify, //#nosec
-			MinVersion:         tls.VersionTLS12,
+		// RFC-06.2 slice-3, row 8: the prefill/encoder/decoder dialer
+		// goes through the shared tlsprofile. The two legacy states map
+		// exactly, no default flipped: insecureSkipVerify (per-stage
+		// --tls-insecure-skip-verify opt-in) stays explicit unverified
+		// dialing, and its absence stays verification against the system
+		// roots and the dial hostname (now resolved per handshake, so
+		// root rotation lands without a restart). The TLS 1.2 floor and
+		// the cipher-suite list are unchanged.
+		if insecureSkipVerify {
+			s.logger.Info("warning: insecureSkipVerify: upstream certificate is not verified",
+				"source", "sidecar-proxy")
+		}
+		src := tlsprofile.Source{
+			SystemRoots:        !insecureSkipVerify,
+			InsecureSkipVerify: insecureSkipVerify,
 			CipherSuites: []uint16{
 				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
@@ -528,6 +541,25 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 				tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
 			},
 		}
+		cfg, err := src.ClientConfig()
+		if err != nil {
+			// Unreachable today (no files, exactly one verification
+			// mode, no FIPS list), and this constructor has no error
+			// return: fail every HTTPS dial closed rather than fall
+			// back to an unverified or default config.
+			s.logger.Error(err, "failed to build upstream TLS config; HTTPS dials will fail closed")
+			t.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+				return nil, err
+			}
+			return otelhttp.NewTransport(t)
+		}
+		// DialTLSContext bypasses the transport's ALPN injection,
+		// so offer h2 explicitly as the legacy ForceAttemptHTTP2
+		// transport did; it also injects the dial host as
+		// verification name for IP upstreams under system roots.
+		cfg.NextProtos = []string{"h2", "http/1.1"}
+		t.TLSClientConfig = cfg
+		t.DialTLSContext = tlsprofile.DialTLSContext(cfg, t.DialContext, t.TLSHandshakeTimeout)
 		return otelhttp.NewTransport(t)
 	}
 	return otelhttp.NewTransport(grpcframe.NewH2CAwareTransport(t))
