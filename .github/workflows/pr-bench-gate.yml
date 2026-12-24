@@ -13,6 +13,7 @@ on:
       - 'hack/bench-gate.sh'
       - 'hack/bench_gate_check.py'
       - 'hack/select_bench_packages.py'
+      - 'hack/bench_report.py'
       - '.github/workflows/pr-bench-gate.yml'
   workflow_dispatch:
     inputs:
@@ -33,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: bench-gate-${{ github.head_ref || github.ref }}
+  group: bench-gate-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -42,7 +43,7 @@ jobs:
     # official repository.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -58,10 +59,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: pr/go.mod
-          cache-dependency-path: pr/go.sum
+          cache-dependency-path: |
+            pr/go.sum
+            base/go.sum
 
       - name: Install benchstat
-        run: go install golang.org/x/perf/cmd/benchstat@latest || true
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
 
       # Log-only until selections are proven on real PRs: the gate
       # below keeps its fixed core selection either way.
@@ -95,9 +98,11 @@ jobs:
             bench-out/base.txt
             bench-out/pr.txt
             bench-out/summary.md
+            bench-out/index.html
             bench-out/base_escape.txt
             bench-out/pr_escape.txt
           if-no-files-found: ignore
+          retention-days: 14
 
   sticky-comment:
     # Origin-only, same-repository PRs only (fork tokens cannot comment).
@@ -117,7 +122,6 @@ jobs:
         with:
           name: bench-gate-${{ github.event.pull_request.number }}
           path: bench-out
-
       - name: Post or update bench-gate comment
         env:
           GH_TOKEN: ${{ github.token }}
@@ -137,6 +141,5 @@ jobs:
           else
             gh api -X POST \
               "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-              -F body=@comment.md >/dev/null
             echo "created bench-gate comment"
           fi

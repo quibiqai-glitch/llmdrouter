@@ -29,6 +29,8 @@
 # 100ms) is passed to each benchmark. The gate fails only on a median
 # allocs/op increase (see bench_gate_check.py); ns/op is reported via
 # benchstat when available and never fails the gate on a shared runner.
+# Writes base.txt, pr.txt, summary.md, heap escape files, and a static
+# index.html report (bench_report.py) into the output directory.
 
 set -euo pipefail
 
@@ -68,6 +70,12 @@ fi
 
 slug() { echo "$1" | tr '/' '_'; }
 
+phase_start=$SECONDS
+phase() {
+  echo "phase $1: $((SECONDS - phase_start))s elapsed"
+  phase_start=$SECONDS
+}
+
 for entry in "${SELECTION[@]}"; do
   pkg=${entry%%|*}
   for side in base pr; do
@@ -77,6 +85,7 @@ for entry in "${SELECTION[@]}"; do
     (cd "$dir" && go test -c -o "$OUT_DIR/$side-$(slug "$pkg").test" "./$pkg/")
   done
 done
+phase compile
 
 : >"$OUT_DIR/base.txt"
 : >"$OUT_DIR/pr.txt"
@@ -118,6 +127,7 @@ CPU_MODEL=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/
 [ -n "$CPU_MODEL" ] || CPU_MODEL=$(uname -m)
 GO_VERSION=$(go version 2>/dev/null || echo unknown)
 EFFECTIVE_GOMAXPROCS=${GOMAXPROCS:-$(nproc 2>/dev/null || echo unknown)}
+phase rounds
 
 {
   echo "## Interleaved benchmark gate"
@@ -146,6 +156,7 @@ python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
 set -e
+phase gate
 
 if [ "$ESCAPE" = 1 ]; then
   pkgs=()
@@ -168,7 +179,14 @@ if [ "$ESCAPE" = 1 ]; then
     diff -u "$OUT_DIR/base_escape.txt" "$OUT_DIR/pr_escape.txt" | head -n 40 || true
     echo '```'
   } >>"$OUT_DIR/summary.md"
+  phase escape
 fi
+
+# The report is review tooling: a failure here must not mask the gate
+# verdict, so warn and keep the gate exit status.
+python3 "$SCRIPT_DIR/bench_report.py" "$OUT_DIR" --gate-status "$gate_status" \
+  || echo "warning: bench_report.py failed; index.html not generated" >&2
+phase report
 
 cat "$OUT_DIR/summary.md"
 exit "$gate_status"
