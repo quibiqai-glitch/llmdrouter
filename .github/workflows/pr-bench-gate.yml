@@ -143,5 +143,84 @@ jobs:
           else
             gh api -X POST \
               "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              -F body=@comment.md >/dev/null
             echo "created bench-gate comment"
           fi
+  concurrency:
+    # Race/shuffle/fuzz signal for the gate packages, in parallel with
+    # the benchmark job. Origin-only, same guard as above. Budget: the
+    # 5-minute job timeout caps the added wall time; fuzz steps run
+    # only when their paths change, 30s per target.
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+
+      - uses: dorny/paths-filter@v4
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            gate:
+              - 'pkg/kvcache/kvblock/**'
+              - 'pkg/epp/flowcontrol/queue/**'
+              - 'pkg/common/request/**'
+              - 'pkg/common/testutils/**'
+              - 'pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/**'
+              - 'go.mod'
+              - 'go.sum'
+              - '.github/workflows/pr-bench-gate.yml'
+            fuzz-request:
+              - 'pkg/common/request/**'
+            fuzz-parser:
+              - 'pkg/epp/framework/plugins/requesthandling/parsers/**'
+            fuzz-tokenizer:
+              - 'pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/**'
+
+      - uses: actions/setup-go@v7
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true' || steps.filter.outputs.fuzz-parser == 'true' || steps.filter.outputs.fuzz-tokenizer == 'true'
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Race and shuffle gate packages
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
+        run: >-
+          go test -race -shuffle=on -count=2 -timeout=5m
+          ./pkg/kvcache/kvblock/...
+          ./pkg/epp/flowcontrol/queue/...
+          ./pkg/common/request/...
+          ./pkg/common/testutils/...
+          ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
+
+      - name: Race benchmark bodies (1x smoke)
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
+        run: >-
+          go test -race -run '^$' -bench . -benchtime=1x -timeout=5m
+          ./pkg/kvcache/kvblock/...
+          ./pkg/epp/flowcontrol/queue/...
+          ./pkg/common/request/...
+          ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
+
+      - name: Fuzz request targets
+        if: steps.filter.outputs.fuzz-request == 'true'
+        run: |
+          for target in FuzzDecodeRequestBodyMatchesUnmarshal FuzzSplitJSONObjectMatchesUnmarshal FuzzMarshalRequestBody; do
+            go test -run '^$' -fuzz "^${target}$" -fuzztime=30s ./pkg/common/request/
+          done
+
+      - name: Fuzz parser targets
+        if: steps.filter.outputs.fuzz-parser == 'true'
+        run: >-
+          go test -run '^$' -fuzz '^FuzzJSONMapAcceptance$' -fuzztime=30s
+          ./pkg/epp/framework/plugins/requesthandling/parsers/util/
+
+      - name: Fuzz tokenizer targets
+        if: steps.filter.outputs.fuzz-tokenizer == 'true'
+        run: |
+          for target in FuzzPackString FuzzTokenPacker; do
+            go test -run '^$' -fuzz "^${target}$" -fuzztime=30s ./pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/
+          done
