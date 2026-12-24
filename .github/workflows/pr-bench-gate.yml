@@ -1,0 +1,86 @@
+name: PR Bench Gate
+
+# Interleaved base/PR benchmarks on one runner. The gate fails only on a
+# median allocs/op increase; ns/op is reported, not gated, because shared
+# runners measure host variance as much as code. See hack/bench-gate.sh.
+
+on:
+  pull_request:
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'hack/bench-gate.sh'
+      - 'hack/bench_gate_check.py'
+      - '.github/workflows/pr-bench-gate.yml'
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Base ref to compare against'
+        required: true
+        default: 'main'
+      rounds:
+        description: 'Samples per side (20+ before claiming a speedup)'
+        required: true
+        default: '10'
+      benchtime:
+        description: 'Per-benchmark benchtime'
+        required: true
+        default: '100ms'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-gate-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interleaved-bench:
+    # Origin-only gate. This workflow must never run on the upstream
+    # official repository.
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          path: pr
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.base_ref || github.event.pull_request.base.sha }}
+          path: base
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: pr/go.mod
+          cache-dependency-path: pr/go.sum
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest || true
+
+      - name: Interleaved base/PR benchmarks
+        env:
+          ROUNDS: ${{ inputs.rounds || '10' }}
+          BENCHTIME: ${{ inputs.benchtime || '100ms' }}
+        run: |
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          pr/hack/bench-gate.sh base pr bench-out
+
+      - name: Publish summary
+        if: ${{ !cancelled() }}
+        run: cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-gate-${{ github.event.pull_request.number || github.run_id }}
+          path: |
+            bench-out/base.txt
+            bench-out/pr.txt
+            bench-out/summary.md
+            bench-out/base_escape.txt
+            bench-out/pr_escape.txt
+          if-no-files-found: ignore
