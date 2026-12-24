@@ -1,0 +1,117 @@
+name: Cat04 A/A + A/B Quotability
+
+# Dispatch-only proof run for the cat04 Lookup storm claim (patch1+patch2
+# writeMu + chunked Add). Interleaved aa1/aa2/old/new arms on one runner,
+# rotating order, GOMAXPROCS=2, cores 0-1. The verdict is
+# hack/bench_quotability.py: A/A median ratio < 1.2, bootstrap CI lower
+# bound of the old/new median p99-ms ratio >= 5x, no allocs/op regression.
+# A failed verdict fails the job; raw arm files are uploaded either way.
+# This measures a 2-core convoy regime (256 hot keys, 10k-key Add bursts),
+# not production p99.
+
+on:
+  workflow_dispatch:
+    inputs:
+      old_ref:
+        description: 'Old (unpatched) ref'
+        required: true
+        default: 'main'
+      new_ref:
+        description: 'New (patched) ref'
+        required: true
+      rounds:
+        description: 'Interleaved rounds per arm (20 = quotable claim)'
+        required: true
+        default: '20'
+      benchtime:
+        description: 'Iterations per rep'
+        required: true
+        default: '200x'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cat04-aa-ab-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  aa-ab:
+    # Origin-only. This workflow must never run on the upstream
+    # official repository.
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          path: harness
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.old_ref }}
+          path: old
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.new_ref }}
+          path: new
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: harness/go.mod
+          cache-dependency-path: harness/go.sum
+
+      - name: Record metadata
+        run: |
+          {
+            echo "old_ref=${{ inputs.old_ref }} new_ref=${{ inputs.new_ref }}"
+            echo "rounds=${{ inputs.rounds }} benchtime=${{ inputs.benchtime }}"
+            git -C old rev-parse HEAD
+            git -C new rev-parse HEAD
+            git -C harness rev-parse HEAD
+            nproc; go version; uname -a; date -Is; uptime
+            grep -m1 'model name' /proc/cpuinfo || true
+          } | tee metadata.txt
+
+      - name: Build storm test binaries (same harness both sides)
+        run: |
+          for side in old new; do
+            cp harness/pkg/kvcache/kvblock/cat04_storm_bench_test.go \
+              "$side/pkg/kvcache/kvblock/"
+            (cd "$side" && go test -c -o "../$side-kvblock.test" ./pkg/kvcache/kvblock/)
+          done
+          sha256sum old-kvblock.test new-kvblock.test
+
+      - name: Interleaved A/A + A/B rounds
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+          BENCHTIME: ${{ inputs.benchtime }}
+        run: |
+          harness/hack/cat04-aa-ab.sh ./old-kvblock.test ./new-kvblock.test aa-ab-out
+
+      - name: Publish verdict
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## Cat04 quotability verdict'
+            echo '```'
+            cat metadata.txt
+            cat aa-ab-out/quotability.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: cat04-aa-ab-${{ github.run_id }}
+          path: |
+            metadata.txt
+            aa-ab-out/aa1.txt
+            aa-ab-out/aa2.txt
+            aa-ab-out/old.txt
+            aa-ab-out/new.txt
+            aa-ab-out/quotability.txt
+          retention-days: 30
+          if-no-files-found: ignore
