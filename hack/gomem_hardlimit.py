@@ -34,7 +34,6 @@ import concurrent.futures
 import http.client
 import http.server
 import json
-import statistics
 import subprocess
 import sys
 import threading
