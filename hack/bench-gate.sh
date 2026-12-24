@@ -114,6 +114,18 @@ fi
 
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
+# Placeholder so summary/artifact steps never cascade-fail when a later
+# phase dies; the real summary overwrites this before the gate verdict.
+printf '## Interleaved benchmark gate\n\nGate did not complete; see the interleaved-bench job log.\n' >"$OUT_DIR/summary.md"
+# Packages named here may be absent on one side (a package the PR adds
+# has no base tree). Such packages run one-sided: the present side is
+# compiled and measured, the absent side is skipped, and
+# bench_gate_check.py allowlists the one-sided benchmarks as warnings.
+BENCH_GATE_ALLOW_MISSING=${BENCH_GATE_ALLOW_MISSING:-}
+allow_missing() {
+  case ",$BENCH_GATE_ALLOW_MISSING," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+}
+ONE_SIDED=()
 BASE_DIR=$(cd "$BASE_DIR" && pwd)
 PR_DIR=$(cd "$PR_DIR" && pwd)
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -136,6 +148,11 @@ for entry in "${SELECTION[@]}"; do
   for side in base pr; do
     dir=$BASE_DIR
     [ "$side" = pr ] && dir=$PR_DIR
+    if [ ! -d "$dir/$pkg" ] && allow_missing "$pkg"; then
+      echo "one-sided: $pkg absent on $side side (allow-missing); skipping $side compile"
+      ONE_SIDED+=("$pkg absent on $side")
+      continue
+    fi
     echo "compiling $side $pkg"
     (cd "$dir" && go test -c -o "$OUT_DIR/$side-$(slug "$pkg").test" "./$pkg/")
   done
@@ -149,6 +166,8 @@ run_side() {
   local -a benches
   for entry in "${SELECTION[@]}"; do
     pkg=${entry%%|*}
+    # One-sided package (absent on this side): no binary, nothing to run.
+    [ -x "$OUT_DIR/$side-$(slug "$pkg").test" ] || continue
     IFS='|' read -ra benches <<<"${entry#*|}"
     for bench in "${benches[@]}"; do
       {
@@ -227,6 +246,10 @@ fi
   echo
   echo "Runner: CPU \`$CPU_MODEL\` ($(nproc 2>/dev/null || echo '?') cores, $(uname -m)), \`$GO_VERSION\`, GOMAXPROCS=$EFFECTIVE_GOMAXPROCS"
   echo
+  if [ "${#ONE_SIDED[@]}" -gt 0 ]; then
+    echo "One-sided packages (allow-missing, present side only, no base delta): ${ONE_SIDED[*]}"
+    echo
+  fi
   if command -v benchstat >/dev/null 2>&1; then
     echo '```text'
     benchstat "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" || true
@@ -246,11 +269,13 @@ set -e
 phase gate
 
 if [ "$ESCAPE" = 1 ]; then
-  pkgs=()
-  for entry in "${SELECTION[@]}"; do pkgs+=("./${entry%%|*}/"); done
   for side in base pr; do
     dir=$BASE_DIR
     [ "$side" = pr ] && dir=$PR_DIR
+    pkgs=()
+    for entry in "${SELECTION[@]}"; do
+      [ -d "$dir/${entry%%|*}" ] && pkgs+=("./${entry%%|*}/")
+    done
     # Strip line:col so unrelated line shifts do not churn the diff;
     # keep occurrence counts so a new escape site still shows.
     (cd "$dir" && go build -gcflags='-m' "${pkgs[@]}" 2>&1 \
@@ -360,6 +385,7 @@ cpu_mem_profile_pass() {
     regex=${entry#*|}
     for side in base pr; do
       bin="$OUT_DIR/$side-$(slug "$pkg").test"
+      [ -x "$bin" ] || continue
       prof_base="$prof_dir/$side-$(slug "$pkg")"
       "${PIN[@]}" "$bin" -test.run='^$' -test.bench="$regex" -test.benchmem \
         -test.benchtime="$PROFILE_BENCHTIME" -test.cpu=1 \
