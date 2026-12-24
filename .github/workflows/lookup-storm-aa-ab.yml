@@ -1,0 +1,128 @@
+name: Lookup Storm A/A + A/B
+
+# Dispatch-only proof run for the Lookup storm claim (the change
+# writeMu + chunked Add). Interleaved aa1/aa2/old/new arms on one runner,
+# rotating order, GOMAXPROCS=2, cores 0-1. The verdict is
+# hack/bench_quotability.py: A/A median ratio < 1.2, bootstrap CI lower
+# bound of the old/new median p99-ms ratio >= 5x, no allocs/op regression.
+# A failed verdict fails the job; raw arm files are uploaded either way.
+# This measures a 2-core convoy regime (256 hot keys, 10k-key Add bursts),
+# not production p99.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/lookup-storm-aa-ab.yml'
+      - 'hack/bench_quotability.py'
+      - 'hack/lookup-storm*'
+      - 'pkg/kvcache/kvblock/**'
+  workflow_dispatch:
+    inputs:
+      old_ref:
+        description: 'Old (unpatched) ref'
+        required: true
+        default: 'main'
+      new_ref:
+        description: 'New (patched) ref'
+        required: true
+      rounds:
+        description: 'Interleaved rounds per arm (20 = quotable claim)'
+        required: true
+        default: '20'
+      benchtime:
+        description: 'Iterations per rep'
+        required: true
+        default: '200x'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lookup-storm-aa-ab-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  aa-ab:
+    # Origin-only. This workflow must never run on the upstream
+    # official repository.
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.ref }}
+          path: harness
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.old_ref || 'main' }}
+          path: old
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.new_ref || github.head_ref }}
+          path: new
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: harness/go.mod
+          cache-dependency-path: harness/go.sum
+
+      - name: Record metadata
+        env:
+          OLD_REF: ${{ inputs.old_ref || 'main' }}
+          NEW_REF: ${{ inputs.new_ref || github.head_ref }}
+          ROUNDS_IN: ${{ inputs.rounds || '20' }}
+          BENCHTIME_IN: ${{ inputs.benchtime || '200x' }}
+        run: |
+          {
+            echo "old_ref=$OLD_REF new_ref=$NEW_REF"
+            echo "rounds=$ROUNDS_IN benchtime=$BENCHTIME_IN"
+            git -C old rev-parse HEAD
+            git -C new rev-parse HEAD
+            git -C harness rev-parse HEAD
+            nproc; go version; uname -a; date -Is; uptime
+            grep -m1 'model name' /proc/cpuinfo || true
+          } | tee metadata.txt
+
+      - name: Build storm test binaries (same harness both sides)
+        run: |
+          for side in old new; do
+            cp harness/pkg/kvcache/kvblock/lookup_storm_bench_test.go \
+              "$side/pkg/kvcache/kvblock/"
+            (cd "$side" && go test -c -o "../$side-kvblock.test" ./pkg/kvcache/kvblock/)
+          done
+          sha256sum old-kvblock.test new-kvblock.test
+
+      - name: Interleaved A/A + A/B rounds
+        env:
+          ROUNDS: ${{ inputs.rounds || '20' }}
+          BENCHTIME: ${{ inputs.benchtime || '200x' }}
+        run: |
+          harness/hack/lookup-storm-aa-ab.sh ./old-kvblock.test ./new-kvblock.test aa-ab-out
+
+      - name: Publish verdict
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## Lookup storm verdict'
+            echo '```'
+            cat metadata.txt
+            cat aa-ab-out/quotability.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: lookup-storm-aa-ab-${{ github.run_id }}
+          path: |
+            metadata.txt
+            aa-ab-out/aa1.txt
+            aa-ab-out/aa2.txt
+            aa-ab-out/old.txt
+            aa-ab-out/new.txt
+            aa-ab-out/quotability.txt
+          retention-days: 30
+          if-no-files-found: ignore

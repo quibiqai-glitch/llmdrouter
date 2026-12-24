@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -35,6 +36,12 @@ import (
 const (
 	defaultNumCounters = 1e8 // 100M keys
 	defaultBufferItems = 64  // default buffer size for ristretto
+	// mutationChunkSize bounds how many key/entry units Add/Evict mutate under one mu
+	// hold before yielding to Lookup (see yieldMu). Clear uses the same
+	// chunk size. 256 keys keeps one hold to a small fraction of a 10k-key
+	// burst (40 yields) while adding no allocation and negligible
+	// unlock/relock work per key.
+	mutationChunkSize = 256
 )
 
 // CostAwareMemoryIndexConfig holds the configuration for the CostAwareMemoryIndex.
@@ -77,15 +84,15 @@ func NewCostAwareMemoryIndex(cfg *CostAwareMemoryIndexConfig) (*CostAwareMemoryI
 
 	index := &CostAwareMemoryIndex{
 		requestKeys: requestKeys,
-		keyIndex:    make(map[string]struct{}),
+		keyIndex:    make(map[string]uint64),
 	}
 
 	// OnEvict/OnReject fire from ristretto's processing goroutine whenever an entry
 	// leaves the cost cache (cost-based eviction or admission rejection). Pruning
 	// keyIndex there keeps it bounded to the live cost-cache set instead of growing
-	// with every key ever added. The callback takes keyIndexMu only — never mu —
-	// because Add holds mu while blocking in data.Wait(), which is what drains the
-	// buffer that triggers these callbacks; taking mu here would deadlock.
+	// with every key ever added. The callback takes keyIndexMu only — never mu or writeMu —
+	// because Add blocks in data.Wait() (holding writeMu, not mu), which drains
+	// the buffer that triggers these callbacks; taking either here would deadlock.
 	cache, err := ristretto.NewCache(&ristretto.Config[string, *CostPodCache]{
 		NumCounters: numCounters,        // number of keys to track.
 		MaxCost:     int64(sizeBytes),   //#nosec G115 -- maximum cost of cache
@@ -103,8 +110,8 @@ func NewCostAwareMemoryIndex(cfg *CostAwareMemoryIndexConfig) (*CostAwareMemoryI
 
 // CostAwareMemoryIndex implements the Index interface using Ristretto cache for cost-aware memory management.
 // The two caches below are kept in sync:
-//   - data: requestKey -> pod cache (cost-bound by Ristretto MaxCost)
-//   - requestKeys: engineKey -> requestKey (LRU to cap mapping size)
+// - data: requestKey -> pod cache (cost-bound by Ristretto MaxCost)
+// - requestKeys: engineKey -> requestKey (LRU to cap mapping size)
 //
 // Add always writes both maps; Evict removes pods and, when empty, removes
 // both the requestKey entry and its engineKey mapping to avoid dangling keys.
@@ -118,11 +125,15 @@ type CostAwareMemoryIndex struct {
 	// onCostCacheRemoval, which prunes a key when ristretto evicts or rejects it.
 	// Guarded by keyIndexMu (not mu) so the ristretto callback can prune without
 	// deadlocking against Add's data.Wait().
-	keyIndex map[string]struct{}
+	keyIndex map[string]uint64 // key -> generation of registering CostPodCache
+	nextGen  atomic.Uint64
 	// keyIndexMu guards keyIndex independently of mu.
 	keyIndexMu sync.Mutex
-	// mu protects concurrent access to the index operations
-	mu sync.RWMutex
+	// writeMu serializes writers (Add, Evict, clearChunk) across data.Wait().
+	// mu excludes Lookup only for the mutation section, so readers never wait
+	// for ristretto's buffer drain. Lock order: writeMu -> mu -> keyIndexMu.
+	writeMu sync.Mutex
+	mu      sync.RWMutex
 }
 
 // onCostCacheRemoval prunes keyIndex when ristretto evicts or rejects an entry.
@@ -133,19 +144,47 @@ func (m *CostAwareMemoryIndex) onCostCacheRemoval(item *ristretto.Item[*CostPodC
 	if item == nil || item.Value == nil || item.Value.key == "" {
 		return
 	}
-	m.removeKeyIndex(item.Value.key)
+	m.removeKeyIndexGen(item.Value.key, item.Value.gen)
 }
 
-func (m *CostAwareMemoryIndex) addKeyIndex(keyStr string) {
+func (m *CostAwareMemoryIndex) addKeyIndex(keyStr string, gen uint64) {
 	m.keyIndexMu.Lock()
-	m.keyIndex[keyStr] = struct{}{}
+	m.keyIndex[keyStr] = gen
 	m.keyIndexMu.Unlock()
 }
 
-func (m *CostAwareMemoryIndex) removeKeyIndex(keyStr string) {
+// removeKeyIndexGen prunes keyStr only if gen is still registered, so a
+// delayed callback for a replaced entry cannot unregister its live
+// replacement (which Clear would then never scan).
+func (m *CostAwareMemoryIndex) removeKeyIndexGen(keyStr string, gen uint64) {
 	m.keyIndexMu.Lock()
-	delete(m.keyIndex, keyStr)
+	if cur, ok := m.keyIndex[keyStr]; ok && cur == gen {
+		delete(m.keyIndex, keyStr)
+	}
 	m.keyIndexMu.Unlock()
+}
+
+// yieldMu releases mu for one scheduler turn once n reaches
+// mutationChunkSize, then reacquires it and resets n. The caller must hold
+// writeMu for the whole operation and mu on entry and exit: writeMu keeps
+// writers (Add, Evict, clearChunk) mutually exclusive across the yield, so
+// no writer can interleave with a half-applied mutation; only Lookup
+// (mu.RLock) and the ristretto removal callback (keyIndexMu only, generation
+// guarded) can run in the gap. A Lookup in the gap may therefore see a
+// prefix of an in-flight Add/Evict applied and the rest not yet — the same
+// partial visibility ristretto's asynchronous Set already allows — while
+// after Add/Evict returns (data.Wait completed) the full operation is
+// visible. Gosched gives a queued Lookup the chance to take RLock before
+// the writer reacquires mu; once it does, Go's RWMutex blocks new readers
+// behind the waiting writer, so neither side starves.
+func (m *CostAwareMemoryIndex) yieldMu(n *int) {
+	if *n < mutationChunkSize {
+		return
+	}
+	*n = 0
+	m.mu.Unlock()
+	runtime.Gosched()
+	m.mu.Lock()
 }
 
 // snapshotKeyIndex returns a copy of the live request keys so Clear can scan them
@@ -173,6 +212,8 @@ type CostPodCache struct {
 	// the ristretto OnEvict/OnReject callback can prune keyIndex — the callback's
 	// Item carries only the hashed key, not the original string.
 	key string
+	// gen is this cache's keyIndex generation; see removeKeyIndexGen.
+	gen uint64
 }
 
 // Add adds a PodEntry to the cache.
@@ -237,8 +278,8 @@ var _ Index = &CostAwareMemoryIndex{}
 // This is used for speculative entries where engine keys are not yet known.
 // When engineKeys is non-nil, the mapping type is inferred from the ratio of array lengths.
 func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
@@ -246,24 +287,34 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.CostAwareMemoryIndex.Add")
 
+	// engineToRequestMapping is a pure function of the inputs; building it
+	// before taking mu keeps that O(n) work out of the section that blocks
+	// Lookup. Inserting the mappings still happens under mu, chunked below.
+	var mappings map[BlockHash][]BlockHash
+	if engineKeys != nil {
+		mappings = engineToRequestMapping(engineKeys, requestKeys, geometry...)
+	}
+
+	m.mu.Lock()
+	sinceYield := 0
+
 	// Build engine->request mappings when engine keys are provided.
 	// The ratio of array lengths determines the mapping type:
-	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
-	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
-	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
-	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
-		for ek, rks := range mappings {
-			m.requestKeys.Add(ek, rks)
-		}
+	// equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
+	// many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
+	// 1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
+	for ek, rks := range mappings {
+		m.requestKeys.Add(ek, rks)
+		sinceYield++
+		m.yieldMu(&sinceYield)
 	}
 
 	// Store requestKey -> PodCache mappings for all request keys.
-	for _, requestKey := range requestKeys {
+	for i, requestKey := range requestKeys {
 		keyStr := requestKey.String()
 		podCache, found := m.data.Get(keyStr)
 		if !found {
-			podCache = &CostPodCache{key: keyStr}
+			podCache = &CostPodCache{key: keyStr, gen: m.nextGen.Add(1)}
 		}
 
 		for _, entry := range entries {
@@ -273,11 +324,19 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 		// Calculate the actual cost for this cache entry
 		cost := podCache.CalculateByteSize(keyStr)
 		m.data.Set(keyStr, podCache, cost)
-		m.addKeyIndex(keyStr)
+		m.addKeyIndex(keyStr, podCache.gen)
 		if traceLogger.Enabled() {
 			traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
 		}
+		sinceYield += len(entries) // per-key work scales with entries
+		if i < len(requestKeys)-1 {
+			m.yieldMu(&sinceYield)
+		}
 	}
+	// Drain outside mu so Lookup is not convoyed behind ristretto processing.
+	// A Lookup racing this Add may miss a not-yet-applied Set; after Add
+	// returns, Wait has completed and the entry is visible.
+	m.mu.Unlock()
 	m.data.Wait()
 	return nil
 }
@@ -348,14 +407,17 @@ func (m *CostAwareMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHa
 // via the engine→request mapping) or RequestKeys (used directly).
 // A non-nil error means the index is unchanged.
 func (m *CostAwareMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHash, entries []PodEntry) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 
 	if len(keys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for eviction from index")
 	}
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.CostAwareMemoryIndex.Evict")
+
+	m.mu.Lock()
+	sinceYield := 0
 
 	switch keyType {
 	case EngineKey:
@@ -369,6 +431,8 @@ func (m *CostAwareMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys 
 			}
 			for _, rk := range rks {
 				m.evictPodsFromRequestKey(rk, key, entries, traceLogger)
+				sinceYield += len(entries)
+				m.yieldMu(&sinceYield)
 			}
 			allEmpty := true
 			for _, rk := range rks {
@@ -381,15 +445,22 @@ func (m *CostAwareMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys 
 				m.requestKeys.Remove(key)
 			}
 		}
+		m.mu.Unlock()
 		m.data.Wait()
 		return nil
 	case RequestKey:
-		for _, key := range keys {
+		for i, key := range keys {
 			m.evictPodsFromRequestKey(key, EmptyBlockHash, entries, traceLogger)
+			sinceYield += len(entries)
+			if i < len(keys)-1 {
+				m.yieldMu(&sinceYield)
+			}
 		}
+		m.mu.Unlock()
 		m.data.Wait()
 		return nil
 	default:
+		m.mu.Unlock()
 		return fmt.Errorf("unknown key type: %d", keyType)
 	}
 }
@@ -416,7 +487,7 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 
 	if podCache.Len() == 0 {
 		m.data.Del(keyStr)
-		m.removeKeyIndex(keyStr)
+		m.removeKeyIndexGen(keyStr, podCache.gen)
 		if traceLogger.Enabled() {
 			traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
 		}
@@ -447,7 +518,7 @@ func (m *CostAwareMemoryIndex) Clear(ctx context.Context, podIdentifier string) 
 
 	keys := m.snapshotKeyIndex()
 
-	const clearChunkSize = 1024
+	const clearChunkSize = mutationChunkSize
 	for start := 0; start < len(keys); start += clearChunkSize {
 		end := min(start+clearChunkSize, len(keys))
 		m.clearChunk(podIdentifier, keys[start:end])
@@ -461,13 +532,15 @@ func (m *CostAwareMemoryIndex) Clear(ctx context.Context, podIdentifier string) 
 // clearChunk removes the pod's entries from one chunk of request keys under a
 // single mu hold, bounding how long Clear blocks the Lookup/Add path.
 func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, keys []string) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	for _, keyStr := range keys {
 		podCache, found := m.data.Get(keyStr)
 		if !found || podCache == nil {
-			m.removeKeyIndex(keyStr) // ristretto dropped it under us; drop the stale key
+			// ristretto dropped it; its removal callback prunes keyIndex by generation
 			continue
 		}
 
@@ -492,7 +565,7 @@ func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, keys []string) {
 		switch {
 		case podCache.Len() == 0:
 			m.data.Del(keyStr)
-			m.removeKeyIndex(keyStr)
+			m.removeKeyIndexGen(keyStr, podCache.gen)
 		case podCache.Len() != lenBefore:
 			m.data.Set(keyStr, podCache, podCache.CalculateByteSize(keyStr))
 		}
