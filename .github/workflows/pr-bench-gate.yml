@@ -131,7 +131,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: bench-gate-${{ github.event.pull_request.number }}
           path: bench-out
@@ -166,11 +166,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
 
-      - uses: dorny/paths-filter@v4
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         id: filter
         if: github.event_name == 'pull_request'
         with:
@@ -191,7 +191,7 @@ jobs:
             fuzz-tokenizer:
               - 'pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/**'
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true' || steps.filter.outputs.fuzz-parser == 'true' || steps.filter.outputs.fuzz-tokenizer == 'true'
         with:
           go-version-file: go.mod

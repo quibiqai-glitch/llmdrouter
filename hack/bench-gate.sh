@@ -146,7 +146,7 @@ run_side() {
 }
 
 for round in $(seq 1 "$ROUNDS"); do
-  # Flip order each round (AB, BA, ...) so first-run position bias
+  # Flip order each round (A/B, B/A, ...) so first-run position bias
   # cancels across the kept samples.
   if [ $((round % 2)) -eq 1 ]; then sides=(base pr); else sides=(pr base); fi
   for side in "${sides[@]}"; do
