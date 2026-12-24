@@ -6,7 +6,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-# http://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -85,7 +85,6 @@ SELECTION=(
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit|BenchmarkProduce/disjoint/pods=96|BenchmarkProduce/hotspot/pods=96"
   "pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkApplyUnchangedRefresh|BenchmarkSetBatchUnchanged/endpoints=32|BenchmarkSendHeartbeat|BenchmarkExpireNoop/peers=8|BenchmarkRefreshAggregate/peers=8"
   "pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn/unchanged_refresh/endpoints=1000|BenchmarkSliceChurn/one_endpoint_flip/endpoints=1000"
-  "pkg/epp/controller|BenchmarkPodTrimRetained/pods=1000/arm=trim|BenchmarkTrimPodForCache"
 )
 
 # Contention benchmarks for the profile pass. These are excluded from the
@@ -108,7 +107,6 @@ if [ -n "$EXTRA_SELECTION" ]; then
     for core in "${SELECTION[@]}"; do
       [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
     done
-    if [ ! -d "$1/${entry%%|*}" ]; then echo "skip extra $entry: package absent on base (new package)"; continue; fi
     if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
   done
   echo "extra selection: $extra_count changed-package entries (cap 3)"

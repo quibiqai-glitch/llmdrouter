@@ -22,6 +22,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -40,6 +41,36 @@ var droppedPodFields = map[string]bool{
 	"HostNetwork": true, "ServiceAccountName": true,
 	"Tolerations": true, "QOSClass": true, "PodIPs": true,
 	"HostIPs": true, "NominatedNodeName": true,
+	// Dropped names with no production selector use today (verified by
+	// this census passing); common names (Env, Image, Affinity,
+	// Hostname, Priority) stay excluded: non-Pod types use them.
+	"Volumes": true, "Resources": true, "RestartPolicy": true,
+	"DNSPolicy": true, "SchedulerName": true, "Subdomain": true,
+	"SecurityContext": true, "ImagePullSecrets": true,
+	"WorkingDir": true, "ImagePullPolicy": true,
+	"TerminationMessagePath": true, "TerminationMessagePolicy": true,
+	"VolumeDevices": true, "Lifecycle": true, "Stdin": true,
+	"StdinOnce": true, "TTY": true, "RuntimeClassName": true,
+	"ReadinessGates": true, "HostAliases": true, "Overhead": true,
+	"EnableServiceLinks": true, "PreemptionPolicy": true,
+	"ActiveDeadlineSeconds": true, "ShareProcessNamespace": true,
+	"ObservedGeneration": true, "StartTime": true,
+}
+
+// Dropped JSON keys read through unstructured maps (spec["volumes"]):
+// selector census cannot see these, so index expressions are checked
+// too. "env"/"resources" can collide with label/config maps; a hit
+// there is resolved by keeping the field or renaming the map key.
+var droppedPodJSONKeys = map[string]bool{
+	"volumes": true, "env": true, "resources": true,
+	"tolerations": true, "managedFields": true,
+	"containerStatuses": true, "initContainers": true,
+	"ephemeralContainers": true, "volumeMounts": true,
+	"livenessProbe": true, "readinessProbe": true,
+	"startupProbe": true, "affinity": true, "securityContext": true,
+	"imagePullSecrets": true, "schedulerName": true,
+	"serviceAccountName": true, "hostNetwork": true,
+	"restartPolicy": true, "dnsPolicy": true,
 }
 
 func TestNoDroppedPodFieldConsumers(t *testing.T) {
@@ -49,7 +80,8 @@ func TestNoDroppedPodFieldConsumers(t *testing.T) {
 	for _, dir := range []string{"pkg", "cmd", "internal"} {
 		err := filepath.Walk(filepath.Join(root, dir), func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") ||
-				strings.HasSuffix(path, "_test.go") || strings.Contains(path, "pod_trim") {
+				strings.HasSuffix(path, "_test.go") || strings.HasSuffix(path, ".pb.go") ||
+				strings.Contains(path, "pod_trim") {
 				return err
 			}
 			f, err := parser.ParseFile(fset, path, nil, 0)
@@ -57,8 +89,17 @@ func TestNoDroppedPodFieldConsumers(t *testing.T) {
 				return err
 			}
 			ast.Inspect(f, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok && droppedPodFields[sel.Sel.Name] {
-					hits = append(hits, fset.Position(sel.Pos()).String()+" ."+sel.Sel.Name)
+				switch e := n.(type) {
+				case *ast.SelectorExpr:
+					if droppedPodFields[e.Sel.Name] {
+						hits = append(hits, fset.Position(e.Pos()).String()+" ."+e.Sel.Name)
+					}
+				case *ast.IndexExpr:
+					if lit, ok := e.Index.(*ast.BasicLit); ok {
+						if key, err := strconv.Unquote(lit.Value); err == nil && droppedPodJSONKeys[key] {
+							hits = append(hits, fset.Position(e.Pos()).String()+" ["+lit.Value+"]")
+						}
+					}
 				}
 				return true
 			})
