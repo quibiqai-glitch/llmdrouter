@@ -246,3 +246,28 @@ jobs:
           for target in FuzzPackString FuzzTokenPacker; do
             go test -run '^$' -fuzz "^${target}$" -fuzztime=30s ./pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/
           done
+
+  sockopt-census:
+    # P3-06 unlock: listener/dialer census + per-network safety + Control
+    # overhead bench. Origin-only, like the bench gate above.
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Census and per-network safety (race)
+        run: go test -race -count=1 -v -run 'TestListenerDialerCensus|TestControlPerNetworkSafety' ./pkg/coordinator/common/sockopt/
+      - name: Control dial overhead bench (report only)
+        run: go test -run '^$' -bench BenchmarkControlDial -benchmem -count=3 ./pkg/coordinator/common/sockopt/ | tee sockopt-bench.txt
+      - uses: actions/upload-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: sockopt-bench
+          path: sockopt-bench.txt
+          retention-days: 14
