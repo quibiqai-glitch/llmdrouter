@@ -124,8 +124,18 @@ type weightedFairShare struct {
 	// again gets a new PolicyState, while its flows keep their virtual service until the idle TTL.
 	floors sync.Map // int -> *minVirtualService
 
-	// Unix-nano time of the last idle sweep, run from Pick.
+	// Unix-nano time the last idle sweep started, spawned from Pick.
 	lastSweep atomic.Int64
+
+	// True while a background idle sweep is running, so sweeps never overlap.
+	pruning atomic.Bool
+
+	// Serializes per-flow gauge publish/delete against state creation and
+	// prune-delete, so a sweep cannot delete a returning flow's recreated
+	// series and a delayed publish cannot recreate a pruned flow's series.
+	// Taken on creation, on a raised Pick, on every completion, and per
+	// expired entry in a sweep; never to rank an existing live flow.
+	gaugeMu sync.Mutex
 
 	// Per-instance so that several instances can share one registry.
 	vserviceGauge *prometheus.GaugeVec
@@ -234,9 +244,9 @@ func (p *weightedFairShare) Pick(
 			return true
 		}
 		key := queue.FlowKey()
-		vs, raised := p.stateFor(key).catchUp(minVS.virtualService, now)
+		vs, raised, st := p.catchUpFlow(key, minVS.virtualService, now)
 		if raised {
-			setFlowGauge(p.vserviceGauge, key, vs)
+			p.publishVService(key, st, vs)
 		}
 
 		wait := now.Sub(head.EnqueueTime())
@@ -276,8 +286,8 @@ func (p *weightedFairShare) ResponseBody(
 		return
 	}
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
-	vs := p.stateFor(key).charge(cost/p.weightFor(key), time.Now())
-	setFlowGauge(p.vserviceGauge, key, vs)
+	vs, st := p.chargeFlow(key, cost/p.weightFor(key), time.Now())
+	p.publishVService(key, st, vs)
 }
 
 // flowState is one flow's virtual service; lastSeen drives idle pruning.
@@ -285,53 +295,162 @@ type flowState struct {
 	mu             sync.Mutex
 	virtualService float64
 	lastSeen       time.Time
+	// pruned is set by a sweep, under mu, once the flow is idle past the TTL.
+	// From then on charge/catchUp refuse to mutate this state, so a flow
+	// returning mid-sweep retries on a fresh state instead of having its
+	// update land on a state the sweep is about to delete. Atomic so the
+	// stateFor hot path can test it without taking mu a second time;
+	// tryCharge/tryCatchUp still re-check it under mu, which is what makes
+	// claim-vs-charge atomic.
+	pruned atomic.Bool
 }
 
 // charge adds delta and returns the new virtual service.
 func (s *flowState) charge(delta float64, now time.Time) float64 {
+	vs, _ := s.tryCharge(delta, now)
+	return vs
+}
+
+// tryCharge is charge, reporting false without mutating if a sweep has
+// already claimed this state for pruning.
+func (s *flowState) tryCharge(delta float64, now time.Time) (float64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.pruned.Load() {
+		return s.virtualService, false
+	}
 	s.virtualService += delta
 	s.lastSeen = now
-	return s.virtualService
+	return s.virtualService, true
 }
 
 // catchUp raises virtual service to at least minVS and returns it, and whether it was raised.
 func (s *flowState) catchUp(minVS float64, now time.Time) (float64, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lastSeen = now
-	if s.virtualService >= minVS {
-		return s.virtualService, false
-	}
-	s.virtualService = minVS
-	return minVS, true
+	vs, raised, _ := s.tryCatchUp(minVS, now)
+	return vs, raised
 }
 
-func (s *flowState) lastTouch() time.Time {
+// tryCatchUp is catchUp, reporting ok=false without mutating if a sweep has
+// already claimed this state for pruning.
+func (s *flowState) tryCatchUp(minVS float64, now time.Time) (vs float64, raised, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lastSeen
+	if s.pruned.Load() {
+		return s.virtualService, false, false
+	}
+	s.lastSeen = now
+	if s.virtualService >= minVS {
+		return s.virtualService, false, true
+	}
+	s.virtualService = minVS
+	return minVS, true, true
+}
+
+func (s *flowState) isPruned() bool { return s.pruned.Load() }
+
+// claimIfIdle atomically marks the state pruned if it has been untouched for
+// longer than ttl at now, reporting whether the caller now owns its deletion.
+// A zero timestamp is a freshly created entry Pick has not read yet.
+func (s *flowState) claimIfIdle(now time.Time, ttl time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pruned.Load() || s.lastSeen.IsZero() || now.Sub(s.lastSeen) <= ttl {
+		return false
+	}
+	s.pruned.Store(true)
+	return true
+}
+
+// chargeFlow charges key's flow, retrying on a fresh state if a background
+// sweep claimed the previous one between lookup and charge. The returned
+// state identifies the generation charged, for publishVService.
+func (p *weightedFairShare) chargeFlow(key flowcontrol.FlowKey, delta float64, now time.Time) (float64, *flowState) {
+	for {
+		st, ok := p.lookupState(key)
+		if !ok {
+			st = p.stateFor(key)
+		}
+		if vs, ok := st.tryCharge(delta, now); ok {
+			return vs, st
+		}
+		// Claimed between lookup and charge; help it out and retry fresh.
+		p.state.CompareAndDelete(key, st)
+	}
+}
+
+// catchUpFlow is chargeFlow for catchUp.
+func (p *weightedFairShare) catchUpFlow(key flowcontrol.FlowKey, minVS float64, now time.Time) (float64, bool, *flowState) {
+	for {
+		st, ok := p.lookupState(key)
+		if !ok {
+			st = p.stateFor(key)
+		}
+		if vs, raised, ok := st.tryCatchUp(minVS, now); ok {
+			return vs, raised, st
+		}
+		p.state.CompareAndDelete(key, st)
+	}
+}
+
+// lookupState returns key's current state without creating one.
+func (p *weightedFairShare) lookupState(key flowcontrol.FlowKey) (*flowState, bool) {
+	v, ok := p.state.Load(key)
+	if !ok {
+		return nil, false
+	}
+	st, ok := v.(*flowState)
+	return st, ok
+}
+
+// publishVService sets key's virtual-service gauge only if st is unclaimed.
+// A caller delayed past the TTL between charge and publish would otherwise
+// recreate a deleted series or overwrite a fresh generation's value. The
+// pruned check is sufficient identity: a state leaves the map only after a
+// claim (deleteClaimed and the stateFor help-delete both follow claimIfIdle),
+// so an unclaimed st is still current. gaugeMu makes the check atomic
+// against prune-delete and creation publish.
+func (p *weightedFairShare) publishVService(key flowcontrol.FlowKey, st *flowState, vs float64) {
+	p.gaugeMu.Lock()
+	defer p.gaugeMu.Unlock()
+	if !st.isPruned() {
+		setFlowGauge(p.vserviceGauge, key, vs)
+	}
 }
 
 func (p *weightedFairShare) stateFor(key flowcontrol.FlowKey) *flowState {
-	if v, ok := p.state.Load(key); ok {
-		if st, ok := v.(*flowState); ok {
+	for {
+		if v, ok := p.state.Load(key); ok {
+			if st, ok := v.(*flowState); ok {
+				if !st.isPruned() {
+					return st
+				}
+				// Claimed by a sweep; help it out of the map and retry so
+				// the caller gets a live state. The sweep deletes the
+				// gauges only if it wins this same compare-and-delete
+				// under gaugeMu, so it cannot delete the series the
+				// fresh state below is about to publish.
+				p.state.CompareAndDelete(key, st)
+				continue
+			}
+		}
+		candidate := &flowState{}
+		p.gaugeMu.Lock()
+		actual, loaded := p.state.LoadOrStore(key, candidate)
+		st, ok := actual.(*flowState)
+		if ok && !loaded {
+			// The weight is fixed for the policy's lifetime, so it is published once per flow.
+			setFlowGauge(p.weightGauge, key, p.weightFor(key))
+			setFlowGauge(p.vserviceGauge, key, 0)
+		}
+		p.gaugeMu.Unlock()
+		if !ok {
+			return candidate
+		}
+		if !st.isPruned() {
 			return st
 		}
+		p.state.CompareAndDelete(key, st)
 	}
-	candidate := &flowState{}
-	actual, loaded := p.state.LoadOrStore(key, candidate)
-	st, ok := actual.(*flowState)
-	if !ok {
-		return candidate
-	}
-	if !loaded {
-		// The weight is fixed for the policy's lifetime, so it is published once per flow.
-		setFlowGauge(p.weightGauge, key, p.weightFor(key))
-		setFlowGauge(p.vserviceGauge, key, 0)
-	}
-	return st
 }
 
 // weightFor looks up the weight by fairness ID only, so it is the same at every priority.
@@ -342,7 +461,9 @@ func (p *weightedFairShare) weightFor(key flowcontrol.FlowKey) float64 {
 	return p.cfg.DefaultFlowWeight
 }
 
-// maybePrune runs an idle sweep at most once per sweepSeconds.
+// maybePrune spawns an idle sweep in the background at most once per
+// sweepSeconds (spawn decisions, not sweep starts: a delayed goroutine
+// still blocks overlap via pruning), so a sweep never stalls Pick.
 func (p *weightedFairShare) maybePrune(now time.Time) {
 	if p.idleTTL <= 0 {
 		return
@@ -351,10 +472,23 @@ func (p *weightedFairShare) maybePrune(now time.Time) {
 	if last != 0 && now.UnixNano()-last < int64(p.sweep) {
 		return
 	}
+	// Claim the sweep slot before the interval: if a sweep is still running,
+	// this interval is not consumed, so the next Pick after it finishes
+	// retries at once instead of waiting a further sweepSeconds.
+	if !p.pruning.CompareAndSwap(false, true) {
+		return
+	}
 	if !p.lastSweep.CompareAndSwap(last, now.UnixNano()) {
+		p.pruning.Store(false)
 		return // another caller owns this interval
 	}
-	p.prune(now)
+	go func() {
+		defer p.pruning.Store(false)
+		// Expiry is judged when the sweep actually runs, not when Pick
+		// spawned it: under load the goroutine may start late, and a
+		// stale now would keep just-expired flows for another interval.
+		p.prune(time.Now())
+	}()
 }
 
 // prune drops flows untouched for longer than the idle TTL, with their metric series.
@@ -365,18 +499,29 @@ func (p *weightedFairShare) prune(now time.Time) {
 			p.state.Delete(key)
 			return true
 		}
-		// A zero timestamp is a freshly created entry Pick has not read yet.
-		if touched := st.lastTouch(); touched.IsZero() || now.Sub(touched) <= p.idleTTL {
+		if !st.claimIfIdle(now, p.idleTTL) {
 			return true
 		}
-		p.state.Delete(key)
-		if fk, ok := key.(flowcontrol.FlowKey); ok {
-			priority := strconv.Itoa(fk.Priority)
-			p.vserviceGauge.DeleteLabelValues(fk.ID, priority)
-			p.weightGauge.DeleteLabelValues(fk.ID, priority)
-		}
+		p.deleteClaimed(key, st)
 		return true
 	})
+}
+
+// deleteClaimed removes a claimed state and its gauge series, but only on
+// winning the compare-and-delete under gaugeMu: if a returning flow already
+// swapped in a fresh state and republished its series, neither the fresh
+// state nor its series is the sweep's to delete.
+func (p *weightedFairShare) deleteClaimed(key any, st *flowState) {
+	p.gaugeMu.Lock()
+	defer p.gaugeMu.Unlock()
+	if !p.state.CompareAndDelete(key, st) {
+		return
+	}
+	if fk, ok := key.(flowcontrol.FlowKey); ok {
+		priority := strconv.Itoa(fk.Priority)
+		p.vserviceGauge.DeleteLabelValues(fk.ID, priority)
+		p.weightGauge.DeleteLabelValues(fk.ID, priority)
+	}
 }
 
 // setFlowGauge sets a per-flow gauge under the shared fairness-ID label cap. Flows past the cap
