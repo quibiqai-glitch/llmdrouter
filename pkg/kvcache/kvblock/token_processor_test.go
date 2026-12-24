@@ -1210,3 +1210,60 @@ func TestTokensToKVBlockKeysAllocations(t *testing.T) {
 		})
 	}
 }
+
+// Extras must not reintroduce per-chunk marshaling: with extras on every
+// chunk the call still allocates only the result slice, so the ceiling sits
+// just above the measured 1.0 allocs/op.
+func TestTokensToKVBlockKeysExtrasAllocations(t *testing.T) {
+	const (
+		blockSize = 16
+		numTokens = 10000
+		maxAllocs = 2.5
+	)
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+		BlockSizeTokens: blockSize,
+		HashAlgorithm:   kvblock.HashAlgorithmCBORFNV,
+	})
+	require.NoError(t, err)
+
+	tokens := make([]uint32, numTokens)
+	for i := range tokens {
+		tokens[i] = uint32(i) //#nosec G115 -- test data, i is small
+	}
+	numChunks := numTokens / blockSize
+	mk := func(f *kvblock.BlockExtraFeatures) []*kvblock.BlockExtraFeatures {
+		features := make([]*kvblock.BlockExtraFeatures, numChunks)
+		for i := range features {
+			features[i] = f
+		}
+		return features
+	}
+	for _, tc := range []struct {
+		name     string
+		features []*kvblock.BlockExtraFeatures
+	}{
+		{"mm_hashes", mk(&kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-a"}}})},
+		{"cache_salt", mk(&kvblock.BlockExtraFeatures{CacheSalt: "salt"})},
+		{"mm_and_salt", mk(&kvblock.BlockExtraFeatures{
+			MMHashes: []kvblock.MMHash{{Hash: "img-a"}}, CacheSalt: "salt"})},
+		{"empty_mm_hashes", mk(&kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{}})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := processor.TokensToKVBlockKeys(
+				kvblock.EmptyBlockHash, tokens, "alloc-model", tc.features)
+			require.NoError(t, err)
+
+			var callErr error
+			got := testing.AllocsPerRun(10, func() {
+				_, callErr = processor.TokensToKVBlockKeys(
+					kvblock.EmptyBlockHash, tokens, "alloc-model", tc.features)
+			})
+			require.NoError(t, callErr)
+			t.Logf("allocs/op: %.1f", got)
+			if got > maxAllocs {
+				t.Errorf("TokensToKVBlockKeys with %s allocated %.1f times per call, want <= %.1f",
+					tc.name, got, maxAllocs)
+			}
+		})
+	}
+}
