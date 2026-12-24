@@ -342,10 +342,10 @@ func TestTrustedCallerAuth_KeyRotation(t *testing.T) {
 	oldSig := oldSigner.SignAt("prefill", now, body)
 	newSig := newSigner.SignAt("prefill", now, body)
 
-	// Dual reviewer accepts signatures from both old and new signers.
+	// Dual verifier accepts signatures from both old and new signers.
 	require.NoError(t, dualVerifier.VerifyAt(oldSig, "prefill", body, now))
 	require.NoError(t, dualVerifier.VerifyAt(newSig, "prefill", body, now))
-	// New signer uses the first key (newKey), so a new-only reviewer accepts it and rejects oldSig.
+	// New signer uses the first key (newKey), so a new-only verifier accepts it and rejects oldSig.
 	require.NoError(t, newOnlyVerifier.VerifyAt(newSig, "prefill", body, now))
 	require.ErrorIs(t, newOnlyVerifier.VerifyAt(oldSig, "prefill", body, now), ErrTrustedCallerAuthInvalid)
 }
@@ -542,4 +542,26 @@ func BenchmarkTrustedCallerAuthVerify(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestNewTrustedCallerAuth_Bounds(t *testing.T) {
+	// Literal caps, not the constants: raising a cap must turn this red.
+	mk := func(i int) []byte { return []byte(fmt.Sprintf("key-%028d", i)) }
+	keys := make([][]byte, 9)
+	for i := range keys {
+		keys[i] = mk(i)
+	}
+	_, err := NewTrustedCallerAuth(keys, 0)
+	require.ErrorContains(t, err, "at most 8 keys")
+	_, err = NewTrustedCallerAuth([][]byte{mk(1), mk(2), mk(1)}, 0)
+	require.ErrorContains(t, err, "duplicates")
+	_, err = NewTrustedCallerAuth([][]byte{mk(1)}, 10*time.Minute+time.Second)
+	require.ErrorContains(t, err, "at most 10m0s")
+	auth, err := NewTrustedCallerAuth(keys[:8], 10*time.Minute)
+	require.NoError(t, err)
+	// Constant-work verify still accepts a proof from a non-first rotation key.
+	signer, err := NewTrustedCallerAuth([][]byte{keys[3]}, 0)
+	require.NoError(t, err)
+	body := []byte(`{"model":"m"}`)
+	require.NoError(t, auth.Verify(signer.Sign("profile", body), "profile", body))
 }
