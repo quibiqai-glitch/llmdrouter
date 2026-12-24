@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"sync/atomic"
+	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"google.golang.org/grpc"
@@ -112,7 +113,8 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, "backend")
 	})
-	go func() { log.Fatal(http.ListenAndServe(backendAddr, mux)) }() //nolint:gosec // test harness
+	backend := &http.Server{Addr: backendAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { log.Fatal(backend.ListenAndServe()) }()
 
 	lis, err := net.Listen("tcp", extProcAddr)
 	if err != nil {
