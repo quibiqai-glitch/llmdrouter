@@ -1,32 +1,32 @@
-name: Weighted Fair Share Bench (A/A + A/B)
+name: Perf P4-10 (single-session A/A + A/B)
 
-# weighted fair share weightedfairshare async prune: benchmark bench + race race evidence in
+# P4-10 weightedfairshare async prune: G4 bench + G3 race evidence in
 # ONE dispatch session on ONE runner, so host/session shape is a fact
 # of the run record instead of a claim. A/A control (base vs base,
 # ABBA-interleaved) runs first; if identical code collapses or drifts,
 # the checker voids the A/B verdict. Raw logs + env record upload as
-# the rerunnable packet an independent reviewer (session) re-checks; the
-# dispatcher is recorded by GitHub, so author != reviewer is auditable.
-# census census/deployment usage is NOT unlocked here: it needs a filing, and
+# the rerunnable packet an independent verifier (G7) re-checks; the
+# dispatcher is recorded by GitHub, so author != verifier is auditable.
+# G6 census/prevalence is NOT unlocked here: it needs a filing, and
 # this workflow only timestamps the claim via the census_ref input.
 
 on:
   pull_request:
     paths:
-      - '.github/workflows/weighted-fair-share-bench.yml'
-      - 'hack/wfs*'
+      - '.github/workflows/perf-p410.yml'
+      - 'hack/p410*'
       - 'pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare/**'
   workflow_dispatch:
     inputs:
       base_ref:
-        description: 'Base ref (pre-patch, must contain benchmark harness or it is copied in)'
+        description: 'Base ref (pre-patch, must contain p410 bench harness or it is copied in)'
         required: true
         default: 'main'
       head_ref:
         description: 'Head ref (patched)'
         required: true
       census_ref:
-        description: 'Census reference (recorded only)'
+        description: 'G6 census filing URL/ref (recorded only, not verified here)'
         required: false
         default: 'UNKNOWN'
 
@@ -34,11 +34,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: weighted-fair-share-bench
+  group: perf-p410
   cancel-in-progress: false
 
 jobs:
-  wfs:
+  p410:
     # Origin-only. This workflow must never run on the upstream
     # official repository.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
@@ -60,7 +60,7 @@ jobs:
           go-version-file: head/go.mod
           cache-dependency-path: head/go.sum
 
-      - name: Record session identity
+      - name: Record session identity (G7 packet header)
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DISPATCHER: ${{ github.actor }}
@@ -75,7 +75,7 @@ jobs:
             echo "run: $RUN_URL"
             echo "dispatcher: $DISPATCHER"
             echo "base_ref: $BASE_REF head_ref: $HEAD_REF"
-            echo "census_ref (recorded only): $CENSUS_REF"
+            echo "census_ref (G6, recorded only): $CENSUS_REF"
             echo "runner: $RUNNER_OS $RUNNER_ARCH"
           } | tee out/session.txt
 
@@ -83,22 +83,22 @@ jobs:
         run: |
           WFS=pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare
           for d in base head; do
-            cp -n head/$WFS/weightedfairshare_bench_test.go $d/$WFS/weightedfairshare_bench_test.go || true
-            test -f $d/$WFS/weightedfairshare_bench_test.go
+            cp -n head/$WFS/p410_bench_test.go $d/$WFS/p410_bench_test.go || true
+            test -f $d/$WFS/p410_bench_test.go
           done
           # Harness must be identical in both arms or arms are incomparable.
-          cmp base/$WFS/weightedfairshare_bench_test.go head/$WFS/weightedfairshare_bench_test.go
+          cmp base/$WFS/p410_bench_test.go head/$WFS/p410_bench_test.go
 
       - name: A/A control + A/B bench (one session, ABBA-interleaved)
-        run: head/hack/wfs-bench.sh base head out
+        run: head/hack/p410-bench.sh base head out
 
       - name: Check A/A control (voids A/B on collapse/drift)
-        run: python3 head/hack/wfs_bench_check.py --aa out/aa-a.txt out/aa-b.txt | tee out/aa-check.txt
+        run: set -o pipefail; python3 head/hack/wfs_bench_check.py --aa out/aa-a.txt out/aa-b.txt | tee out/aa-check.txt
 
-      - name: Check A/B
-        run: python3 head/hack/wfs_bench_check.py out/bench-before.txt out/bench-after.txt | tee out/bench-check.txt
+      - name: Check A/B (G4 arithmetic)
+        run: set -o pipefail; python3 head/hack/wfs_bench_check.py out/bench-before.txt out/bench-after.txt | tee out/g4-check.txt
 
-      - name: Race and full package tests on head
+      - name: Race + full package tests on head (G3, after bench)
         run: |
           cd head
           go test -count=1 -timeout 15m ./pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare/ 2>&1 | tee ../out/full.txt
@@ -108,18 +108,18 @@ jobs:
         if: always()
         run: |
           {
-            echo '## Weighted fair share dispatch'
+            echo '## P4-10 single-session dispatch'
             echo '```'
             cat out/session.txt out/env.txt 2>/dev/null || true
             echo '--- A/A control ---'; cat out/aa-check.txt 2>/dev/null || echo 'not run'
-            echo '--- A/B ---'; cat out/bench-check.txt 2>/dev/null || echo 'not run'
+            echo '--- G4 A/B ---'; cat out/g4-check.txt 2>/dev/null || echo 'not run'
             echo '```'
-            echo 'Census reference recorded only.'
+            echo 'G6 census: recorded only, still owed a filing. G7: verifier != dispatcher re-checks artifact.'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: weighted-fair-share-bench-${{ github.run_id }}
+          name: perf-p410-${{ github.run_id }}
           path: out/
           retention-days: 90

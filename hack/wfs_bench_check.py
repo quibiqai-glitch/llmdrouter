@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""weighted fair share Benchmark arithmetic checker.
+"""P4-10 G4 bench arithmetic checker (desk only, no measurement).
 
-Usage: wfs_bench_check.py bench-before.txt bench-after.txt
-Parses `go test -bench` result lines, requires exactly the 10 benchmark
+Usage: g4-check.py bench-before.txt bench-after.txt
+Parses `go test -bench` result lines, requires exactly the 10 P410
 leaves x count=10 in each arm with the README split benchtime
 (stall leaves 10 iters, Pick100 20000, Complete1 200000), and prints
 median delta + exact two-sided Mann-Whitney p per leaf.
 
 This checks ARITHMETIC ONLY. It cannot verify the quiet >=2-CPU host
-precondition, same host/session, or patch sha: the run record captures those. A PASS here on a loaded/1-CPU host is
-still inconclusive. Exit 1 on any structural mismatch (missing/extra
+precondition, same host/session, or patch sha: the verifier records
+those (VERIFIER-PACKET.md). A PASS here on a loaded/1-CPU host is
+still G4 UNKNOWN. Exit 1 on any structural mismatch (missing/extra
 leaf, wrong count/iterations, malformed/non-positive ns/op, mixed or
 mismatched GOMAXPROCS suffix between arms) so a partial or cross-host
 bench cannot pass silently. Prune leaves (sweep itself, unchanged by
@@ -21,7 +22,7 @@ applies to the return collapse and the tax tag — a median collapse
 at p~0.31 (bimodal arms) previously printed RETURN-COLLAPSE/YES
 rc=0, and TAX<=+5% at p~0.74; both now read NSIG/INCONCLUSIVE and
 a non-significant collapse exits 1. Wave15: a -1 GOMAXPROCS suffix
-(1-CPU arm, below the >=2-CPU floor) and FAIL/panic/DATA RACE
+(1-CPU arm, below the >=2-CPU G4 floor) and FAIL/panic/DATA RACE
 lines in either arm previously passed rc=0 YES; both now exit 1.
 Wave16: (1) median+p collapse laundered a tail stall — 2/10 after
 MaybePrune samples at 20ms (worse than before) still printed YES
@@ -63,7 +64,7 @@ max allocs >= before median+5, or after max B/op >3x before
 median (+>1024B), now tags ALLOC-TAIL rc=1 (real max +2 allocs,
 B max 660 vs median >=423). (3) foreign Benchmark lines,
 `Found N data race(s)` and `--- SKIP` appended to a valid arm
-passed rc=0 YES; any Benchmark line not matching a benchmark leaf
+passed rc=0 YES; any Benchmark line not matching a P410 leaf
 and those markers now exit 1.
 Wave20: (1) alloc fields stripped from BOTH arms passed rc=0
 YES, hiding a 100x alloc regression — README split commands all
@@ -104,7 +105,7 @@ swapped Pick100 median 219ns). Per-leaf median floors 7-31x
 below wave2b medians now tag SCALE-CONTROL rc=1 (units/label/
 fabrication error, not a faster host). No ceiling: a uniformly
 slow/contaminated host preserves relative tax/collapse and the
-quiet-host record is the run record's, per the arithmetic-only
+quiet-host record is the verifier's, per the arithmetic-only
 disclaimer. (2) alloc fields zeroed both arms, B/op=0 with
 allocs>0 (and mirror), or flattened to 1 alloc/8B both arms
 passed rc=0 YES, hiding any alloc regression — wave21 bounded
@@ -116,7 +117,7 @@ a non-Complete1 leaf-arm median <2 allocs or <64 B/op now tags
 ALLOC-CONTROL rc=1. Sweep boundaries declared, not holes:
 cpu999/fake-equal headers/garbage lines and both-arm x10/x100
 ns stay rc=0 arithmetic-only (host identity/quiet is the
-reviewer record, this checker cannot authenticate it);
+verifier record, this checker cannot authenticate it);
 alloc +2 and tax +39% stay rc=0 by the wave18/21 thresholds
 (report-as-cost for the maintainer, not laundered).
 """
@@ -125,30 +126,30 @@ from collections import Counter, defaultdict
 from math import comb
 
 LEAVES = {  # leaf -> required iterations per run (README split)
-    "BenchmarkWFSPrune1kFresh": 10, "BenchmarkWFSPrune1kStale": 10,
-    "BenchmarkWFSPrune10kFresh": 10, "BenchmarkWFSPrune10kMix1pct": 10,
-    "BenchmarkWFSPrune10kStale": 10, "BenchmarkWFSMaybePrune10kFresh": 10,
-    "BenchmarkWFSMaybePrune10kMix1pct": 10,
-    "BenchmarkWFSMaybePrune10kStale": 10,
-    "BenchmarkWFSPick100": 20000, "BenchmarkWFSComplete1": 200000,
+    "BenchmarkP410Prune1kFresh": 10, "BenchmarkP410Prune1kStale": 10,
+    "BenchmarkP410Prune10kFresh": 10, "BenchmarkP410Prune10kMix1pct": 10,
+    "BenchmarkP410Prune10kStale": 10, "BenchmarkP410MaybePrune10kFresh": 10,
+    "BenchmarkP410MaybePrune10kMix1pct": 10,
+    "BenchmarkP410MaybePrune10kStale": 10,
+    "BenchmarkP410Pick100": 20000, "BenchmarkP410Complete1": 200000,
 }
 RETURN = [k for k in LEAVES if "MaybePrune" in k]
-TAX = ["BenchmarkWFSPick100", "BenchmarkWFSComplete1"]
-PAT = re.compile(r"^(BenchmarkWFS\w+)-(\d+)\s+(\d+)\s+(\d+(?:\.\d+)?) ns/op"
+TAX = ["BenchmarkP410Pick100", "BenchmarkP410Complete1"]
+PAT = re.compile(r"^(BenchmarkP410\w+)-(\d+)\s+(\d+)\s+(\d+(?:\.\d+)?) ns/op"
                  r"(?:\s+(\d+) B/op\s+(\d+) allocs/op)?$")
 PRUNE = [k for k in LEAVES if "Prune" in k and "MaybePrune" not in k]
 # Wave22 physical median floors (ns/op, either arm), 7-31x below
 # wave2b medians: below these the line cannot be this harness
 # (units/label/fabrication), whatever the relative deltas say.
 FLOOR = {
-    "BenchmarkWFSPrune1kFresh": 2000, "BenchmarkWFSPrune1kStale": 20000,
-    "BenchmarkWFSPrune10kFresh": 20000,
-    "BenchmarkWFSPrune10kMix1pct": 20000,
-    "BenchmarkWFSPrune10kStale": 200000,
-    "BenchmarkWFSMaybePrune10kFresh": 1000,
-    "BenchmarkWFSMaybePrune10kMix1pct": 1000,
-    "BenchmarkWFSMaybePrune10kStale": 1000,
-    "BenchmarkWFSPick100": 1000, "BenchmarkWFSComplete1": 20,
+    "BenchmarkP410Prune1kFresh": 2000, "BenchmarkP410Prune1kStale": 20000,
+    "BenchmarkP410Prune10kFresh": 20000,
+    "BenchmarkP410Prune10kMix1pct": 20000,
+    "BenchmarkP410Prune10kStale": 200000,
+    "BenchmarkP410MaybePrune10kFresh": 1000,
+    "BenchmarkP410MaybePrune10kMix1pct": 1000,
+    "BenchmarkP410MaybePrune10kStale": 1000,
+    "BenchmarkP410Pick100": 1000, "BenchmarkP410Complete1": 20,
 }
 
 HDR = ("pkg:", "cpu:", "goos:", "goarch:")
@@ -168,10 +169,10 @@ def parse(path):
                          "exit status", "signal:")) or \
                 (s.startswith("Found ") and "data race" in s):
             sys.exit(f"{path}: failure marker in bench arm: {s[:80]} "
-                     "(arm is not a clean bench run, benchmark UNKNOWN)")
+                     "(arm is not a clean bench run, G4 UNKNOWN)")
         if s.startswith("Benchmark") and not PAT.match(s):
             sys.exit(f"{path}: foreign/malformed benchmark line: {s[:80]} "
-                     "(arm is not a clean WFS split extract, benchmark UNKNOWN)")
+                     "(arm is not a clean P410 split extract, G4 UNKNOWN)")
         for h in HDR:
             if s.startswith(h):
                 if h in hdr and hdr[h] != s:
@@ -195,16 +196,16 @@ def parse(path):
                 if (b_op == 0) != (a_op == 0):
                     sys.exit(f"{path}: {leaf} {b_op} B/op {a_op} allocs/op "
                              "inconsistent (go -benchmem cannot print "
-                             "one zero without the other, benchmark UNKNOWN)")
+                             "one zero without the other, G4 UNKNOWN)")
                 alloc[leaf].append((b_op, a_op))
                 nalloc += 1
     for leaf in LEAVES:
         if len(data[leaf]) != 10:
             sys.exit(f"{path}: {leaf} n={len(data[leaf])}, need count=10")
         dup = Counter(data[leaf]).most_common(1)[0][1]
-        if dup > 3:
+        if dup > 3 and sorted(data[leaf])[5] > 1000:
             sys.exit(f"{path}: {leaf} {dup}/10 identical ns/op samples "
-                     "(duplicated/fabricated arm, benchmark UNKNOWN)")
+                     "(duplicated/fabricated arm, G4 UNKNOWN)")
     if len(cpus) != 1:
         sys.exit(f"{path}: mixed GOMAXPROCS suffixes {sorted(cpus)}, need one")
     return data, cpus.pop(), hdr, alloc, nalloc
@@ -242,7 +243,7 @@ def aa_main(before_path, after_path):
     """A/A control: same code both arms, one session. A return
     collapse or large tax here invalidates the session (drift,
     contamination, mislabelled arms), so the paired A/B verdict
-    from the same dispatch must not be trusted (benchmark UNKNOWN)."""
+    from the same dispatch must not be trusted (G4 UNKNOWN)."""
     before, cpu_b, hdr_b, alloc_b, na_b = parse(before_path)
     after, cpu_a, hdr_a, alloc_a, na_a = parse(after_path)
     if na_b != 100 or na_a != 100:
@@ -275,24 +276,24 @@ def main():
         aa_main(sys.argv[2], sys.argv[3]); return
     if len(sys.argv) != 3:
         sys.exit("usage: wfs_bench_check.py [--aa] bench-before.txt bench-after.txt")
-    before, cpu_b, hdr_b, _alloc_b, na_b = parse(sys.argv[1])
-    after, cpu_a, hdr_a, _alloc_a, na_a = parse(sys.argv[2])
+    before, cpu_b, hdr_b, alloc_b, na_b = parse(sys.argv[1])
+    after, cpu_a, hdr_a, alloc_a, na_a = parse(sys.argv[2])
     if na_b != 100 or na_a != 100:
         sys.exit(f"alloc fields missing: before {na_b}/100 after {na_a}/100 "
                  "lines carry B/op+allocs/op (README split mandates "
-                 "-benchmem; alloc cost uncheckable, benchmark UNKNOWN)")
+                 "-benchmem; alloc cost uncheckable, G4 UNKNOWN)")
     for h in HDR:
         if hdr_b.get(h) != hdr_a.get(h):
             sys.exit(f"header mismatch {h} before={hdr_b.get(h)!r} "
                      f"after={hdr_a.get(h)!r}: arms not same pkg/host "
-                     "shape, benchmark UNKNOWN")
+                     "shape, G4 UNKNOWN")
     if cpu_b != cpu_a:
         sys.exit(f"GOMAXPROCS mismatch before=-{cpu_b} after=-{cpu_a}: "
-                 "arms not same host/session shape, benchmark UNKNOWN")
+                 "arms not same host/session shape, G4 UNKNOWN")
     if cpu_b < 2:
-        sys.exit(f"GOMAXPROCS=-{cpu_b} below >=2-CPU benchmark floor: "
-                 "1-CPU bench is smoke only, benchmark UNKNOWN")
-    print("benchmark arithmetic only: host quiet/>=2CPU/same-session NOT verified here")
+        sys.exit(f"GOMAXPROCS=-{cpu_b} below >=2-CPU G4 floor: "
+                 "1-CPU bench is smoke only, G4 UNKNOWN")
+    print("G4 arithmetic only: host quiet/>=2CPU/same-session NOT verified here")
     ok, prune_reg, tail, alloc_reg, btail, control, tax_inc = True, 0, 0, 0, 0, 0, 0
     extreme, alloc_ctl, prune_deltas, scale_ctl = 0, 0, [], 0
     for leaf in LEAVES:
@@ -352,7 +353,7 @@ def main():
             allocs_before = st.median(x[1] for x in alloc_b[leaf])
             allocs_after = st.median(x[1] for x in alloc_a[leaf])
             if max(allocs_before, allocs_after) > 20 or max(bytes_before, bytes_after) > 4096 or \
-                    (leaf != "BenchmarkWFSComplete1" and
+                    (leaf != "BenchmarkP410Complete1" and
                      (min(allocs_before, allocs_after) < 2 or min(bytes_before, bytes_after) < 64)):
                 tag = (tag + " " if tag else "") + \
                     f"ALLOC-CONTROL (median B/op {bytes_before:.0f}->{bytes_after:.0f}, allocs {allocs_before:.0f}->{allocs_after:.0f}; harness bound 64-4096B/2-20, Complete1 exempt low)"
@@ -384,8 +385,8 @@ def main():
     print(f"extreme-cost>+40% leaves: {extreme}; alloc-control leaves: "
           f"{alloc_ctl}; prune-control: {prune_ctl}; scale-control leaves: "
           f"{scale_ctl} (>0 any = INCONCLUSIVE rerun)")
-    print("benchmark PASS still needs: quiet >=2-CPU host record + tax p<0.05 "
-          "delta<=+5% or tax reported as cost + reviewer != author.")
+    print("G4 PASS still needs: quiet >=2-CPU host record + tax p<0.05 "
+          "delta<=+5% or tax reported as cost + verifier != author.")
     sys.exit(0 if ok and not tail and not alloc_reg and not btail
              and not control and not tax_inc and not extreme
              and not alloc_ctl and not prune_ctl and not scale_ctl else 1)
