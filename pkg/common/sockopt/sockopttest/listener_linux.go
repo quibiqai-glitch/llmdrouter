@@ -48,7 +48,7 @@ func PortUserTimeout(t testing.TB, port int) time.Duration {
 	t.Helper()
 	inodes := map[string]bool{}
 	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //#nosec G304 -- path is one of the two fixed /proc literals above
 		require.NoError(t, err)
 		for _, line := range strings.Split(string(data), "\n")[1:] {
 			fields := strings.Fields(line)

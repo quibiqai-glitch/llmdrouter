@@ -18,9 +18,9 @@ package proxy
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -40,7 +40,7 @@ func TestProxyListenerSetsTCPUserTimeout(t *testing.T) {
 	port := probe.Addr().(*net.TCPAddr).Port
 	require.NoError(t, probe.Close())
 
-	s := NewProxy(Config{Port: fmt.Sprint(port)})
+	s := NewProxy(Config{Port: strconv.Itoa(port)})
 	s.logger = logr.Discard()
 	s.handler = http.NotFoundHandler()
 
