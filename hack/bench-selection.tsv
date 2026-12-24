@@ -9,3 +9,4 @@
 4|pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkSetBatchUnchanged|pr
 7|pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn|pr
 14|hack|bench_gate_check.py|pr
+7|pkg/epp/controller|BenchmarkPodTrimRetained|nightly
