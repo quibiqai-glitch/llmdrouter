@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for p410_g4_check.py A/A control mode.
+"""Unit tests for wfs_bench_check.py A/A control mode.
 
 Synthetic arms only: identical arms must PASS the control, an arm
 where MaybePrune collapses (impossible for identical code) must FAIL.
-Run: python3 -m unittest hack.test_p410_g4_check (from repo root)
-or:  cd hack && python3 -m unittest test_p410_g4_check
+Run: python3 -m unittest hack.test_wfs_g4_check (from repo root)
+or:  cd hack && python3 -m unittest test_wfs_g4_check
 """
 import subprocess
 import sys
@@ -13,20 +13,20 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-CHECKER = HERE / "p410_g4_check.py"
+CHECKER = HERE / "wfs_bench_check.py"
 
 # leaf -> (iterations, median ns/op, B/op, allocs/op); realistic scale
 LEAVES = {
-    "BenchmarkP410Prune1kFresh": (10, 90000, 200, 4),
-    "BenchmarkP410Prune1kStale": (10, 300000, 300, 5),
-    "BenchmarkP410Prune10kFresh": (10, 900000, 200, 4),
-    "BenchmarkP410Prune10kMix1pct": (10, 950000, 250, 5),
-    "BenchmarkP410Prune10kStale": (10, 2200000, 461, 7),
-    "BenchmarkP410MaybePrune10kFresh": (10, 900000, 200, 4),
-    "BenchmarkP410MaybePrune10kMix1pct": (10, 950000, 250, 5),
-    "BenchmarkP410MaybePrune10kStale": (10, 2200000, 461, 7),
-    "BenchmarkP410Pick100": (20000, 6800, 300, 5),
-    "BenchmarkP410Complete1": (200000, 220, 0, 0),
+    "BenchmarkWFSPrune1kFresh": (10, 90000, 200, 4),
+    "BenchmarkWFSPrune1kStale": (10, 300000, 300, 5),
+    "BenchmarkWFSPrune10kFresh": (10, 900000, 200, 4),
+    "BenchmarkWFSPrune10kMix1pct": (10, 950000, 250, 5),
+    "BenchmarkWFSPrune10kStale": (10, 2200000, 461, 7),
+    "BenchmarkWFSMaybePrune10kFresh": (10, 900000, 200, 4),
+    "BenchmarkWFSMaybePrune10kMix1pct": (10, 950000, 250, 5),
+    "BenchmarkWFSMaybePrune10kStale": (10, 2200000, 461, 7),
+    "BenchmarkWFSPick100": (20000, 6800, 300, 5),
+    "BenchmarkWFSComplete1": (200000, 220, 0, 0),
 }
 
 
@@ -65,7 +65,7 @@ class TestAAControl(unittest.TestCase):
         self.assertIn("AA-COLLAPSE", r.stdout)
 
     def test_missing_samples_fail(self):
-        r = run_aa(arm(), "BenchmarkP410Pick100-2\t20000\t6800 ns/op\n")
+        r = run_aa(arm(), "BenchmarkWFSPick100-2\t20000\t6800 ns/op\n")
         self.assertNotEqual(r.returncode, 0)
 
 

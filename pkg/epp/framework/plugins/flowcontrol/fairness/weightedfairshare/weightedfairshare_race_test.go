@@ -30,10 +30,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 )
 
-// CI staging (P4-10, post-patch only): concurrent Pick in 2 bands + charge
+// CI staging (weighted fair share, post-patch only): concurrent Pick in 2 bands + charge
 // racing forced background sweeps; oracle is the race detector plus eventual
 // stale removal and no leaked sweep goroutine (pruning returns to false).
-func TestP410CIContention(t *testing.T) {
+func TestWFSCIContention(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":0.001,"sweepSeconds":0.001}`)
 	for i := 0; i < 200; i++ {
 		id := fmt.Sprintf("stale-%d", i)
@@ -77,7 +77,7 @@ func TestP410CIContention(t *testing.T) {
 
 // Sweep-due Pick must not pay the sweep inline: stale flows are removed
 // eventually by the background goroutine, fresh flows kept.
-func TestP410CIAsyncSweepEventual(t *testing.T) {
+func TestWFSCIAsyncSweepEventual(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	for i := 0; i < 500; i++ {
@@ -99,7 +99,7 @@ func TestP410CIAsyncSweepEventual(t *testing.T) {
 // R1: a busy skip must not consume the sweep interval. With a sweep marked
 // running, maybePrune leaves lastSweep untouched, so the first Pick after
 // the sweep finishes retries immediately instead of waiting sweepSeconds.
-func TestP410BusySkipDoesNotConsumeInterval(t *testing.T) {
+func TestWFSBusySkipDoesNotConsumeInterval(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	p.stateFor(flowcontrol.FlowKey{ID: "old"}).charge(0, now.Add(-2*time.Hour))
@@ -118,7 +118,7 @@ func TestP410BusySkipDoesNotConsumeInterval(t *testing.T) {
 // R1: once a sweep claims a flow, charge/catchUp on the claimed state refuse
 // to mutate it, and chargeFlow lands the charge on a fresh state instead of
 // losing it on the state being deleted.
-func TestP410ClaimedFlowChargeRetriesOnFreshState(t *testing.T) {
+func TestWFSClaimedFlowChargeRetriesOnFreshState(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	key := flowcontrol.FlowKey{ID: "returning"}
@@ -145,7 +145,7 @@ func TestP410ClaimedFlowChargeRetriesOnFreshState(t *testing.T) {
 // R1-deep: catchUpFlow has the same claimed-state retry as chargeFlow; a
 // returning flow is raised to the floor on a fresh state, not on the
 // claimed generation's 900.
-func TestP410CatchUpFlowRetriesOnFreshState(t *testing.T) {
+func TestWFSCatchUpFlowRetriesOnFreshState(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	key := flowcontrol.FlowKey{ID: "returning-catchup"}
@@ -161,7 +161,7 @@ func TestP410CatchUpFlowRetriesOnFreshState(t *testing.T) {
 // R1-deep: a publish delayed past the idle TTL must not recreate the
 // series the sweep deleted. Without the identity check in publishVService
 // this leaves an orphan vservice series with no state or weight series.
-func TestP410PublishAfterPruneNoOrphan(t *testing.T) {
+func TestWFSPublishAfterPruneNoOrphan(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	key := flowcontrol.FlowKey{ID: "orphan"}
@@ -179,7 +179,7 @@ func TestP410PublishAfterPruneNoOrphan(t *testing.T) {
 // R1-deep: a delayed publish from a pruned generation must not overwrite
 // the fresh generation's gauge, and a completion for a claimed flow lands
 // on the fresh state through the real ResponseBody path.
-func TestP410StalePublishDoesNotOverwriteFresh(t *testing.T) {
+func TestWFSStalePublishDoesNotOverwriteFresh(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	key := flowcontrol.FlowKey{ID: "stale-publish"}
@@ -196,7 +196,7 @@ func TestP410StalePublishDoesNotOverwriteFresh(t *testing.T) {
 // R2/3: maybePrune must return while the sweep it spawned is still blocked.
 // Holding gaugeMu blocks the sweep inside deleteClaimed; a synchronous
 // prune on the Pick path would block here instead of returning.
-func TestP410MaybePruneReturnsWhileSweepBlocked(t *testing.T) {
+func TestWFSMaybePruneReturnsWhileSweepBlocked(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	p.stateFor(flowcontrol.FlowKey{ID: "blocked-old"}).charge(0, now.Add(-2*time.Hour))
@@ -220,7 +220,7 @@ func TestP410MaybePruneReturnsWhileSweepBlocked(t *testing.T) {
 // R2/3: expiry is judged when the sweep runs, not at the maybePrune
 // argument. The argument here is 2h stale: judged at the argument the flow
 // (touched then) is fresh and survives; judged at run time it is expired.
-func TestP410SweepJudgesExpiryAtRunTime(t *testing.T) {
+func TestWFSSweepJudgesExpiryAtRunTime(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	spawnArg := time.Now().Add(-2 * time.Hour)
 	p.stateFor(flowcontrol.FlowKey{ID: "just-expired"}).charge(0, spawnArg)
@@ -235,7 +235,7 @@ func TestP410SweepJudgesExpiryAtRunTime(t *testing.T) {
 // R2/3: claim boundary is strict (idle == TTL survives, TTL+1ns claims),
 // a zero lastSeen (created, not yet read by Pick) is never claimed, and a
 // second claim on the same state fails.
-func TestP410ClaimBoundaryAndZeroLastSeen(t *testing.T) {
+func TestWFSClaimBoundaryAndZeroLastSeen(t *testing.T) {
 	now := time.Now()
 	atTTL := &flowState{lastSeen: now.Add(-time.Hour)}
 	require.False(t, atTTL.claimIfIdle(now, time.Hour), "idle exactly TTL must survive")
@@ -251,7 +251,7 @@ func TestP410ClaimBoundaryAndZeroLastSeen(t *testing.T) {
 // R2/3: the sweep's delete step must not remove a fresh generation swapped
 // in after the claim, nor its gauge series. Replacing the compare-and-
 // delete in deleteClaimed with an unconditional Delete fails this.
-func TestP410DeleteClaimedKeepsFreshGeneration(t *testing.T) {
+func TestWFSDeleteClaimedKeepsFreshGeneration(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	key := flowcontrol.FlowKey{ID: "swapped"}
@@ -270,7 +270,7 @@ func TestP410DeleteClaimedKeepsFreshGeneration(t *testing.T) {
 
 // R2/3: concurrent charges on one live flow conserve exactly, and a prune
 // judged at now never claims a flow being charged at now.
-func TestP410ConcurrentChargeConservation(t *testing.T) {
+func TestWFSConcurrentChargeConservation(t *testing.T) {
 	p := newPolicy(t, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	key := flowcontrol.FlowKey{ID: "hot"}
 	var wg sync.WaitGroup

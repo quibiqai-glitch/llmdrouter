@@ -6,7 +6,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#   http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,10 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# P4-10 single-session bench: A/A control then A/B, ABBA-interleaved.
+# Weighted fair share bench: A/A control then A/B, ABBA-interleaved.
 #
-# Usage: hack/p410-bench.sh <base-dir> <head-dir> <out-dir>
-# Env:   P410_ROUNDS (default 10), P410_MODE (all|aa|ab, default all)
+# Usage: hack/wfs-bench.sh <base-dir> <head-dir> <out-dir>
+# Env:   WFS_ROUNDS (default 10), WFS_MODE (all|aa|ab, default all)
 #
 # One job, one runner, precompiled test binaries per arm. Each round
 # runs one count=1 sample per arm with the README split benchtime
@@ -25,15 +25,15 @@
 # A/B then B/A per round so host drift hits both arms. The A/A control runs
 # base-vs-base first: if identical code "collapses" or drifts, the
 # session is invalid and the A/B verdict must not be read (checker
-# --aa enforces this). GOMAXPROCS=2 meets the >=2-CPU G4 floor;
+# --aa enforces this). GOMAXPROCS=2 meets the >=2-CPU benchmark floor;
 # shared-runner noise is bounded by the A/A control, not assumed away.
 set -euo pipefail
 
 BASE_DIR=${1:?base dir}
 HEAD_DIR=${2:?head dir}
 OUT=${3:?out dir}
-ROUNDS=${P410_ROUNDS:-10}
-MODE=${P410_MODE:-all}
+ROUNDS=${WFS_ROUNDS:-10}
+MODE=${WFS_MODE:-all}
 PKG=./pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare/
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -49,11 +49,11 @@ build "$HEAD_DIR" "$OUT/head.test"
 sample() { # binary outfile : one count=1 sample, split benchtime
   local bin=$1 out=$2
   {
-    "$bin" -test.run '^$' -test.bench 'BenchmarkP410(Prune|MaybePrune)' \
+    "$bin" -test.run '^$' -test.bench 'BenchmarkWFS(Prune|MaybePrune)' \
       -test.benchtime 10x -test.count 1 -test.benchmem
-    "$bin" -test.run '^$' -test.bench 'BenchmarkP410Pick100' \
+    "$bin" -test.run '^$' -test.bench 'BenchmarkWFSPick100' \
       -test.benchtime 20000x -test.count 1 -test.benchmem
-    "$bin" -test.run '^$' -test.bench 'BenchmarkP410Complete1' \
+    "$bin" -test.run '^$' -test.bench 'BenchmarkWFSComplete1' \
       -test.benchtime 200000x -test.count 1 -test.benchmem
   } >>"$out"
 }
@@ -92,4 +92,4 @@ if [[ $MODE == all || $MODE == ab ]]; then
   pair "$OUT/base.test" "$OUT/bench-before.txt" "$OUT/head.test" "$OUT/bench-after.txt"
 fi
 echo "loadavg-end: $(cat /proc/loadavg 2>/dev/null || echo n/a)" >>"$OUT/env.txt"
-grep -c '^BenchmarkP410' "$OUT"/*.txt || true
+grep -c '^BenchmarkWFS' "$OUT"/*.txt || true

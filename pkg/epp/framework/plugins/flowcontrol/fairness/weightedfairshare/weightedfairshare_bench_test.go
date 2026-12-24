@@ -25,13 +25,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 )
 
-// CI staging bench (P4-10): stall-per-sweep at forced frequency, never p99,
+// CI staging bench (weighted fair share): stall-per-sweep at forced frequency, never p99,
 // plus Pick/completion hot-path tax (isPruned + publish gaugeMu) A/B.
 // Compiles pre- and post-patch (no reference to patch-only fields); drain is
 // by polling stale deletion plus a settle sleep, outside the timer. The
 // settle sleep assumes a 10k sweep finishes well inside 50ms (measured
 // <=2.2ms); on a host where that fails, after-arm numbers are contaminated.
-func p410Seed(p *weightedFairShare, n, expired int, now time.Time) {
+func wfsSeed(p *weightedFairShare, n, expired int, now time.Time) {
 	for i := 0; i < n; i++ {
 		touched := now
 		if i < expired {
@@ -41,23 +41,23 @@ func p410Seed(p *weightedFairShare, n, expired int, now time.Time) {
 	}
 }
 
-func p410BenchPrune(b *testing.B, n, expired int) {
+func wfsBenchPrune(b *testing.B, n, expired int) {
 	p := newPolicy(&testing.T{}, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		p410Seed(p, n, expired, now)
+		wfsSeed(p, n, expired, now)
 		b.StartTimer()
 		p.prune(now)
 	}
 }
 
-func p410BenchMaybePrune(b *testing.B, n, expired int) {
+func wfsBenchMaybePrune(b *testing.B, n, expired int) {
 	p := newPolicy(&testing.T{}, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		p410Seed(p, n, expired, now)
+		wfsSeed(p, n, expired, now)
 		p.lastSweep.Store(0)
 		b.StartTimer()
 		p.maybePrune(now)
@@ -85,20 +85,20 @@ func p410BenchMaybePrune(b *testing.B, n, expired int) {
 	}
 }
 
-func BenchmarkP410Prune1kFresh(b *testing.B)       { p410BenchPrune(b, 1000, 0) }
-func BenchmarkP410Prune1kStale(b *testing.B)       { p410BenchPrune(b, 1000, 1000) }
-func BenchmarkP410Prune10kFresh(b *testing.B)      { p410BenchPrune(b, 10000, 0) }
-func BenchmarkP410Prune10kMix1pct(b *testing.B)    { p410BenchPrune(b, 10000, 100) }
-func BenchmarkP410Prune10kStale(b *testing.B)      { p410BenchPrune(b, 10000, 10000) }
-func BenchmarkP410MaybePrune10kFresh(b *testing.B) { p410BenchMaybePrune(b, 10000, 0) }
-func BenchmarkP410MaybePrune10kMix1pct(b *testing.B) {
-	p410BenchMaybePrune(b, 10000, 100)
+func BenchmarkWFSPrune1kFresh(b *testing.B)       { wfsBenchPrune(b, 1000, 0) }
+func BenchmarkWFSPrune1kStale(b *testing.B)       { wfsBenchPrune(b, 1000, 1000) }
+func BenchmarkWFSPrune10kFresh(b *testing.B)      { wfsBenchPrune(b, 10000, 0) }
+func BenchmarkWFSPrune10kMix1pct(b *testing.B)    { wfsBenchPrune(b, 10000, 100) }
+func BenchmarkWFSPrune10kStale(b *testing.B)      { wfsBenchPrune(b, 10000, 10000) }
+func BenchmarkWFSMaybePrune10kFresh(b *testing.B) { wfsBenchMaybePrune(b, 10000, 0) }
+func BenchmarkWFSMaybePrune10kMix1pct(b *testing.B) {
+	wfsBenchMaybePrune(b, 10000, 100)
 }
-func BenchmarkP410MaybePrune10kStale(b *testing.B) { p410BenchMaybePrune(b, 10000, 10000) }
+func BenchmarkWFSMaybePrune10kStale(b *testing.B) { wfsBenchMaybePrune(b, 10000, 10000) }
 
 // Hot-path tax: Pick over 100 active flows. Post-patch each candidate pays
 // isPruned, and raised candidates publish under gaugeMu.
-func BenchmarkP410Pick100(b *testing.B) {
+func BenchmarkWFSPick100(b *testing.B) {
 	p := newPolicy(&testing.T{}, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	now := time.Now()
 	queues := make([]flowcontrol.FlowQueueAccessor, 100)
@@ -115,7 +115,7 @@ func BenchmarkP410Pick100(b *testing.B) {
 }
 
 // Hot-path tax: one completion (charge + gauge publish) for a live flow.
-func BenchmarkP410Complete1(b *testing.B) {
+func BenchmarkWFSComplete1(b *testing.B) {
 	p := newPolicy(&testing.T{}, `{"idleTtlSeconds":3600,"sweepSeconds":300}`)
 	complete(p, "complete-1", 0, 10, 10)
 	b.ResetTimer()
