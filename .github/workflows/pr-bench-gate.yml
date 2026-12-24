@@ -89,6 +89,7 @@ jobs:
           ROUNDS: ${{ inputs.rounds || '11' }}
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
           TRACE: ${{ inputs.trace && '1' || '0' }}
+          PROFILE: '1'
         run: |
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"
@@ -112,6 +113,7 @@ jobs:
             bench-out/profiles/*.prof
             bench-out/profiles/*.trace
             bench-out/profiles/*.log
+            bench-out/profiles/**
           if-no-files-found: ignore
           retention-days: 14
 

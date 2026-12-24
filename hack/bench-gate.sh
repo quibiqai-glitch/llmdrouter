@@ -45,6 +45,11 @@
 # command is time-bounded and failure-tolerant, and the exit status is
 # always the allocation gate status. TRACE=1 also captures execution
 # traces in the same pass; it is off by default.
+# PROFILE (default 1) adds a report-only CPU/memory profile pass: one
+# PROFILE_BENCHTIME (default 1s) run per side and package collecting
+# -test.cpuprofile/-test.memprofile, pprof top and diff_base text under
+# profiles/, an allocation-site delta table, and test binary sizes.
+# Profile failures never change the gate result.
 
 set -euo pipefail
 
@@ -60,6 +65,7 @@ TAIL=${TAIL:-1}
 TAIL_ROUNDS=${TAIL_ROUNDS:-5}
 PROFILE=${PROFILE:-1}
 TRACE=${TRACE:-0}
+PROFILE_BENCHTIME=${PROFILE_BENCHTIME:-1s}
 
 # Hot-path packages with deterministic, service-free benchmarks. Sub-cases
 # are named explicitly so the gate stays in single-digit minutes; the
@@ -327,6 +333,132 @@ fi
 python3 "$SCRIPT_DIR/bench_report.py" "$OUT_DIR" --gate-status "$gate_status" \
   || echo "warning: bench_report.py failed; index.html not generated" >&2
 phase report
+# Report-only CPU/memory profiles. Every step is guarded so a profile
+# failure cannot change the gate result. Naming uses cpu/mem to stay
+# distinct from the mutex/block profile artifacts.
+cpu_mem_profile_pass() {
+  local prof_dir="$OUT_DIR/profiles"
+  mkdir -p "$prof_dir" || return 0
+  local entry pkg regex side bin prof_base
+  for entry in "${SELECTION[@]}"; do
+    pkg=${entry%%|*}
+    regex=${entry#*|}
+    for side in base pr; do
+      bin="$OUT_DIR/$side-$(slug "$pkg").test"
+      prof_base="$prof_dir/$side-$(slug "$pkg")"
+      "${PIN[@]}" "$bin" -test.run='^$' -test.bench="$regex" -test.benchmem \
+        -test.benchtime="$PROFILE_BENCHTIME" -test.cpu=1 \
+        -test.cpuprofile="$prof_base-cpu.prof" \
+        -test.memprofile="$prof_base-mem.prof" \
+        >"$prof_base.txt" 2>&1 || true
+      go tool pprof -top -cum -nodecount=20 "$bin" "$prof_base-cpu.prof" \
+        >"$prof_base-cpu-top.txt" 2>&1 || true
+      go tool pprof -top -cum -nodecount=20 -sample_index=alloc_space \
+        "$bin" "$prof_base-mem.prof" >"$prof_base-mem-top.txt" 2>&1 || true
+    done
+    bin="$OUT_DIR/pr-$(slug "$pkg").test"
+    go tool pprof -top -cum -nodecount=20 \
+      -diff_base="$prof_dir/base-$(slug "$pkg")-cpu.prof" \
+      "$bin" "$prof_dir/pr-$(slug "$pkg")-cpu.prof" \
+      >"$prof_dir/$(slug "$pkg")-cpu-diff.txt" 2>&1 || true
+    go tool pprof -top -cum -nodecount=20 -sample_index=alloc_space \
+      -diff_base="$prof_dir/base-$(slug "$pkg")-mem.prof" \
+      "$bin" "$prof_dir/pr-$(slug "$pkg")-mem.prof" \
+      >"$prof_dir/$(slug "$pkg")-mem-diff.txt" 2>&1 || true
+    if command -v dot >/dev/null 2>&1; then
+      go tool pprof -svg \
+        -diff_base="$prof_dir/base-$(slug "$pkg")-cpu.prof" \
+        "$bin" "$prof_dir/pr-$(slug "$pkg")-cpu.prof" \
+        >"$prof_dir/$(slug "$pkg")-cpu-diff.svg" 2>/dev/null || true
+      go tool pprof -svg -sample_index=alloc_space \
+        -diff_base="$prof_dir/base-$(slug "$pkg")-mem.prof" \
+        "$bin" "$prof_dir/pr-$(slug "$pkg")-mem.prof" \
+        >"$prof_dir/$(slug "$pkg")-mem-diff.svg" 2>/dev/null || true
+    fi
+  done
+
+  {
+    echo
+    echo "### CPU/memory profile diffs (report-only, never gates)"
+    echo
+    echo "One $PROFILE_BENCHTIME run per side and package, cpu: 1. Full"
+    echo "profiles, pprof top, and diff_base text are in the profiles/"
+    echo "artifact directory (SVG diffs only when graphviz dot exists)."
+    echo "Allocation shares shift with benchmark mix and host load;"
+    echo "the allocs/op gate above carries the verdict."
+    echo
+    python3 - "$OUT_DIR" "${SELECTION[@]}" <<'PY' || true
+import os
+import re
+import sys
+
+out_dir = sys.argv[1]
+entries = sys.argv[2:]
+row = re.compile(
+    r"^\s*(-?[\d.]+)(B|kB|MB|GB|TB)\s+(-?[\d.]+)%\s+[\d.]+%\s+"
+    r"(-?[\d.]+)(B|kB|MB|GB|TB)\s+[\d.]+%\s+(\S.*)$"
+)
+
+
+def slug(pkg):
+    return pkg.replace("/", "_")
+
+
+def flat_alloc(path):
+    sites = {}
+    try:
+        with open(path) as fh:
+            for line in fh:
+                m = row.match(line)
+                if m:
+                    # Share of total alloc_space: absolute bytes scale
+                    # with iteration count, which differs per side.
+                    sites[m.group(6).strip()] = float(m.group(3))
+    except OSError:
+        pass
+    return sites
+
+
+base_size = pr_size = 0
+for entry in entries:
+    pkg = entry.split("|")[0]
+    for side in ("base", "pr"):
+        try:
+            size = os.path.getsize(os.path.join(out_dir, f"{side}-{slug(pkg)}.test"))
+        except OSError:
+            size = 0
+        if side == "base":
+            base_size += size
+        else:
+            pr_size += size
+delta = pr_size - base_size
+pct = (100.0 * delta / base_size) if base_size else 0.0
+print(f"Test binary size (selected packages): base {base_size} bytes, "
+      f"PR {pr_size} bytes, delta {delta:+d} bytes ({pct:+.2f}%).")
+print()
+print("Allocation-site delta (flat alloc_space share, top 10 by absolute delta):")
+print()
+print("| Package | Site | Base % | PR % | Delta pp |")
+print("|---|---|---:|---:|---:|")
+for entry in entries:
+    pkg = entry.split("|")[0]
+    base = flat_alloc(os.path.join(out_dir, "profiles", f"base-{slug(pkg)}-mem-top.txt"))
+    pr = flat_alloc(os.path.join(out_dir, "profiles", f"pr-{slug(pkg)}-mem-top.txt"))
+    deltas = sorted(
+        ((abs(pr.get(s, 0) - base.get(s, 0)), s) for s in set(base) | set(pr)),
+        reverse=True,
+    )[:10]
+    for _, site in deltas:
+        b, p = base.get(site, 0), pr.get(site, 0)
+        print(f"| {pkg} | {site} | {b:.2f} | {p:.2f} | {p - b:+.2f} |")
+PY
+  } >>"$OUT_DIR/summary.md" || true
+  return 0
+}
+
+if [ "$PROFILE" = 1 ]; then
+  cpu_mem_profile_pass || true
+fi
 
 cat "$OUT_DIR/summary.md"
 if [ "$gate_status" -ne 0 ]; then
