@@ -91,7 +91,7 @@ func ResolveTrustedCallerKeys(secretEnv, secretFile string) ([][]byte, error) {
 		}
 		raw = val
 	} else {
-		data, err := os.ReadFile(secretFile) //#nosec G304 -- secret file path comes from operator config
+		data, err := os.ReadFile(secretFile) //#nosec race04 -- secret file path comes from operator config
 		if err != nil {
 			return nil, fmt.Errorf("read trusted caller auth secret file %q: %w", secretFile, err)
 		}

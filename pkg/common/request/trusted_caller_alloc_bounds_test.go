@@ -27,7 +27,7 @@ import (
 // TestTrustedCallerVerifyAllocBounds pins exact allocs/op for constant-work
 // verify (256B body, 48B keys, profile "decode"). Allocs are deterministic,
 // so this gates in CI where sec/op cannot. Ceilings are measured values from
-// the 15.3 pack (keys=1 9, keys=2 14, keys=8 44, identical first/last/none);
+// the earlier measurement (keys=1 9, keys=2 14, keys=8 44, identical first/last/none);
 // lowering them requires a real alloc fix, raising them must be justified.
 // B/op identity (672/1152/4032) is asserted by the benchstat CI job parsing
 // BenchmarkTrustedCallerAuthVerify -benchmem output.

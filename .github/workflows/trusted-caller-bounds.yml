@@ -1,6 +1,6 @@
-name: Perf 15.3 Trusted Caller Bounds
+name: Trusted Caller Bounds
 
-# Unlocks the owed 15.3 gates (loader PASS, fuzz campaign, benchstat) on a
+# Unlocks the trusted-caller checks (loader PASS, fuzz campaign, benchstat) on a
 # quiet hosted runner instead of the contended local fleet. Allocs gate exact;
 # sec/op is reported only. Origin-only: never runs on upstream.
 
@@ -8,11 +8,11 @@ on:
   pull_request:
     paths:
       - 'pkg/common/request/caller_auth*.go'
-      - 'pkg/common/request/cat15_*.go'
+      - 'pkg/common/request/trusted_caller_*.go'
       - 'pkg/epp/config/loader/**'
       - 'apix/config/**'
-      - 'hack/perf153_census.sh'
-      - '.github/workflows/perf-153-trusted-caller.yml'
+      - 'hack/trusted_caller_census.sh'
+      - '.github/workflows/trusted-caller-bounds.yml'
   workflow_dispatch:
     inputs:
       fuzz_seconds:
@@ -134,7 +134,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Trusted-caller deployment census (in-repo)
         run: |
-          hack/perf153_census.sh | tee census.txt >> "$GITHUB_STEP_SUMMARY"
+          hack/trusted_caller_census.sh | tee census.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: perf-153-census

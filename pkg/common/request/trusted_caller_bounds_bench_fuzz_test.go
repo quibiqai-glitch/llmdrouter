@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//   http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -84,7 +84,7 @@ func BenchmarkTrustedCallerVerify(b *testing.B) {
 // profile, routing string, and verify-time offset. The proof is signed
 // once over the seed body/profile/routing; fuzzed inputs are the
 // presented values, so accept happens only on an exact replay inside
-// the skew window and both verifiers must agree either way.
+// the skew window and both reviewers must agree either way.
 func FuzzTrustedCallerVerifyDifferential(f *testing.F) {
 	f.Add([]byte(`{"model":"m"}`), "profile", "", 0, 0)
 	f.Add([]byte("different body"), "profile", "", 0, 0)
@@ -102,7 +102,7 @@ func FuzzTrustedCallerVerifyDifferential(f *testing.F) {
 	// after signing (header was signed with no routing) must reject.
 	f.Add([]byte(`{"model":"m"}`), "profile", "a=b", 0, 0)
 	// Header corruption, otherwise exact replay: empty, truncated, and
-	// version-prefix-stripped headers must reject in both verifiers.
+	// version-prefix-stripped headers must reject in both reviewers.
 	// The header was never mutated before wave7, so parse rejection was
 	// unpinned by fuzz and a shared parse bug would pass agreement.
 	f.Add([]byte(`{"model":"m"}`), "profile", "", 0, 1)
@@ -128,7 +128,7 @@ func FuzzTrustedCallerVerifyDifferential(f *testing.F) {
 		// valid header cannot be seeded): 0 valid, 1 empty,
 		// 2 truncated, 3 version prefix stripped. Modes 1-3 must
 		// reject outright, not merely agree: agreement alone cannot
-		// catch a parse bug shared by both verifiers.
+		// catch a parse bug shared by both reviewers.
 		mode := int(uint(hdrMode) % 4)
 		presented := header
 		switch mode {

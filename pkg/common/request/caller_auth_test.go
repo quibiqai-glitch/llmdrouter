@@ -342,10 +342,10 @@ func TestTrustedCallerAuth_KeyRotation(t *testing.T) {
 	oldSig := oldSigner.SignAt("prefill", now, body)
 	newSig := newSigner.SignAt("prefill", now, body)
 
-	// Dual verifier accepts signatures from both old and new signers.
+	// Dual reviewer accepts signatures from both old and new signers.
 	require.NoError(t, dualVerifier.VerifyAt(oldSig, "prefill", body, now))
 	require.NoError(t, dualVerifier.VerifyAt(newSig, "prefill", body, now))
-	// New signer uses the first key (newKey), so a new-only verifier accepts it and rejects oldSig.
+	// New signer uses the first key (newKey), so a new-only reviewer accepts it and rejects oldSig.
 	require.NoError(t, newOnlyVerifier.VerifyAt(newSig, "prefill", body, now))
 	require.ErrorIs(t, newOnlyVerifier.VerifyAt(oldSig, "prefill", body, now), ErrTrustedCallerAuthInvalid)
 }

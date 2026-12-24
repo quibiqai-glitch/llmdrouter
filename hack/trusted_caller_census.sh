@@ -5,14 +5,14 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#   http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# In-repo census for 15.3 trusted-caller bounds: who configures it, what skew
+# In-repo census for trusted-caller bounds: who configures it, what skew
 # values appear, and where keys are constructed. Prevalence in deployments is
 # NOT measurable here (opt-in, no telemetry); this bounds in-tree evidence only.
 set -euo pipefail
