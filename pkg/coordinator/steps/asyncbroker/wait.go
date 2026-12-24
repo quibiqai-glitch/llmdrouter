@@ -58,6 +58,17 @@ type asyncResultWaiter struct {
 	// channel waits on the done channel so its subscribe is ordered
 	// after the unsubscribe. Guarded by mu.
 	closing map[string]chan struct{}
+	// subscribing holds the in-flight first subscribe per channel.
+	// Joiners wait for it to settle instead of reporting success on a
+	// subscription that may still fail. Guarded by mu.
+	subscribing map[string]*subscribeCall
+}
+
+// subscribeCall is one in-flight first subscribe. err is written before
+// done is closed, so waiters may read it after done fires.
+type subscribeCall struct {
+	done chan struct{}
+	err  error
 }
 
 // asyncNotificationsEnabled reports whether the Redis server's keyspace
@@ -74,10 +85,11 @@ func asyncNotificationsEnabled(ctx context.Context, rdb *redis.Client) bool {
 
 func newAsyncResultWaiter(ctx context.Context, rdb *redis.Client, db int, logger logr.Logger) *asyncResultWaiter {
 	w := &asyncResultWaiter{
-		rdb:     rdb,
-		prefix:  fmt.Sprintf("__keyspace@%d__:", db),
-		waiters: make(map[string][]chan struct{}),
-		closing: make(map[string]chan struct{}),
+		rdb:         rdb,
+		prefix:      fmt.Sprintf("__keyspace@%d__:", db),
+		waiters:     make(map[string][]chan struct{}),
+		closing:     make(map[string]chan struct{}),
+		subscribing: make(map[string]*subscribeCall),
 	}
 	w.pubsub = rdb.Subscribe(ctx)
 	go w.receive(ctx, logger)
@@ -113,8 +125,12 @@ func (w *asyncResultWaiter) receive(ctx context.Context, logger logr.Logger) {
 // returns: a result that landed before the subscription is only found by
 // that check. If the channel's previous subscription is still being torn
 // down, register waits for that unsubscribe to finish before subscribing,
-// so the subscribe is ordered after it on the connection; context
-// cancellation during that wait returns an error and registers nothing.
+// so the subscribe is ordered after it on the connection. A register that
+// joins while the first subscribe is still in flight waits for that
+// subscribe to settle: on failure every waiter on the channel gets the
+// error and none stays registered without a subscription. Context
+// cancellation during either wait returns an error and registers nothing.
+// Both waits happen outside w.mu, so other channels are not stalled.
 func (w *asyncResultWaiter) register(ctx context.Context, key string) (<-chan struct{}, func(), error) {
 	channel := w.prefix + key
 	wake := make(chan struct{}, 1)
@@ -129,20 +145,68 @@ func (w *asyncResultWaiter) register(ctx context.Context, key string) (<-chan st
 				return nil, nil, ctx.Err()
 			}
 		}
+		if call, ok := w.subscribing[channel]; ok {
+			w.mu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			if call.err != nil {
+				return nil, nil, call.err
+			}
+			continue
+		}
 		first := len(w.waiters[channel]) == 0
 		w.waiters[channel] = append(w.waiters[channel], wake)
-		w.mu.Unlock()
-		if first {
-			if err := w.pubsub.Subscribe(ctx, channel); err != nil {
-				w.mu.Lock()
-				_, _ = w.removeWaiter(channel, wake)
-				w.mu.Unlock()
-				return nil, nil, err
-			}
+		if !first {
+			w.mu.Unlock()
+			break
 		}
-		cleanup := func() { w.unsubscribe(channel, wake) }
-		return wake, cleanup, nil
+		if w.subscribing == nil {
+			w.subscribing = make(map[string]*subscribeCall)
+		}
+		call := &subscribeCall{done: make(chan struct{})}
+		w.subscribing[channel] = call
+		w.mu.Unlock()
+		if err := w.subscribeFirst(ctx, channel, wake, call); err != nil {
+			return nil, nil, err
+		}
+		break
 	}
+	cleanup := func() { w.unsubscribe(channel, wake) }
+	return wake, cleanup, nil
+}
+
+// subscribeFirst runs the first subscribe for a channel and settles call
+// for any joiners waiting on it. On error or panic the first waiter is
+// removed, so no waiter remains registered without a subscription; a
+// panic still propagates to the register caller after joiners are
+// released with an error.
+func (w *asyncResultWaiter) subscribeFirst(ctx context.Context, channel string, wake chan struct{}, call *subscribeCall) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("subscribe panic: %v", p)
+			w.settleSubscribe(channel, wake, call, err)
+			panic(p)
+		}
+	}()
+	err = w.pubsub.Subscribe(ctx, channel)
+	w.settleSubscribe(channel, wake, call, err)
+	return err
+}
+
+func (w *asyncResultWaiter) settleSubscribe(channel string, wake chan struct{}, call *subscribeCall, err error) {
+	w.mu.Lock()
+	call.err = err
+	if w.subscribing[channel] == call {
+		delete(w.subscribing, channel)
+	}
+	if err != nil {
+		_, _ = w.removeWaiter(channel, wake)
+	}
+	close(call.done)
+	w.mu.Unlock()
 }
 
 // unsubscribe drops wake and, when it was the last waiter, tears down the

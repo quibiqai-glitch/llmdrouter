@@ -45,6 +45,9 @@ type fakePubSub struct {
 	unsubDelay   map[string]time.Duration
 	unsubErr     error
 	unsubPanic   bool
+	subEntered   chan string
+	subBlock     chan struct{}
+	subErr       error
 	closeOnce    sync.Once
 }
 
@@ -53,16 +56,27 @@ func newFakePubSub() *fakePubSub {
 		msgs:         make(chan *redis.Message, 16),
 		unsubEntered: make(chan string, 8192),
 		unsubDelay:   make(map[string]time.Duration),
+		subEntered:   make(chan string, 8192),
 	}
 }
 
-func (f *fakePubSub) Subscribe(_ context.Context, channels ...string) error {
+func (f *fakePubSub) Subscribe(ctx context.Context, channels ...string) error {
+	for _, ch := range channels {
+		f.subEntered <- ch
+	}
+	if f.subBlock != nil {
+		select {
+		case <-f.subBlock:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, ch := range channels {
 		f.log = append(f.log, "subscribe:"+ch)
 	}
-	return nil
+	return f.subErr
 }
 
 func (f *fakePubSub) Unsubscribe(ctx context.Context, channels ...string) error {
@@ -479,6 +493,95 @@ func TestCleanupPanicClearsTombstone(t *testing.T) {
 	assert.Zero(t, closing, "unsubscribe panic left a closing entry behind")
 }
 
+// A waiter that joins while the first subscribe is still in flight must
+// not be told it is subscribed before that subscribe succeeds. If the
+// subscribe fails, every waiter on the channel gets the error and none
+// stays registered without a subscription behind it.
+func TestRegisterJoinerDuringFailedSubscribeNotStranded(t *testing.T) {
+	errSubscribe := errors.New("subscribe failed")
+	fake := newFakePubSub()
+	fake.subBlock = make(chan struct{})
+	fake.subErr = errSubscribe
+	w, _ := newFakeWaiter(t, fake)
+	ctx := t.Context()
+
+	first := registerAsync(ctx, w, "k1")
+	entered, ok := recvWithin(fake.subEntered, 2*time.Second)
+	require.True(t, ok, "first subscribe never entered")
+	require.Equal(t, w.prefix+"k1", entered)
+
+	joiner := registerAsync(ctx, w, "k1")
+	joinerRes, returned := recvWithin(joiner, 100*time.Millisecond)
+
+	close(fake.subBlock)
+	firstRes := <-first
+	if !returned {
+		var done bool
+		joinerRes, done = recvWithin(joiner, 2*time.Second)
+		require.True(t, done, "joiner never returned after subscribe failure")
+	}
+	require.False(t, returned, "joiner returned before the in-flight subscribe settled")
+	require.ErrorIs(t, firstRes.err, errSubscribe)
+	require.ErrorIs(t, joinerRes.err, errSubscribe)
+	w.mu.Lock()
+	waiters := len(w.waiters[w.prefix+"k1"])
+	w.mu.Unlock()
+	assert.Zero(t, waiters, "failed subscribe left stranded waiters behind")
+
+	fake.subBlock = nil
+	fake.subErr = nil
+	wake, cleanup, err := w.register(ctx, "k1")
+	require.NoError(t, err)
+	defer cleanup()
+	fake.deliver(w.prefix + "k1")
+	_, woke := recvWithin(wake, 100*time.Millisecond)
+	require.True(t, woke, "waiter after failed subscribe did not receive its wake")
+}
+
+func TestRegisterJoinerWaitsForSubscribeAndCancel(t *testing.T) {
+	fake := newFakePubSub()
+	fake.subBlock = make(chan struct{})
+	w, _ := newFakeWaiter(t, fake)
+	ctx := t.Context()
+
+	first := registerAsync(ctx, w, "k1")
+	_, ok := recvWithin(fake.subEntered, 2*time.Second)
+	require.True(t, ok, "first subscribe never entered")
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancelled := registerAsync(cancelCtx, w, "k1")
+	cancel()
+	cancelRes, done := recvWithin(cancelled, 2*time.Second)
+	require.True(t, done, "cancelled joiner never returned")
+	require.ErrorIs(t, cancelRes.err, context.Canceled)
+
+	joiner := registerAsync(ctx, w, "k1")
+	joinerRes, returned := recvWithin(joiner, 100*time.Millisecond)
+	close(fake.subBlock)
+	firstRes := <-first
+	if !returned {
+		var settled bool
+		joinerRes, settled = recvWithin(joiner, 2*time.Second)
+		require.True(t, settled, "joiner never returned after subscribe success")
+	}
+	require.False(t, returned, "joiner returned before the in-flight subscribe settled")
+	require.NoError(t, firstRes.err)
+	require.NoError(t, joinerRes.err)
+	defer firstRes.cleanup()
+	defer joinerRes.cleanup()
+	w.mu.Lock()
+	waiters := len(w.waiters[w.prefix+"k1"])
+	w.mu.Unlock()
+	assert.Equal(t, 2, waiters, "cancelled joiner must not stay registered")
+	subs := 0
+	for _, call := range fake.calls() {
+		if call == "subscribe:"+w.prefix+"k1" {
+			subs++
+		}
+	}
+	assert.Equal(t, 1, subs, "joiners must share the first subscribe, calls: %v", fake.calls())
+}
+
 // BenchmarkRegisterDuringSlowUnsubscribe measures other-channel register
 // latency while one channel's unsubscribe is artificially delayed. This
 // is the fake-limiter regime only: no Redis round trip and no blackhole.
@@ -546,6 +649,12 @@ func BenchmarkRegisterDuringSlowUnsubscribe(b *testing.B) {
 					p99 := samples[min(len(samples)-1, (len(samples)*99+99)/100-1)]
 					b.ReportMetric(float64(p50.Microseconds())/1000, "p50-ms")
 					b.ReportMetric(float64(p99.Microseconds())/1000, "p99-ms")
+					// Stall bar: with a 100ms unsubscribe in flight, register
+					// p99 must stay under that delay. This makes the leaf
+					// bench fail wherever the shared bench gate runs it.
+					if delay == 100*time.Millisecond && p99 >= 100*time.Millisecond {
+						b.Fatalf("register p99 %v reached the 100ms stall bar during a 100ms unsubscribe", p99)
+					}
 				}
 			})
 		}
@@ -620,6 +729,12 @@ func BenchmarkRegisterJoinExistingDuringSlowUnsubscribe(b *testing.B) {
 					p99 := samples[min(len(samples)-1, (len(samples)*99+99)/100-1)]
 					b.ReportMetric(float64(p50.Microseconds())/1000, "p50-ms")
 					b.ReportMetric(float64(p99.Microseconds())/1000, "p99-ms")
+					// Stall bar: with a 100ms unsubscribe in flight, register
+					// p99 must stay under that delay. This makes the leaf
+					// bench fail wherever the shared bench gate runs it.
+					if delay == 100*time.Millisecond && p99 >= 100*time.Millisecond {
+						b.Fatalf("register p99 %v reached the 100ms stall bar during a 100ms unsubscribe", p99)
+					}
 				}
 			})
 		}
