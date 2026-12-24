@@ -565,3 +565,38 @@ func TestNewTrustedCallerAuth_Bounds(t *testing.T) {
 	body := []byte(`{"model":"m"}`)
 	require.NoError(t, auth.Verify(signer.Sign("profile", body), "profile", body))
 }
+
+// Verify must do the same work whichever rotation key matches, including
+// none: allocation count is the deterministic proxy (timing is not).
+// Before this change, keys=8 measured 14 allocs/op for a first-key match
+// and 98 for last/no match with the benchmark below; now all three must
+// be identical. Exact command:
+//
+//	go test -run '^$' -bench BenchmarkTrustedCallerAuthVerify -benchmem -count=10 ./pkg/common/request/
+func TestTrustedCallerVerifyConstantWorkAllocs(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	body := bytes.Repeat([]byte("x"), 256)
+	keys := make([][]byte, 8)
+	for i := range keys {
+		keys[i] = bytes.Repeat([]byte{byte('a' + i)}, 48)
+	}
+	auth, err := NewTrustedCallerAuth(keys, 0)
+	require.NoError(t, err)
+	allocs := map[string]float64{}
+	for name, signKey := range map[string][]byte{
+		"first": keys[0],
+		"last":  keys[7],
+		"none":  bytes.Repeat([]byte("z"), 48),
+	} {
+		signer, err := NewTrustedCallerAuth([][]byte{signKey}, 0)
+		require.NoError(t, err)
+		header := signer.SignAt("decode", now, body)
+		allocs[name] = testing.AllocsPerRun(20, func() {
+			benchSink = auth.VerifyAt(header, "decode", body, now)
+		})
+		t.Logf("keys=8 match=%s allocs/op=%v", name, allocs[name])
+	}
+	require.Equal(t, allocs["first"], allocs["last"], "first vs last key allocation count differs: early exit leaks rotation slot")
+	require.Equal(t, allocs["first"], allocs["none"], "match vs no-match allocation count differs")
+	require.LessOrEqual(t, allocs["first"], 44.0, "keys=8 allocation ceiling")
+}
