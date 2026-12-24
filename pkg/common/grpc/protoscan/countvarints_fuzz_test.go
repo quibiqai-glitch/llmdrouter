@@ -16,13 +16,13 @@ limitations under the License.
 
 package protoscan
 
-// P6-07 fuzz harness (wave13, 2026-12-24). Harness only, never in
+// CountVarints fuzz harness. Harness only, never in
 // patch.diff. COMPILE-UNVERIFIED: no Go toolchain on the wave13 host;
 // first CCI run must compile+vet this file before any fuzz claim.
 // Depends on countVarintsRefP607 from countvarints_oracle_test.go
 // (same package/dir); copy both harness files together.
 // Run: go test -run '^$' -fuzz FuzzCountVarintsP607 -fuzztime=10m \
-//   ./pkg/common/grpc/protoscan/
+// ./pkg/common/grpc/protoscan/
 // Any mismatch fires K1. Fuzz complements oracle v2 + 6/6 mutants.
 
 import "testing"

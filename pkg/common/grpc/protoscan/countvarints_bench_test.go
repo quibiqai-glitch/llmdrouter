@@ -16,7 +16,7 @@ limitations under the License.
 
 package protoscan
 
-// P6-07 bench v2 (2026-12-24). Primary BenchmarkCountVarints leaves are
+// CountVarints benchmarks. Primary BenchmarkCountVarints leaves are
 // unchanged (16 regimes, same names) so benchstat shape matches CI v1
 // v2 fixes the per-iteration global sink store
 // (local accumulate, one store), asserts the expected count before

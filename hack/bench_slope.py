@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 The llm-d Authors.
 # Licensed under the Apache License, Version 2.0.
-"""Scaling-slope check for size-matrix benchmarks (P6-07 CountVarints).
+"""Scaling-slope check for size-matrix benchmarks (CountVarints).
 
 Parses `go test -bench` output lines like
   BenchmarkCountVarints/size=8192/width=3-2  1000000  522.8 ns/op  0 B/op  0 allocs/op

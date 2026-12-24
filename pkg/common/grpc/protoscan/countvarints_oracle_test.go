@@ -16,7 +16,7 @@ limitations under the License.
 
 package protoscan
 
-// P6-07 oracle v2 (2026-12-24): superset of the CI v1 harness. CI build #1
+// CountVarints oracle tests.
 // ran v1 (sha256 caab8b3c...); v2 adds spec cases, per-lane exhaustive
 // bytes, unaligned offsets, every truncation prefix, and large lengths.
 // Same test name so README commands are unchanged. Rerun owed on pin+patch.
