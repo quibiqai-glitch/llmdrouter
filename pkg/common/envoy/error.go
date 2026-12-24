@@ -18,6 +18,7 @@ package envoy
 
 import (
 	"errors"
+	"strings"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -34,15 +35,11 @@ import (
 // requestID appended to the message. If the error code is not recognized, it
 // returns a gRPC error instead of an ImmediateResponse.
 func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*extProcPb.ProcessingResponse, error) {
-	// The headers are serialized below and not kept, so the error is formatted
-	// without them and FormatError does not copy the map.
-	var headers map[string]string
-	toFormat := err
-	if e, ok := err.(errcommon.Error); ok {
-		headers, e.Headers = e.Headers, nil
-		toFormat = e
-	}
-	formatted, formatErr := errcommon.FormatError(toFormat, apiType, requestID)
+	// FormatError decides which headers may reach the client (sanitized codes
+	// keep none, invalid or oversized headers are dropped). Its Headers are
+	// the only source here: re-reading them from the error would re-attach
+	// exactly what sanitization stripped.
+	formatted, formatErr := errcommon.FormatError(err, apiType, requestID)
 	if errors.Is(formatErr, errcommon.ErrNoHTTPStatus) {
 		return nil, status.Errorf(status.Code(err), "failed to handle request: %v", err)
 	}
@@ -53,7 +50,14 @@ func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*
 	contentType := &configPb.HeaderValueOption{
 		Header: &configPb.HeaderValue{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.ContentTypeJSON)},
 	}
-	setHeaders := append([]*configPb.HeaderValueOption{contentType}, GenerateHeadersMutation(headers)...)
+	// The body is always JSON, so an error header cannot restate the content
+	// type under any casing; Envoy would see it twice.
+	for key := range formatted.Headers {
+		if strings.EqualFold(key, reqcommon.HeaderContentType) {
+			delete(formatted.Headers, key)
+		}
+	}
+	setHeaders := append([]*configPb.HeaderValueOption{contentType}, GenerateHeadersMutation(formatted.Headers)...)
 
 	// Envoy applies the gRPC status only to a gRPC request.
 	var grpcStatus *extProcPb.GrpcStatus

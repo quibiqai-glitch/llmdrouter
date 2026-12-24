@@ -24,7 +24,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 
@@ -128,6 +130,9 @@ var httpCodes = map[string]int{
 	ResourceExhausted:  http.StatusTooManyRequests,
 	Internal:           http.StatusInternalServerError,
 	ServiceUnavailable: http.StatusServiceUnavailable,
+
+	ModelServerError:       http.StatusBadGateway,
+	ModelServerClientError: http.StatusBadRequest,
 }
 
 // grpcCodes maps a canonical code to the gRPC status of the answer to a gRPC
@@ -146,6 +151,9 @@ var grpcCodes = map[string]codes.Code{
 	ResourceExhausted:  codes.ResourceExhausted,
 	Internal:           codes.Internal,
 	ServiceUnavailable: codes.Unavailable,
+
+	ModelServerError:       codes.Unavailable,
+	ModelServerClientError: codes.InvalidArgument,
 }
 
 // errorBody serializes the error in the envelope of the API the request was sent to.
@@ -183,6 +191,10 @@ type Response struct {
 // FormatError maps an error to its HTTP status, gRPC status, headers and a JSON
 // body in the error envelope of apiType, with requestID appended to the
 // message. It returns ErrNoHTTPStatus if the error code is not recognized.
+// ModelServerError and ModelServerClientError keep their status but not their
+// message or headers: neither states a client answer of ours, so its text is
+// upstream detail. Every other code keeps its message, so its constructors
+// must not put secrets in Msg.
 func FormatError(err error, apiType reqcommon.APIType, requestID string) (Response, error) {
 	httpCode, ok := httpCodes[CanonicalCode(err)]
 	if !ok {
@@ -190,6 +202,12 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 	}
 
 	e, _ := err.(Error)
+	switch e.Code {
+	case ModelServerError:
+		e.Msg, e.Headers = "model server error", nil
+	case ModelServerClientError:
+		e.Msg, e.Headers = "model server client error", nil
+	}
 	e.Msg = reqcommon.WithRequestID(e.Msg, requestID)
 	body, encodeErr := errorBody(apiType, e, httpCode)
 	if encodeErr != nil {
@@ -199,7 +217,86 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 	return Response{
 		StatusCode: httpCode,
 		GRPCCode:   grpcCodes[e.Code],
-		Headers:    maps.Clone(e.Headers),
+		Headers:    validHeaders(e.Headers),
 		Body:       body,
 	}, nil
+}
+
+// Bounds on error headers (known set: retry-after, dropped reason), keeping
+// the reply too small for Envoy to reject for size and fail open under
+// failure_mode_allow. Oversized headers are dropped whole, never truncated.
+const (
+	maxErrorHeaders          = 16
+	maxErrorHeaderBytes      = 8192
+	maxErrorHeaderKeyBytes   = 128
+	maxErrorHeaderValueBytes = 2048
+)
+
+// validHeaders copies headers within the bounds above, dropping any Envoy or
+// net/http cannot serialize (empty or non-token key, control character in the
+// value). Contract headers go first, then sorted order, so a flood cannot
+// push retry-after past the caps; over-cap headers are skipped and smaller
+// later ones may fit. Case variants collapse to the first valid one.
+func validHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return maps.Clone(headers)
+	}
+	keys := slices.Sorted(maps.Keys(headers))
+	slices.SortStableFunc(keys, func(a, b string) int {
+		return headerPriority(a) - headerPriority(b)
+	})
+	out := make(map[string]string, min(len(headers), maxErrorHeaders))
+	seen := make(map[string]struct{}, min(len(headers), maxErrorHeaders))
+	total := 0
+	for _, key := range keys {
+		if len(out) == maxErrorHeaders {
+			break
+		}
+		value, lower := headers[key], strings.ToLower(key)
+		if _, dup := seen[lower]; dup || len(key) > maxErrorHeaderKeyBytes ||
+			len(value) > maxErrorHeaderValueBytes ||
+			total+len(key)+len(value) > maxErrorHeaderBytes {
+			continue
+		}
+		if validHeaderKey(key) && validHeaderValue(value) {
+			seen[lower] = struct{}{}
+			out[key] = value
+			total += len(key) + len(value)
+		}
+	}
+	return out
+}
+
+func headerPriority(key string) int {
+	switch strings.ToLower(key) {
+	case RetryAfterHeaderKey, RequestDroppedReasonHeaderKey:
+		return 0
+	default:
+		return 1
+	}
+}
+
+func validHeaderKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
