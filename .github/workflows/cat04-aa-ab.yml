@@ -10,6 +10,12 @@ name: Cat04 A/A + A/B Quotability
 # not production p99.
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/cat04-aa-ab.yml'
+      - 'hack/bench_quotability.py'
+      - 'hack/cat04*'
+      - 'pkg/kvcache/kvblock/**'
   workflow_dispatch:
     inputs:
       old_ref:
@@ -43,19 +49,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.ref }}
           path: harness
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.old_ref }}
+          ref: ${{ inputs.old_ref || 'main' }}
           path: old
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.new_ref }}
+          ref: ${{ inputs.new_ref || github.head_ref }}
           path: new
 
       - uses: actions/setup-go@v7
@@ -66,8 +72,8 @@ jobs:
       - name: Record metadata
         run: |
           {
-            echo "old_ref=${{ inputs.old_ref }} new_ref=${{ inputs.new_ref }}"
-            echo "rounds=${{ inputs.rounds }} benchtime=${{ inputs.benchtime }}"
+            echo "old_ref=${{ inputs.old_ref || 'main' }} new_ref=${{ inputs.new_ref || github.head_ref }}"
+            echo "rounds=${{ inputs.rounds || '20' }} benchtime=${{ inputs.benchtime || '200x' }}"
             git -C old rev-parse HEAD
             git -C new rev-parse HEAD
             git -C harness rev-parse HEAD
@@ -86,8 +92,8 @@ jobs:
 
       - name: Interleaved A/A + A/B rounds
         env:
-          ROUNDS: ${{ inputs.rounds }}
-          BENCHTIME: ${{ inputs.benchtime }}
+          ROUNDS: ${{ inputs.rounds || '20' }}
+          BENCHTIME: ${{ inputs.benchtime || '200x' }}
         run: |
           harness/hack/cat04-aa-ab.sh ./old-kvblock.test ./new-kvblock.test aa-ab-out
 
