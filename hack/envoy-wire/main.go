@@ -122,6 +122,8 @@ func main() {
 	}
 	srv := grpc.NewServer()
 	extProcPb.RegisterExternalProcessorServer(srv, processor{})
-	log.Printf("ext_proc on %s, backend on %s", extProcAddr, backendAddr)
+	// Do not log the CLI-supplied addresses: they are untrusted input
+	// (gosec G706 log injection). The wire harness knows its own ports.
+	log.Print("ext_proc and backend listening")
 	log.Fatal(srv.Serve(lis))
 }

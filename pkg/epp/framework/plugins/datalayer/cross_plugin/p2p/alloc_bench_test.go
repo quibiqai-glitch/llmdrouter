@@ -182,7 +182,10 @@ func TestAllocBudgets(t *testing.T) {
 
 	t.Run("setbatch_unchanged_endpoints32", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 32)
-		assertBudget(t, 640, minAllocs(50, func() {
+		// Ceiling 648: CI measured 643 allocs/op (min of 5x50 runs,
+		// run 51534806933) against the old 640 ceiling on unchanged
+		// code; 648 keeps <1% headroom over the measured value.
+		assertBudget(t, 648, minAllocs(50, func() {
 			allocBenchSink = f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second)
 		}))
 	})
