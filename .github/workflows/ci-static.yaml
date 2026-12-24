@@ -1,0 +1,87 @@
+name: CI Static
+
+# Static checks for workflow and hack/ script changes. Origin-only and
+# read-only: this workflow must never run on the upstream official
+# repository. All tools are version-pinned; bump pins deliberately.
+
+on:
+  pull_request:
+    paths:
+      - '.github/**'
+      - 'hack/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-static-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install pinned static tools
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          python3 -m pip install --quiet ruff==0.17.8 zizmor==1.33.1
+          curl -fsSL -o /tmp/shellcheck.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz
+          echo "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  /tmp/shellcheck.tar.xz" \
+            | sha256sum --check -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          echo "/tmp/shellcheck-v0.10.0" >> "$GITHUB_PATH"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # Inherited workflows carry style/info shellcheck notes only
+      # (SC2129 x7, SC2016 x3, SC2086 x1 at baseline); ignore those three
+      # codes so warning-or-worse findings still fail. Remove an ignore
+      # when its baseline is fixed.
+      - name: actionlint
+        run: |
+          actionlint \
+            -ignore 'SC2129' \
+            -ignore 'SC2016' \
+            -ignore 'SC2086'
+
+      # Scoped to the origin-owned workflows: inherited upstream
+      # workflows are not yet zizmor-triaged (unpinned uses throughout)
+      # and would block every PR. Widen scope as they are pinned.
+      - name: zizmor
+        run: |
+          zizmor --min-severity=medium \
+            .github/workflows/pr-bench-gate.yml \
+            .github/workflows/ci-static.yaml
+
+      # Changed shell scripts only: inherited hack/verify-helm.sh and
+      # hack/verify-manifests.sh carry 7 baseline warnings. Widen to
+      # hack/*.sh once those are fixed.
+      - name: shellcheck changed scripts
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base="${BASE_SHA:-HEAD~1}"
+          mapfile -t scripts < <(git diff --name-only --diff-filter=ACM \
+            "$base"...HEAD -- '*.sh')
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "no changed shell scripts"
+            exit 0
+          fi
+          printf 'checking %s\n' "${scripts[@]}"
+          shellcheck --severity=warning "${scripts[@]}"
+
+      - name: ruff
+        run: ruff check hack/*.py

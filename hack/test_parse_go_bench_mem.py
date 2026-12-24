@@ -16,13 +16,12 @@
 
 import json
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import parse_go_bench_mem as parser
-
 
 SAMPLE_OUTPUT = """goos: linux
 goarch: amd64

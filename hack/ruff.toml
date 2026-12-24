@@ -1,0 +1,7 @@
+# Baseline for inherited findings in render_playbook.py (95 at adoption:
+# UP006 x73, UP045 x13, UP035 x3, UP017 x2, SIM102 x2, TRY004 x2).
+# The file predates ruff in CI; modernizing its annotations is a
+# separate mechanical change. Every other hack/*.py file and rule
+# stays enforced. Remove entries as the baseline is fixed.
+[lint.per-file-ignores]
+"render_playbook.py" = ["UP006", "UP045", "UP035", "UP017", "SIM102", "TRY004"]
