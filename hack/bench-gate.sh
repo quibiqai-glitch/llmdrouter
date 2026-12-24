@@ -238,6 +238,20 @@ fi
   echo
 } >"$OUT_DIR/summary.md"
 
+# BenchmarkPoolDispatchReset is in SELECTION but absent from the base
+# branch, so it is one-sided until it lands there. Exempt exactly that
+# sub-case on every entry path (pull_request and workflow_dispatch both
+# run this script); the changed-package step's whole-package pkg/kvevents
+# exemption is replaced so other one-sided kvevents benchmarks still
+# fail. Remove this block once the benchmark exists on the base branch.
+allow_missing=""
+IFS=',' read -ra allow_entries <<<"${BENCH_GATE_ALLOW_MISSING:-}"
+for entry in "${allow_entries[@]}"; do
+  [ -n "$entry" ] && [ "$entry" != "pkg/kvevents" ] || continue
+  allow_missing="${allow_missing:+$allow_missing,}$entry"
+done
+export BENCH_GATE_ALLOW_MISSING="${allow_missing:+$allow_missing,}pkg/kvevents BenchmarkPoolDispatchReset/shards=4/endpoints=64\$"
+
 set +e
 python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
   "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" \

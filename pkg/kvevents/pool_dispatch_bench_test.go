@@ -80,10 +80,12 @@ func newDispatchPool(b *testing.B, shards int) (*Pool, *countingConsumer, contex
 	return pool, consumer, cancel
 }
 
-// BenchmarkPoolDispatchReset measures end-to-end dispatch of reset messages:
-// AddTask, FNV shard selection, queue add/get, worker loop, depth gauge, and
-// consumer reset. It compiles unchanged against a channel-backed pool, so a
-// base/PR interleaved run compares the same workload on both queue designs.
+// BenchmarkPoolDispatchReset measures dispatch of reset messages: AddTask,
+// FNV shard selection, queue add/get, worker loop, depth gauge, and consumer
+// reset. Reset messages skip decode and index writes, so this prices the
+// dispatch and queue path, not full event processing. The workload uses only
+// AddTask and the consumer interface, so an interleaved run can compare queue
+// designs that keep those signatures.
 // endpoints=1 is the hot-shard skew case; endpoints=64 spreads across shards.
 func BenchmarkPoolDispatchReset(b *testing.B) {
 	for _, tc := range []struct {
