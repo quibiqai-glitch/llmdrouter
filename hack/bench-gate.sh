@@ -114,6 +114,11 @@ for round in $(seq 1 "$ROUNDS"); do
 done
 KEPT_ROUNDS=$((ROUNDS - WARMUP_ROUNDS))
 
+CPU_MODEL=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)
+[ -n "$CPU_MODEL" ] || CPU_MODEL=$(uname -m)
+GO_VERSION=$(go version 2>/dev/null || echo unknown)
+EFFECTIVE_GOMAXPROCS=${GOMAXPROCS:-$(nproc 2>/dev/null || echo unknown)}
+
 {
   echo "## Interleaved benchmark gate"
   echo
@@ -123,6 +128,8 @@ KEPT_ROUNDS=$((ROUNDS - WARMUP_ROUNDS))
   cpu_model=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//' || true)
   echo "CPU: ${cpu_model:-unknown} ($(nproc 2>/dev/null || echo '?') cores, $(uname -m))"
   echo
+  echo "Runner: CPU \`$CPU_MODEL\`, \`$GO_VERSION\`, GOMAXPROCS=$EFFECTIVE_GOMAXPROCS"
+  echo
   if command -v benchstat >/dev/null 2>&1; then
     echo '```text'
     benchstat "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" || true
@@ -131,7 +138,6 @@ KEPT_ROUNDS=$((ROUNDS - WARMUP_ROUNDS))
   fi
   echo "### Allocation gate (median allocs/op must not increase)"
   echo
-  echo '```text'
 } >"$OUT_DIR/summary.md"
 
 set +e
@@ -140,7 +146,6 @@ python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
 set -e
-echo '```' >>"$OUT_DIR/summary.md"
 
 if [ "$ESCAPE" = 1 ]; then
   pkgs=()

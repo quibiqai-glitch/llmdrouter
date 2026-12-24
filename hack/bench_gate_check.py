@@ -32,6 +32,11 @@ Each side needs at least --min-samples samples per benchmark (default
 one-sided result is a broken measurement, not a pass. Intentionally
 added or removed benchmarks are exempted with --allow-missing REGEX
 (repeatable, matched against "<pkg> <benchmark>").
+
+Each benchmark also gets a verdict label for the summary. Timing is
+only labelled Measured when the coefficient of variation (CV) of ns/op
+is at most 10% on both sides; above that the ns/op delta is suppressed
+and the label is No-verdict (~). An allocs/op regression overrides both.
 """
 
 import argparse
@@ -44,6 +49,11 @@ from collections import defaultdict
 BENCH_LINE_RE = re.compile(r"^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+(.+)$")
 METRIC_RE = re.compile(r"([\d.]+)\s+(ns/op|B/op|allocs/op)\b")
 DEFAULT_MIN_SAMPLES = 8
+CV_LIMIT_PCT = 10.0
+
+VERDICT_MEASURED = "Measured"
+VERDICT_NO_VERDICT = "No-verdict (~)"
+VERDICT_ALLOC_REGRESSION = "Alloc-regression"
 
 
 def parse_bench(text):
@@ -144,6 +154,85 @@ def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES, allow_missing=(
     return failures, warnings, rows, missing
 
 
+def cv_pct(values):
+    """Coefficient of variation of values, in percent (0 for <2 samples)."""
+    if len(values) < 2:
+        return 0.0
+    mean = statistics.fmean(values)
+    if mean == 0:
+        return 0.0
+    return statistics.pstdev(values) / mean * 100.0
+
+
+def verdicts(base_text, pr_text):
+    """Return per-benchmark verdict dicts with ns/op CV and label.
+
+    The ns/op delta percent is None when suppressed (CV above the limit
+    on either side); allocs/op medians are always reported.
+    """
+    base = parse_bench(base_text)
+    pr = parse_bench(pr_text)
+    result = []
+    for key in sorted(set(base) & set(pr)):
+        pkg, name = key
+        base_ns = base[key].get("ns/op", [])
+        pr_ns = pr[key].get("ns/op", [])
+        base_cv = cv_pct(base_ns)
+        pr_cv = cv_pct(pr_ns)
+        base_alloc = base[key].get("allocs/op", [])
+        pr_alloc = pr[key].get("allocs/op", [])
+        base_alloc_med = statistics.median(base_alloc) if base_alloc else None
+        pr_alloc_med = statistics.median(pr_alloc) if pr_alloc else None
+        alloc_regressed = (
+            base_alloc_med is not None and pr_alloc_med is not None
+            and pr_alloc_med - base_alloc_med > 0.5
+            and pr_alloc_med - base_alloc_med > 0.01 * base_alloc_med
+        )
+        noisy = max(base_cv, pr_cv) > CV_LIMIT_PCT
+        if alloc_regressed:
+            label = VERDICT_ALLOC_REGRESSION
+        elif noisy or not base_ns or not pr_ns:
+            label = VERDICT_NO_VERDICT
+        else:
+            label = VERDICT_MEASURED
+        ns_delta_pct = None
+        if not noisy and base_ns and pr_ns:
+            base_med = statistics.median(base_ns)
+            if base_med:
+                ns_delta_pct = (statistics.median(pr_ns) - base_med) / base_med * 100.0
+        result.append({
+            "pkg": pkg, "name": name, "label": label,
+            "base_cv_pct": base_cv, "pr_cv_pct": pr_cv,
+            "ns_delta_pct": ns_delta_pct,
+            "base_allocs": base_alloc_med, "pr_allocs": pr_alloc_med,
+            "n": (len(base_ns), len(pr_ns)),
+        })
+    return result
+
+
+def verdict_table(rows):
+    """Render verdict dicts as a Markdown table for summary.md."""
+    lines = [
+        "| Benchmark | Verdict | ns/op delta | CV base/PR | allocs/op base -> PR | n |",
+        "|---|---|---|---|---|---|",
+    ]
+    for row in rows:
+        if row["ns_delta_pct"] is None:
+            delta = "~ suppressed"
+        else:
+            delta = f"{row['ns_delta_pct']:+.1f}%"
+        if row["base_allocs"] is None or row["pr_allocs"] is None:
+            allocs = "n/a"
+        else:
+            allocs = f"{row['base_allocs']:g} -> {row['pr_allocs']:g}"
+        lines.append(
+            f"| `{row['name']}` | {row['label']} | {delta} | "
+            f"{row['base_cv_pct']:.1f}% / {row['pr_cv_pct']:.1f}% | {allocs} | "
+            f"{row['n'][0]}/{row['n'][1]} |"
+        )
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="base benchmark output file")
@@ -183,6 +272,11 @@ def main():
         )
     for warning in warnings:
         print(f"warning: {warning}")
+    print()
+    print(f"Verdicts (ns/op delta suppressed when CV > {CV_LIMIT_PCT:g}% "
+          "on either side; ns/op never fails the gate):")
+    print()
+    print(verdict_table(verdicts(base_text, pr_text)))
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}", file=sys.stderr)

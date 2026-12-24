@@ -12,6 +12,7 @@ on:
       - 'go.sum'
       - 'hack/bench-gate.sh'
       - 'hack/bench_gate_check.py'
+      - 'hack/select_bench_packages.py'
       - '.github/workflows/pr-bench-gate.yml'
   workflow_dispatch:
     inputs:
@@ -47,6 +48,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
           path: pr
+          fetch-depth: 0
 
       - uses: actions/checkout@v7
         with:
@@ -60,6 +62,18 @@ jobs:
 
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@latest || true
+
+      # Log-only until selections are proven on real PRs: the gate
+      # below keeps its fixed core selection either way.
+      - name: Benchmark package selection (log-only)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          echo "Changed-file benchmark packages (log-only):"
+          git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
+            | python3 pr/hack/select_bench_packages.py --root pr \
+            || echo "warning: package selector failed (log-only, gate unaffected)"
 
       - name: Interleaved base/PR benchmarks
         env:
@@ -84,3 +98,45 @@ jobs:
             bench-out/base_escape.txt
             bench-out/pr_escape.txt
           if-no-files-found: ignore
+
+  sticky-comment:
+    # Origin-only, same-repository PRs only (fork tokens cannot comment).
+    # Posts summary.md as one comment updated in place, found by marker.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+      && github.repository == 'quibiqai-glitch/llmdrouter'
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    needs: interleaved-bench
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: bench-gate-${{ github.event.pull_request.number }}
+          path: bench-out
+
+      - name: Post or update bench-gate comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          marker='<!-- bench-gate -->'
+          { echo "$marker"; cat bench-out/summary.md; } > comment.md
+          existing=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.body | startswith(\"$marker\")) | .id" \
+            | head -n 1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH \
+              "repos/$GITHUB_REPOSITORY/issues/comments/$existing" \
+              -F body=@comment.md >/dev/null
+            echo "updated bench-gate comment $existing"
+          else
+            gh api -X POST \
+              "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              -F body=@comment.md >/dev/null
+            echo "created bench-gate comment"
+          fi

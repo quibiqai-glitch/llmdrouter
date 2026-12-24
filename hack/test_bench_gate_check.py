@@ -18,7 +18,7 @@
 
 import unittest
 
-from bench_gate_check import compare
+from bench_gate_check import compare, cv_pct, verdict_table, verdicts
 
 PKG = "pkg: github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 
@@ -137,6 +137,35 @@ class TestCompare(unittest.TestCase):
         failures, warnings, _, _ = compare(BASE, pr)
         self.assertEqual(failures, [])
         self.assertEqual(warnings, [])
+
+
+def bench_text(ns_values, allocs=0):
+    lines = ["pkg: example.com/p"]
+    for ns in ns_values:
+        lines.append(f"BenchmarkThing-1  1000  {ns} ns/op  0 B/op  {allocs} allocs/op")
+    return "\n".join(lines) + "\n"
+
+
+class TestVerdicts(unittest.TestCase):
+    def test_cv_pct(self):
+        self.assertEqual(cv_pct([100.0]), 0.0)
+        self.assertAlmostEqual(cv_pct([90.0, 110.0]), 10.0)
+
+    def test_measured_when_cv_within_limit(self):
+        rows = verdicts(bench_text([100, 102, 98]), bench_text([90, 91, 89]))
+        self.assertEqual(rows[0]["label"], "Measured")
+        self.assertAlmostEqual(rows[0]["ns_delta_pct"], -10.0)
+
+    def test_no_verdict_suppresses_delta_when_cv_high(self):
+        rows = verdicts(bench_text([100, 200, 50]), bench_text([90, 91, 89]))
+        self.assertEqual(rows[0]["label"], "No-verdict (~)")
+        self.assertIsNone(rows[0]["ns_delta_pct"])
+        self.assertIn("~ suppressed", verdict_table(rows))
+
+    def test_alloc_regression_overrides_noisy_timing(self):
+        rows = verdicts(bench_text([100, 200, 50], allocs=0),
+                        bench_text([90, 180, 45], allocs=2))
+        self.assertEqual(rows[0]["label"], "Alloc-regression")
 
 
 if __name__ == "__main__":
