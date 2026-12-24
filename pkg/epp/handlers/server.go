@@ -494,7 +494,7 @@ func sendProtocolError(ctx context.Context, srv extProcPb.ExternalProcessor_Proc
 // ImmediateResponse. The fail-open cause counter increments only after
 // the answer is sent: a cancelled stream, an encode failure, or a failed
 // send delivered no answer, and counting it would mix attempted answers
-// into the shadow prevalence the counter exists to measure. cause is the
+// into the shadow-mode usage the counter exists to measure. cause is the
 // counter label for this answer, or "" to derive it from the error.
 func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, sess *engine.Session, logger logr.Logger, requestErr error, cause string) error {
 	if ctx.Err() == context.Canceled {

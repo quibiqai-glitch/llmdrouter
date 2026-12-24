@@ -1,7 +1,7 @@
-name: RFC rfcc fail-open totality
+name: ExtProc fail-open handling
 on:
   pull_request:
-    paths: ['pkg/common/envoy/**','pkg/common/error/**','pkg/epp/handlers/**','pkg/epp/metrics/**','pkg/epp/proxy/**','.github/workflows/rfc-rfcc.yml']
+    paths: ['pkg/common/envoy/**','pkg/common/error/**','pkg/epp/handlers/**','pkg/epp/metrics/**','pkg/epp/proxy/**','.github/workflows/extproc-failopen.yml']
   workflow_dispatch:
 permissions: {contents: read}
 jobs:
