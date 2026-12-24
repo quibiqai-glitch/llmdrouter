@@ -25,7 +25,7 @@ import (
 
 // Startup-only path: the bench pins that apply stays cheap and does not
 // grow allocations. The memory proof is the docker hard-limit A/B in
-// hack/gomem_hardlimit.py, not this number.
+// hack/memory_limit_hardlimit.py, not this number.
 func BenchmarkApplyClamp(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "memory.max")
 	if err := os.WriteFile(path, []byte("536870912\n"), 0o644); err != nil {

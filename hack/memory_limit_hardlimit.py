@@ -6,7 +6,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#   http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hard-limit A/B for the GOMEMLIMIT clamp (gomem item, gates E5/E6).
+"""Hard-limit A/B for the GOMEMLIMIT clamp .
 
 Same pd-sidecar binary, two arms differing only in RUNTIMEBUDGET_MODE:
 enforce (clamp to 90% of cgroup memory.max) vs off (operator limit kept,
@@ -123,7 +123,7 @@ def docker(*args, **kw):
 
 
 def run_arm(binary, mode, rep, seconds):
-    name = f"gomem-{mode}-{rep}"
+    name = f"memory-limit-{mode}-{rep}"
     docker("rm", "-f", name)
     r = docker("run", "-d", "--name", name, "--network", "host",
                "--memory=512m", "--memory-swap=512m",
@@ -176,7 +176,7 @@ def main():
     ap.add_argument("--binary", help="pd-sidecar binary (static, CGO off)")
     ap.add_argument("--reps", type=int, default=2, help="reps per arm")
     ap.add_argument("--seconds", type=int, default=40, help="load s/arm")
-    ap.add_argument("--out", default="gomem-hardlimit.json")
+    ap.add_argument("--out", default="memory-limit-hardlimit.json")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:

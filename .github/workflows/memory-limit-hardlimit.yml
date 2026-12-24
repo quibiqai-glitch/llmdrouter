@@ -1,10 +1,10 @@
 name: GOMEMLIMIT Hard Limit
 
-# Exact-patch docker hard-limit A/B (gomem gates E5/E6): same pd-sidecar
+# Docker hard-limit A/B: same pd-sidecar
 # binary, RUNTIMEBUDGET_MODE=enforce vs off, docker --memory=512m,
 # GOMEMLIMIT=100% of limit, conc32 x 6MiB bodies, ABBA. Enforce arm
 # gates (OOMKilled=0, 200-only, oom_kill=0); off arm is the control.
-# See hack/gomem_hardlimit.py. Origin-only: never runs upstream.
+# See hack/memory_limit_hardlimit.py. Origin-only: never runs upstream.
 
 on:
   pull_request:
@@ -13,8 +13,8 @@ on:
       - 'cmd/epp/main.go'
       - 'cmd/coordinator/main.go'
       - 'cmd/pd-sidecar/main.go'
-      - 'hack/gomem_hardlimit.py'
-      - '.github/workflows/gomem-hardlimit.yml'
+      - 'hack/memory_limit_hardlimit.py'
+      - '.github/workflows/memory-limit-hardlimit.yml'
   workflow_dispatch:
     inputs:
       reps:
@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: gomem-hardlimit-${{ github.head_ref || github.ref }}
+  group: memory-limit-hardlimit-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -49,28 +49,28 @@ jobs:
           go vet ./internal/runtimebudget/ ./cmd/epp/ ./cmd/coordinator/ ./cmd/pd-sidecar/
           go test -race -count=1 ./internal/runtimebudget/
           go test -run='^$' -fuzz=FuzzParseCgroupMemoryMax -fuzztime=30s ./internal/runtimebudget/
-          python3 hack/gomem_hardlimit.py --self-test
+          python3 hack/memory_limit_hardlimit.py --self-test
       - name: Build pd-sidecar (static)
         run: CGO_ENABLED=0 go build -o /tmp/pd-sidecar ./cmd/pd-sidecar/
       - name: Docker hard-limit ABBA
         run: |
-          python3 hack/gomem_hardlimit.py --binary /tmp/pd-sidecar \
+          python3 hack/memory_limit_hardlimit.py --binary /tmp/pd-sidecar \
             --reps "${{ inputs.reps || '2' }}" \
             --seconds "${{ inputs.seconds || '40' }}" \
-            --out gomem-hardlimit.json | tee gomem-hardlimit.log
+            --out memory-limit-hardlimit.json | tee memory-limit-hardlimit.log
           {
             echo '## GOMEMLIMIT hard limit (512MiB, conc32 x 6MiB)'
             echo '```'
-            cat gomem-hardlimit.log
+            cat memory-limit-hardlimit.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: gomem-hardlimit
+          name: memory-limit-hardlimit
           path: |
-            gomem-hardlimit.json
-            gomem-hardlimit.log
+            memory-limit-hardlimit.json
+            memory-limit-hardlimit.log
           retention-days: 14
   epp-pressure:
     if: github.repository == 'quibiqai-glitch/llmdrouter'

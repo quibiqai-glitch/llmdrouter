@@ -515,7 +515,7 @@ spec:
     # election, as the rolling update strategy would prevent the old leader being killed because
     # otherwise the maxUnavailable would be 100%.
     #
-    # With replicas > 1 this also means the Deployment never reports Available=True,
+  # With replicas > 1 this also means the Deployment never reports Available=True,
     # because standby replicas stay NotReady by design. Set router.epp.deploymentStrategy
     # if that blocks your tooling; see "Multi-replica EPP and Helm --wait" in the chart README.
     type: Recreate
