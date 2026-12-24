@@ -33,12 +33,14 @@ def bench(name="BenchmarkFoo", ns=100, b=64, allocs=2, n=10):
 def run_checker(base, pr, extra_env=None):
     with tempfile.TemporaryDirectory() as td:
         bp, pp = os.path.join(td, "base.txt"), os.path.join(td, "pr.txt")
-        open(bp, "w").write(base)
-        open(pp, "w").write(pr)
+        with open(bp, "w") as f:
+            f.write(base)
+        with open(pp, "w") as f:
+            f.write(pr)
         env = dict(os.environ, **(extra_env or {}))
         r = subprocess.run(
             [sys.executable, os.path.join(HERE, "bench_gate_check.py"), bp, pp],
-            capture_output=True, text=True, env=env)
+            check=False, capture_output=True, text=True, env=env)
         return r.returncode, r.stdout + r.stderr
 
 

@@ -32,7 +32,7 @@ import statistics
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bench_gate_check import compare, parse_bench  # noqa: E402
+from bench_gate_check import compare, parse_bench
 
 METRICS = ("ns/op", "B/op", "allocs/op")
 PROFILE_SUFFIXES = (".prof", ".svg", ".trace", ".html")
@@ -147,22 +147,22 @@ def render(out_dir, gate_status=None):
         "<!DOCTYPE html>",
         '<html lang="en"><head><meta charset="utf-8">',
         "<title>Interleaved benchmark gate</title>",
-        "<style>"
-        "body{font-family:system-ui,sans-serif;margin:2rem;color:#111}"
-        "table{border-collapse:collapse;font-size:.85rem}"
-        "th,td{border:1px solid #ccc;padding:.25rem .5rem;text-align:left}"
-        "pre{overflow-x:auto;background:#f6f6f6;padding:1rem}"
-        ".verdict{padding:1rem;border-radius:.5rem;font-size:1.25rem}"
-        ".pass{background:#e2f2e2}.fail{background:#fbe3e3}.warn{background:#fdf3d7}"
-        "details{margin:1rem 0}summary{cursor:pointer;font-weight:600}"
-        "</style></head><body>",
-        f'<div class="verdict {css_class}"><strong>{html.escape(label)}</strong>'
-        f" - {html.escape(detail)}"
-        f" ({len(rows)} benchmarks, {len(warnings)} warning(s),"
-        f" {len(missing)} one-sided)</div>",
-        "<p>Median of interleaved rounds per side. The gate fails only on a"
-        " median allocs/op increase beyond noise tolerance; ns/op is"
-        " reported, not gated, on shared runners.</p>",
+        ("<style>"
+         "body{font-family:system-ui,sans-serif;margin:2rem;color:#111}"
+         "table{border-collapse:collapse;font-size:.85rem}"
+         "th,td{border:1px solid #ccc;padding:.25rem .5rem;text-align:left}"
+         "pre{overflow-x:auto;background:#f6f6f6;padding:1rem}"
+         ".verdict{padding:1rem;border-radius:.5rem;font-size:1.25rem}"
+         ".pass{background:#e2f2e2}.fail{background:#fbe3e3}.warn{background:#fdf3d7}"
+         "details{margin:1rem 0}summary{cursor:pointer;font-weight:600}"
+         "</style></head><body>"),
+        (f'<div class="verdict {css_class}"><strong>{html.escape(label)}</strong>'
+         f" - {html.escape(detail)}"
+         f" ({len(rows)} benchmarks, {len(warnings)} warning(s),"
+         f" {len(missing)} one-sided)</div>"),
+        ("<p>Median of interleaved rounds per side. The gate fails only on a"
+         " median allocs/op increase beyond noise tolerance; ns/op is"
+         " reported, not gated, on shared runners.</p>"),
     ]
     if failures:
         items = "".join(f"<li>{html.escape(f)}</li>" for f in failures)

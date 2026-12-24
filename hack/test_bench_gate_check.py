@@ -102,7 +102,7 @@ class TestCompare(unittest.TestCase):
         pr = bench("BenchmarkNoisy", [108, 118] * 5)
         failures, _, rows, _ = compare(base, pr)
         self.assertEqual(failures, [])
-        alloc_row = [r for r in rows if r[2] == "allocs/op"][0]
+        alloc_row = next(r for r in rows if r[2] == "allocs/op")
         self.assertEqual(alloc_row[7], 5)  # base MAD reported
         self.assertEqual((alloc_row[9], alloc_row[10]), (100, 110))  # min/max
 
