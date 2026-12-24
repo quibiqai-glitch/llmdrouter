@@ -521,9 +521,10 @@ func BenchmarkTrustedCallerAuthVerify(b *testing.B) {
 			b.Fatal(err)
 		}
 		signKey := keys[0]
-		if c.match == "last" {
+		switch c.match {
+		case "last":
 			signKey = keys[c.nKeys-1]
-		} else if c.match == "none" {
+		case "none":
 			signKey = bytes.Repeat([]byte("z"), 48)
 		}
 		signer, err := NewTrustedCallerAuth([][]byte{signKey}, 0)
