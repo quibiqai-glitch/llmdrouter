@@ -137,7 +137,7 @@ type registerResult struct {
 	err     error
 }
 
-func registerAsync(w *asyncResultWaiter, ctx context.Context, key string) chan registerResult {
+func registerAsync(ctx context.Context, w *asyncResultWaiter, key string) chan registerResult {
 	done := make(chan registerResult, 1)
 	go func() {
 		wake, cleanup, err := w.register(ctx, key)
@@ -215,7 +215,7 @@ func TestRegisterOtherChannelDuringBlockedUnsubscribe(t *testing.T) {
 
 	cleanupDone := cleanupAsync(cleanupA)
 	waitUnsubEntered(t, fake, w.prefix+"k1")
-	regDone := registerAsync(w, ctx, "k2")
+	regDone := registerAsync(ctx, w, "k2")
 	res, registered := recvWithin(regDone, 100*time.Millisecond)
 	woke := false
 	if registered && res.err == nil {
@@ -247,7 +247,7 @@ func TestRegisterDuringUnsubscribeEndsSubscribed(t *testing.T) {
 
 	cleanupDone := cleanupAsync(cleanupA)
 	waitUnsubEntered(t, fake, w.prefix+"k1")
-	regDone := registerAsync(w, ctx, "k1")
+	regDone := registerAsync(ctx, w, "k1")
 	earlyRes, returnedEarly := recvWithin(regDone, 100*time.Millisecond)
 	if returnedEarly && earlyRes.cleanup != nil {
 		earlyRes.cleanup()
@@ -289,7 +289,7 @@ func TestRegisterDuringUnsubscribeContextCancel(t *testing.T) {
 	cleanupDone := cleanupAsync(cleanupA)
 	waitUnsubEntered(t, fake, w.prefix+"k1")
 	ctxC, cancelC := context.WithCancel(t.Context())
-	regDone := registerAsync(w, ctxC, "k1")
+	regDone := registerAsync(ctxC, w, "k1")
 	cancelC()
 	res, returned := recvWithin(regDone, 100*time.Millisecond)
 
@@ -396,7 +396,7 @@ func TestRegisterJoinExistingDuringBlockedUnsubscribe(t *testing.T) {
 	// k2 already has a waiter: joining it must not call Subscribe, so
 	// this is the prod-valid leaf (no go-redis PubSub.mu on this path),
 	// unlike a fresh-channel register.
-	regDone := registerAsync(w, ctx, "k2")
+	regDone := registerAsync(ctx, w, "k2")
 	res, registered := recvWithin(regDone, 100*time.Millisecond)
 	woke := false
 	if registered && res.err == nil {

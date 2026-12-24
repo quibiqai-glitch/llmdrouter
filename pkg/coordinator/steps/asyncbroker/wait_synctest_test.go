@@ -64,7 +64,7 @@ func TestUnsubscribeStallSynctest(t *testing.T) {
 			t.Fatal("other-channel wake blocked behind slow unsubscribe")
 		}
 
-		joinDone := registerAsync(w, ctx, "other")
+		joinDone := registerAsync(ctx, w, "other")
 		synctest.Wait()
 		select {
 		case res := <-joinDone:
@@ -78,7 +78,7 @@ func TestUnsubscribeStallSynctest(t *testing.T) {
 
 		// Same-channel register stays ordered: it must not return until
 		// the fake clock reaches the unsubscribe deadline.
-		sameDone := registerAsync(w, ctx, "slow")
+		sameDone := registerAsync(ctx, w, "slow")
 		synctest.Wait()
 		select {
 		case <-sameDone:
