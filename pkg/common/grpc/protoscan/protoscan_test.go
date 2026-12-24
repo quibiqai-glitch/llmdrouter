@@ -133,6 +133,68 @@ func TestCountVarints(t *testing.T) {
 	require.Equal(t, 0, CountVarints(nil))
 	require.Equal(t, 3, CountVarints(protowire.AppendVarint(protowire.AppendVarint(protowire.AppendVarint(nil, 1), 300), 1<<40)))
 	require.Equal(t, 0, CountVarints([]byte{0x01, 0x80}), "body ending inside a varint")
+
+	// Word-at-a-time path against a byte-at-a-time count, across word
+	// boundaries and tails. Deterministic LCG bytes mix continuation and
+	// terminal lanes in every position.
+	naive := func(packed []byte) int {
+		if len(packed) > 0 && packed[len(packed)-1]&0x80 != 0 {
+			return 0
+		}
+		n := 0
+		for _, c := range packed {
+			if c&0x80 == 0 {
+				n++
+			}
+		}
+		return n
+	}
+	state := uint32(1)
+	for size := range 131 {
+		body := make([]byte, 0, size+1)
+		for range size {
+			state = state*1664525 + 1013904223
+			body = append(body, byte(state>>24))
+		}
+		require.Equal(t, naive(body), CountVarints(body), "size=%d", size)
+		require.Equal(t, 0, CountVarints(append(body, 0x80)), "truncated size=%d", size)
+	}
+}
+
+var countVarintsSink int
+
+func BenchmarkCountVarints(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"size=8192/width=3", 8192}, {"size=65536/width=3", 65536}} {
+		body := make([]byte, tc.size)
+		for i := range body {
+			body[i] = 0x80
+			if (i+1)%3 == 0 {
+				body[i] = 0x01
+			}
+		}
+		body[len(body)-1] = 0x01
+		want := 0
+		for _, c := range body {
+			if c&0x80 == 0 {
+				want++
+			}
+		}
+		if got := CountVarints(body); got != want {
+			b.Fatalf("count len=%d got=%d want=%d", len(body), got, want)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			n := 0
+			for b.Loop() {
+				n += CountVarints(body)
+			}
+			countVarintsSink = n
+		})
+	}
 }
 
 func TestAppendWithout(t *testing.T) {
