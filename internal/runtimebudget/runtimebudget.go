@@ -53,11 +53,11 @@ func metric(mode, action, bound string, cgroupMax, before, after, target int64) 
 	if cgroupMax > 0 && cgroupMax != math.MaxInt64 && after < cgroupMax {
 		headroom = cgroupMax - after
 	}
-	return fmt.Sprintf(" mode=%s action=%s bound=%s cgroup_max=%d memory-limitlimit_before=%d memory-limitlimit_after=%d memory-limitlimit_target=%d headroom_bytes=%d",
+	return fmt.Sprintf(" mode=%s action=%s bound=%s cgroup_max=%d gomemlimit_before=%d gomemlimit_after=%d gomemlimit_target=%d headroom_bytes=%d",
 		mode, action, bound, cgroupMax, before, after, target, headroom)
 }
 
-// targetLimit is the metric's memory-limitlimit_target: the cap enforce
+// targetLimit is the metric's gomemlimit_target: the cap enforce
 // would set, or current when no clamp would fire. It never implies
 // a raise: below-cap limits report target == current.
 func targetLimit(current, cgroupMax int64) int64 {
@@ -133,7 +133,7 @@ func boundState(contents string, readErr error) string {
 // and logs the result.
 func Apply() {
 	report := apply(defaultCgroupMemoryMaxPath)
-	slog.Info("runtime memory limit", "report", report, "memory-limitlimit", debug.SetMemoryLimit(-1))
+	slog.Info("runtime memory limit", "report", report, "gomemlimit", debug.SetMemoryLimit(-1))
 }
 
 // apply reads the cgroup limit at path and lowers the Go soft memory
@@ -173,27 +173,27 @@ func apply(path string) string {
 	}
 	if cgroupMax == 0 {
 		if bound == "unreadable" {
-			return fmt.Sprintf("runtimebudget: cgroup limit unparsable, memory-limitlimit=%d soft limit unchanged, NOT protected by clamp", current) +
+			return fmt.Sprintf("runtimebudget: cgroup limit unparsable, gomemlimit=%d soft limit unchanged, NOT protected by clamp", current) +
 				metric(mode, "unchanged", bound, cgroupMax, current, current, current)
 		}
-		return fmt.Sprintf("runtimebudget: no cgroup bound (memory.max=max or 0), memory-limitlimit=%d soft limit unchanged, NOT protected by clamp", current) +
+		return fmt.Sprintf("runtimebudget: no cgroup bound (memory.max=max or 0), gomemlimit=%d soft limit unchanged, NOT protected by clamp", current) +
 			metric(mode, "unchanged", bound, cgroupMax, current, current, current)
 	}
 	if cgroupMax == math.MaxInt64 {
-		return fmt.Sprintf("runtimebudget: cgroupMax=%d effectively unbounded, memory-limitlimit=%d soft limit unchanged, NOT protected by clamp", cgroupMax, current) +
+		return fmt.Sprintf("runtimebudget: cgroupMax=%d effectively unbounded, gomemlimit=%d soft limit unchanged, NOT protected by clamp", cgroupMax, current) +
 			metric(mode, "unchanged", bound, cgroupMax, current, current, current)
 	}
 	if retainedCap(cgroupMax) <= 0 {
-		return fmt.Sprintf("runtimebudget: cgroupMax=%d too small for %d%% cap, memory-limitlimit=%d soft limit unchanged, NOT protected by clamp", cgroupMax, retainedPercent, current) +
+		return fmt.Sprintf("runtimebudget: cgroupMax=%d too small for %d%% cap, gomemlimit=%d soft limit unchanged, NOT protected by clamp", cgroupMax, retainedPercent, current) +
 			metric(mode, "unchanged", bound, cgroupMax, current, current, current)
 	}
 	effective := effectiveLimit(current, cgroupMax)
 	if effective == 0 {
-		return fmt.Sprintf("runtimebudget: cgroupMax=%d memory-limitlimit=%d at or below %d%% cap, soft limit unchanged", cgroupMax, current, retainedPercent) +
+		return fmt.Sprintf("runtimebudget: cgroupMax=%d gomemlimit=%d at or below %d%% cap, soft limit unchanged", cgroupMax, current, retainedPercent) +
 			metric(mode, "unchanged", bound, cgroupMax, current, current, current)
 	}
 	if mode == "shadow" {
-		return fmt.Sprintf("runtimebudget: shadow, would clamp cgroupMax=%d memory-limitlimit %d -> %d (%d%% of cgroup limit), soft limit unchanged, NOT protected by clamp", cgroupMax, current, effective, retainedPercent) +
+		return fmt.Sprintf("runtimebudget: shadow, would clamp cgroupMax=%d gomemlimit %d -> %d (%d%% of cgroup limit), soft limit unchanged, NOT protected by clamp", cgroupMax, current, effective, retainedPercent) +
 			metric(mode, "would_clamp", bound, cgroupMax, current, current, effective)
 	}
 	if os.Getenv("GOMEMLIMIT") == "off" {
@@ -215,11 +215,11 @@ func clampLimit(cgroupMax, effective int64) string {
 	prev := debug.SetMemoryLimit(effective)
 	if prev <= effective {
 		debug.SetMemoryLimit(prev)
-		return fmt.Sprintf("runtimebudget: cgroupMax=%d memory-limitlimit=%d at or below %d%% cap, soft limit unchanged", cgroupMax, prev, retainedPercent) +
+		return fmt.Sprintf("runtimebudget: cgroupMax=%d gomemlimit=%d at or below %d%% cap, soft limit unchanged", cgroupMax, prev, retainedPercent) +
 			metric("enforce", "unchanged", "ok", cgroupMax, prev, prev, prev)
 	}
 	if got := debug.SetMemoryLimit(-1); got != effective {
-		return fmt.Sprintf("runtimebudget: clamp failed, memory-limitlimit=%d want %d, NOT protected by clamp", got, effective) +
+		return fmt.Sprintf("runtimebudget: clamp failed, gomemlimit=%d want %d, NOT protected by clamp", got, effective) +
 			metric("enforce", "clamp_failed", "ok", cgroupMax, prev, got, effective)
 	}
 	note := ""
@@ -242,6 +242,6 @@ func clampLimit(cgroupMax, effective int64) string {
 			note = " (GOMEMLIMIT set; set " + modeEnv + "=off to opt out)"
 		}
 	}
-	return fmt.Sprintf("runtimebudget: cgroupMax=%d memory-limitlimit %d -> %d (%d%% of cgroup limit)%s", cgroupMax, prev, effective, retainedPercent, note) +
+	return fmt.Sprintf("runtimebudget: cgroupMax=%d gomemlimit %d -> %d (%d%% of cgroup limit)%s", cgroupMax, prev, effective, retainedPercent, note) +
 		metric("enforce", "clamped", "ok", cgroupMax, prev, effective, effective)
 }

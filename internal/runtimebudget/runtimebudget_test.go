@@ -340,8 +340,8 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 		t.Fatalf("shadow changed limit to %d (report %q)", got, report)
 	}
 	for _, want := range []string{"would clamp", "NOT protected", "mode=shadow action=would_clamp",
-		"cgroup_max=17179869184", "memory-limitlimit_before=17179869184", "memory-limitlimit_after=17179869184",
-		"memory-limitlimit_target=15461882265", "headroom_bytes=0"} {
+		"cgroup_max=17179869184", "gomemlimit_before=17179869184", "gomemlimit_after=17179869184",
+		"gomemlimit_target=15461882265", "headroom_bytes=0"} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("shadow report %q missing %q", report, want)
 		}
@@ -355,7 +355,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 	}
 	if !strings.Contains(report, "action=opted_out") || !strings.Contains(report, "NOT protected") ||
 		!strings.Contains(report, "cgroup_max=17179869184") ||
-		!strings.Contains(report, "memory-limitlimit_target=15461882265") {
+		!strings.Contains(report, "gomemlimit_target=15461882265") {
 		t.Fatalf("off report = %q", report)
 	}
 	// Invalid mode: no override on a typo, value never echoed.
@@ -368,15 +368,15 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 	if strings.Contains(report, "FAKE") || strings.Contains(report, "\n") ||
 		!strings.Contains(report, "mode=invalid action=unchanged") ||
 		!strings.Contains(report, "cgroup_max=17179869184") ||
-		!strings.Contains(report, "memory-limitlimit_target=15461882265") {
+		!strings.Contains(report, "gomemlimit_target=15461882265") {
 		t.Fatalf("invalid report = %q", report)
 	}
 	// Enforce metric: exact headroom oracle 17179869184-15461882265.
 	t.Setenv(modeEnv, "")
 	debug.SetMemoryLimit(16 * giB)
 	report = apply(path)
-	for _, want := range []string{"mode=enforce action=clamped", "memory-limitlimit_after=15461882265",
-		"memory-limitlimit_target=15461882265", "headroom_bytes=1717986919", "RUNTIMEBUDGET_MODE=off to opt out"} {
+	for _, want := range []string{"mode=enforce action=clamped", "gomemlimit_after=15461882265",
+		"gomemlimit_target=15461882265", "headroom_bytes=1717986919", "RUNTIMEBUDGET_MODE=off to opt out"} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("enforce report %q missing %q", report, want)
 		}
@@ -392,7 +392,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 		t.Fatalf("shadow+GOMEMLIMIT=off changed limit to %d (report %q)", got, report)
 	}
 	for _, want := range []string{"mode=shadow action=would_clamp", "cgroup_max=17179869184",
-		"memory-limitlimit_before=9223372036854775807", "memory-limitlimit_target=15461882265"} {
+		"gomemlimit_before=9223372036854775807", "gomemlimit_target=15461882265"} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("shadow+GOMEMLIMIT=off report %q missing %q", report, want)
 		}
@@ -404,7 +404,7 @@ func TestApplyShadowOffInvalidAndMetric(t *testing.T) {
 		t.Fatalf("enforce+GOMEMLIMIT=off changed limit to %d (report %q)", got, report)
 	}
 	for _, want := range []string{"GOMEMLIMIT=off", "NOT protected", "mode=enforce action=unchanged",
-		"cgroup_max=17179869184", "memory-limitlimit_target=15461882265"} {
+		"cgroup_max=17179869184", "gomemlimit_target=15461882265"} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("enforce+GOMEMLIMIT=off report %q missing %q", report, want)
 		}
