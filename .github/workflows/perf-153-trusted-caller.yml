@@ -77,7 +77,7 @@ jobs:
         run: go test -run '^$' -fuzz 'FuzzTrustedCallerVerifyDifferential' -fuzztime=${{ inputs.fuzz_seconds || '120' }}s ./pkg/common/request/
       - name: Bounds fuzz campaign
         run: go test -run '^$' -fuzz 'FuzzNewTrustedCallerAuthBounds' -fuzztime=60s ./pkg/common/request/
-      - uses: actions/upload-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with:
           name: perf-153-fuzz-crash
@@ -115,7 +115,7 @@ jobs:
           # Exact alloc gate on PR side: keys=8 must be 44 allocs/op, 4032 B/op.
           grep -E 'keys=8' pr.txt | tee alloc-gate.txt
           awk '/keys=8/ { for (i=1;i<=NF;i++) { if ($i=="allocs/op") a=$(i-1); if ($i=="B/op") b=$(i-1) } if (a!=44 || b!=4032) { print "ALLOC GATE FAIL allocs="a" B="b; bad=1 } } END { exit bad }' pr.txt
-      - uses: actions/upload-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
           name: perf-153-benchstat
@@ -135,7 +135,7 @@ jobs:
       - name: Trusted-caller deployment census (in-repo)
         run: |
           hack/perf153_census.sh | tee census.txt >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: perf-153-census
           path: census.txt
