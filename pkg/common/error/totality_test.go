@@ -322,6 +322,20 @@ func TestFormatError_InvalidHeadersDropped(t *testing.T) {
 	}
 }
 
+// Case variants of one header are one header to Envoy and net/http. Keeping
+// both makes the winner depend on map iteration order downstream.
+func TestFormatError_CaseVariantHeadersDeduped(t *testing.T) {
+	got, err := FormatError(Error{Code: ResourceExhausted, Msg: "cap", Headers: map[string]string{
+		"Retry-After": "5", "retry-after": "9",
+	}}, reqcommon.APITypeCompletions, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Headers) != 1 {
+		t.Errorf("headers = %v, want one retry-after", got.Headers)
+	}
+}
+
 // Exact oracle: every declared code maps to one stated HTTP status.
 // Range checks alone would pass a wrong-but-4xx mapping.
 func TestFormatError_ExactStatusOracle(t *testing.T) {

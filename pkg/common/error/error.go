@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 
@@ -342,13 +344,22 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 // serialize: an empty or non-token key, or a value holding a control
 // character. A rejected ImmediateResponse is a stream error, which
 // failure_mode_allow fails open, so a bad header must not ride the answer.
+// Case variants of one key collapse to the first in sorted order, so the
+// surviving value does not depend on map iteration order downstream.
 func validHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return maps.Clone(headers)
 	}
 	out := make(map[string]string, len(headers))
-	for key, value := range headers {
+	seen := make(map[string]struct{}, len(headers))
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		value := headers[key]
+		lower := strings.ToLower(key)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
 		if validHeaderKey(key) && validHeaderValue(value) {
+			seen[lower] = struct{}{}
 			out[key] = value
 		}
 	}

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -520,25 +521,36 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 }
 
 // appendCorrelationHeaders adds the session's correlation headers to a reply the
-// engine did not build. BuildErrResponse sets the content type and the error's
-// own headers, neither of which is a correlation header, so appending cannot
-// leave the client with two values under one key.
+// engine did not build. An error header under either correlation key, in any
+// casing, is removed first, matching the engine and proxy paths: the client
+// receives the session's value exactly once.
 func appendCorrelationHeaders(sess *engine.Session, imm *extProcPb.ImmediateResponse) {
 	requestID, traceparent := sess.CorrelationHeaders()
 	if imm == nil || (requestID == "" && traceparent == "") {
 		return
 	}
-	set := make(map[string]string, 2)
-	if requestID != "" {
-		set[reqcommon.RequestIDHeaderKey] = requestID
-	}
-	if traceparent != "" {
-		set[reqcommon.TraceparentHeaderKey] = traceparent
-	}
 	if imm.Headers == nil {
 		imm.Headers = &extProcPb.HeaderMutation{}
 	}
-	imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, envoy.GenerateHeadersMutation(set)...)
+	kept := imm.Headers.SetHeaders[:0]
+	for _, header := range imm.Headers.SetHeaders {
+		key := header.GetHeader().GetKey()
+		if (requestID != "" && strings.EqualFold(key, reqcommon.RequestIDHeaderKey)) ||
+			(traceparent != "" && strings.EqualFold(key, reqcommon.TraceparentHeaderKey)) {
+			continue
+		}
+		kept = append(kept, header)
+	}
+	imm.Headers.SetHeaders = kept
+	// Fixed order, not map order, so the reply is byte-stable.
+	if requestID != "" {
+		imm.Headers.SetHeaders = append(imm.Headers.SetHeaders,
+			envoy.GenerateHeadersMutation(map[string]string{reqcommon.RequestIDHeaderKey: requestID})...)
+	}
+	if traceparent != "" {
+		imm.Headers.SetHeaders = append(imm.Headers.SetHeaders,
+			envoy.GenerateHeadersMutation(map[string]string{reqcommon.TraceparentHeaderKey: traceparent})...)
+	}
 }
 
 // sendIfNeeded sends queued responses in FULL_DUPLEX_STREAMING order: Header -> Body -> Trailer.
