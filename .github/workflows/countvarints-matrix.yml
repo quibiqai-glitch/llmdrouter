@@ -46,3 +46,42 @@ jobs:
           name: countvarints-${{ matrix.runner }}
           path: bench.txt
           retention-days: 14
+  benchstat:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Base vs patch benchstat
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base_sha="${BASE_SHA:-$(git rev-parse origin/main)}"
+          echo "base=$base_sha head=$(git rev-parse HEAD)"
+          git worktree add ../base "$base_sha"
+          cp pkg/common/grpc/protoscan/countvarints_*_test.go ../base/pkg/common/grpc/protoscan/
+          go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
+          bench() { go test ./pkg/common/grpc/protoscan/ -run '^$' -bench 'BenchmarkCountVarints' -benchmem -count=10; }
+          (cd ../base && bench) > base.txt
+          bench > patch.txt
+          (cd ../base && bench) >> base.txt
+          bench >> patch.txt
+          "$(go env GOPATH)/bin/benchstat" base.txt patch.txt | tee benchstat.txt
+          grep -q '0 B/op' patch.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: countvarints-benchstat
+          path: |
+            base.txt
+            patch.txt
+            benchstat.txt
+          retention-days: 14

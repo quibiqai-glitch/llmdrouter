@@ -25,9 +25,11 @@ limitations under the License.
 package protoscan
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -152,6 +154,10 @@ func CountVarints(packed []byte) int {
 		return 0
 	}
 	n := 0
+	for len(packed) >= 8 {
+		n += bits.OnesCount64(^binary.LittleEndian.Uint64(packed) & 0x8080808080808080)
+		packed = packed[8:]
+	}
 	for _, c := range packed {
 		if c&0x80 == 0 {
 			n++
