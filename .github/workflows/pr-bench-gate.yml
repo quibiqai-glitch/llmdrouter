@@ -247,7 +247,7 @@ jobs:
             go test -run '^$' -fuzz "^${target}$" -fuzztime=30s ./pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/
           done
   asyncbroker-stall:
-    # P0-11: one channel's slow unsubscribe must not stall wake or
+    # one channel's slow unsubscribe must not stall wake or
     # join-existing register on other channels. The synctest tests are
     # the deterministic gate (5s fake delay, zero fake time for
     # wake/join); the bench histogram keeps the magnitude honest.
