@@ -47,6 +47,13 @@ func IncBodyFieldsSanitized(route, action string) {
 	bodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentCoordinator, boundRoute(route), action).Inc()
 }
 
+// IncPassthroughRequests increments passthrough_requests_total for one
+// request that reached the passthrough handler. Protocol and result take the
+// PassthroughProtocol* and PassthroughResult* constants.
+func IncPassthroughRequests(protocol, result string) {
+	passthroughRequestsTotal.WithLabelValues(protocol, result).Inc()
+}
+
 // RecordRequestDuration observes an end-to-end request latency.
 func RecordRequestDuration(modelName string, d time.Duration) {
 	requestDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())

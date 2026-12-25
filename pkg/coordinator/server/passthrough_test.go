@@ -42,6 +42,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -1579,6 +1581,72 @@ func TestPassthrough_PooledProxyReuseResetsState(t *testing.T) {
 		require.Contains(t, e, "id-b")
 		require.NotContains(t, e, "id-a")
 	}
+}
+
+// Every request that reaches the passthrough handler records exactly one
+// passthrough_requests_total sample, labelled by protocol and by what the
+// handler did with it, so the passthrough share of client traffic can be
+// read from metrics instead of inferred from the route table.
+func TestPassthrough_RecordsRequestCounterByProtocolAndResult(t *testing.T) {
+	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+	upstream, _ := newCapturingUpstream(t, http.StatusOK, "")
+	srv := newTestServerWithGateway(nil, upstream.URL)
+
+	// Forwarded HTTP: an allowlisted unregistered path.
+	rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	// Rejected HTTP: a path outside the allowlist.
+	rec = doPassthrough(t, srv, httptest.NewRequest(http.MethodPost, "/v1/unknown", strings.NewReader("{}")))
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	// Redirected HTTP: an encoded path separator.
+	rec = doPassthrough(t, srv, httptest.NewRequest(http.MethodPost, "/v1%2Fmodels", strings.NewReader("{}")))
+	require.Equal(t, http.StatusTemporaryRedirect, rec.Code)
+	// Rejected gRPC: a method outside the allowlist.
+	grpcReq := httptest.NewRequest(http.MethodPost, "/vllm.Control/Shutdown", strings.NewReader("\x00\x00\x00\x00\x00"))
+	grpcReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	rec = doPassthrough(t, srv, grpcReq)
+	require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
+
+	// Forwarded gRPC needs the cleartext HTTP/2 upstream the gateway uses.
+	h2cUpstream, receivedPath := newH2CPathRecorder(t)
+	gw := gateway.NewWithTransport(&http.Transport{}, h2cUpstream.URL)
+	grpcSrv, err := New(config.ServerConfig{}, pipeline.New(nil), gw)
+	require.NoError(t, err)
+	grpcReq = httptest.NewRequest(http.MethodPost, "/grpc.health.v1.Health/Check", strings.NewReader("\x00\x00\x00\x00\x00"))
+	grpcReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	doPassthrough(t, grpcSrv, grpcReq)
+	require.Equal(t, "/grpc.health.v1.Health/Check", receivedPath())
+
+	want := map[[2]string]float64{
+		{coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultForwarded}:  1,
+		{coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultRejected}:   1,
+		{coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultRedirected}: 1,
+		{coordmetrics.PassthroughProtocolGRPC, coordmetrics.PassthroughResultForwarded}:  1,
+		{coordmetrics.PassthroughProtocolGRPC, coordmetrics.PassthroughResultRejected}:   1,
+	}
+	got := map[[2]string]float64{}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "llm_d_coordinator_passthrough_requests_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var key [2]string
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case "protocol":
+					key[0] = label.GetValue()
+				case "result":
+					key[1] = label.GetValue()
+				default:
+					t.Fatalf("unexpected passthrough_requests_total label %q", label.GetName())
+				}
+			}
+			got[key] = metric.GetCounter().GetValue()
+		}
+	}
+	require.Equal(t, want, got)
 }
 
 func BenchmarkPassthroughProxySmallResponse(b *testing.B) {

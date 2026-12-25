@@ -41,6 +41,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -117,6 +118,7 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if hasEncodedSeparator(r.URL.EscapedPath()) {
 		if !isGRPCRequest(r) {
 			target := url.URL{Path: cleanPassthroughPath(strings.ReplaceAll(r.URL.Path, `\`, "/")), RawQuery: r.URL.RawQuery}
+			coordmetrics.IncPassthroughRequests(coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultRedirected)
 			logger.V(logutil.DEFAULT).Info("redirected encoded path separator", "location", target.String())
 			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
 			return
@@ -140,16 +142,24 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isGRPC := isGRPCRequest(r)
 	if isGRPC {
 		if !h.grpcMethods.Allows(r.URL.EscapedPath()) {
+			coordmetrics.IncPassthroughRequests(coordmetrics.PassthroughProtocolGRPC, coordmetrics.PassthroughResultRejected)
 			logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
 			grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
 			return
 		}
 	} else if !h.httpPaths.Allows(r.URL.EscapedPath()) {
+		coordmetrics.IncPassthroughRequests(coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultRejected)
 		http.Error(w, "HTTP path is not allowed", http.StatusForbidden)
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
+
+	protocol := coordmetrics.PassthroughProtocolHTTP
+	if isGRPC {
+		protocol = coordmetrics.PassthroughProtocolGRPC
+	}
+	coordmetrics.IncPassthroughRequests(protocol, coordmetrics.PassthroughResultForwarded)
 
 	entry := checkoutPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.Method, r.URL.Path, h.markUnsanitizedBody, isGRPC)
 	defer entry.releaseOnReturn()

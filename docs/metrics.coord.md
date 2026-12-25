@@ -103,6 +103,7 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 | `request_input_tokens` | Histogram | Prompt token count, recorded after the render step; `TokenCountBuckets` (1 to ~1 M). |
 | `request_running` | Gauge | Requests in flight. |
 | `body_fields_sanitized_total` | Counter | External text requests where the coordinator stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. Uses labels `component`, `route`, and `action`. |
+| `passthrough_requests_total` | Counter | Requests that reached the passthrough handler for an unregistered client path. Labels `protocol` (`http` or `grpc`) and `result` (`forwarded` to the gateway, `rejected` by the path or method allowlist, or `redirected` to the decoded, cleaned path). Passthrough requests are not counted in `request_total`, so the passthrough share of client traffic is this counter divided by this counter plus `request_total`. |
 
 **Key details:**
 *   `request_ttft_seconds` runs from the coordinator receiving the request to the first response body byte it writes to the client, so it covers the body read, every step ahead of decode, and the decode worker's wait for its first token.
