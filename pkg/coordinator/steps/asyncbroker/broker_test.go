@@ -266,6 +266,31 @@ func TestAsyncBrokerRejections(t *testing.T) {
 			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: "a:b"},
 			wantMsg: "must not contain",
 		},
+		{
+			name:    "tenant too long",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: strings.Repeat("a", 129)},
+			wantMsg: "must be at most",
+		},
+		{
+			name:    "tenant too long passthrough",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "passthrough", defaultTenantHeader: strings.Repeat("a", 129)},
+			wantMsg: "must be at most",
+		},
+		{
+			name:    "tenant too long wait",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "wait", defaultTenantHeader: strings.Repeat("a", 129)},
+			wantMsg: "must be at most",
+		},
+		{
+			// 65 two-byte runes are 130 bytes: the bound counts bytes.
+			name:    "tenant too long multibyte",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: strings.Repeat("é", 65)},
+			wantMsg: "must be at most",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,6 +302,36 @@ func TestAsyncBrokerRejections(t *testing.T) {
 			assert.Equal(t, coordmetrics.ErrorCodeBadRequest, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 			assert.Contains(t, rec.Body.String(), tc.wantMsg)
+		})
+	}
+}
+
+// A tenant of exactly maxTenantLen bytes is accepted on the queued and
+// passthrough paths, including when those bytes are multibyte runes.
+func TestAsyncBrokerTenantAtBoundAccepted(t *testing.T) {
+	tests := []struct {
+		name   string
+		mode   string
+		tenant string
+	}{
+		{name: "enqueue ascii", mode: "enqueue", tenant: strings.Repeat("a", 128)},
+		{name: "enqueue multibyte", mode: "enqueue", tenant: strings.Repeat("é", 64)},
+		{name: "passthrough ascii", mode: "passthrough", tenant: strings.Repeat("a", 128)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Len(t, tc.tenant, maxTenantLen)
+			step, _ := newAsyncTestStep(t, nil)
+			reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`,
+				map[string]string{defaultModeHeader: tc.mode, defaultTenantHeader: tc.tenant})
+			err := step.Execute(t.Context(), reqCtx)
+			if tc.mode == "passthrough" {
+				require.NoError(t, err)
+				assert.Equal(t, tc.tenant, reqCtx.OriginalHeaders.Get("x-llm-d-inference-fairness-id"))
+				return
+			}
+			require.True(t, errors.Is(err, pipeline.ErrPipelineDone), "want pipeline done, got %v", err)
+			assert.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 		})
 	}
 }
@@ -800,6 +855,19 @@ func TestAsyncBrokerRoutes(t *testing.T) {
 
 	// Unknown id: gone.
 	rec := do(http.MethodGet, "/v1/requests/nope", "team-a")
+	assert.Equal(t, http.StatusGone, rec.Code)
+
+	// Over-long tenant: rejected before any Redis key is composed, on both
+	// fetch and delete, matching the enqueue-side bound.
+	longTenant := strings.Repeat("a", 129)
+	rec = do(http.MethodGet, "/v1/requests/nope", longTenant)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "must be at most")
+	rec = do(http.MethodDelete, "/v1/requests/nope", longTenant)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Exactly at the bound is accepted (unknown id, so gone).
+	rec = do(http.MethodGet, "/v1/requests/nope", strings.Repeat("a", 128))
 	assert.Equal(t, http.StatusGone, rec.Code)
 
 	// Pending: active token exists, no result yet.
