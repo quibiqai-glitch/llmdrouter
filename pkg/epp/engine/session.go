@@ -334,6 +334,8 @@ type Session struct {
 	toolCallingForwardedComplete   bool
 	toolCallingResponseRecorded    bool
 	opaqueResponse                 bool
+	usageReported                  bool
+	usageSalvaged                  bool
 	requestIsGRPC                  bool
 	responseStatusFromTrailer      bool
 	responseRewriteState           uint8
@@ -1521,6 +1523,9 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		s.StreamedEvents += parsedResp.StreamedEvents
 	}
 	if parsedResp != nil && parsedResp.Usage != nil {
+		if usageHasCounts(*parsedResp.Usage) {
+			s.usageReported = true
+		}
 		mergeUsage(&s.Usage, *parsedResp.Usage)
 		if parsedResp.DisjointInputTokens != nil {
 			mergeDisjointInput(&s.Usage, &s.disjointInput, *parsedResp.DisjointInputTokens)
@@ -1528,6 +1533,9 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 	// Merge salvaged usage after the parser so a dropped line after a parsed line wins.
 	if s.salvagedUsage != nil {
+		if usageHasCounts(*s.salvagedUsage) {
+			s.usageSalvaged = true
+		}
 		mergeUsage(&s.Usage, *s.salvagedUsage)
 		s.salvagedUsage = nil
 	}
@@ -1723,6 +1731,7 @@ func (s *Session) Close(ctx context.Context) {
 		s.recordToolCallingResponse()
 	}
 	s.clearToolCallingResponseDetectors()
+	s.emitUsageAudit(ctx, ctxErr)
 	if s.span != nil {
 		s.span.End()
 	}

@@ -212,6 +212,32 @@ forwarded unchanged. Running vLLM with `--enable-force-include-usage` also cover
 clients then receive `usage` in every chat completions and completions stream, including that final
 chunk. Messages and Responses streams carry `usage` without either setting.
 
+#### Per-request usage audit record
+
+Token histograms record usage only when a response completes. The EPP also
+writes one structured log record per session at session close, at DEFAULT
+verbosity, with the message `request usage audit`. The record carries the
+request ID, model and target model, API surface, fairness ID, outcome
+(`completed`, `evicted`, `not_observed`, `client_disconnect`, `error` or
+`incomplete`), a `partial` flag for sessions that did not complete, the
+merged prompt, completion and total token counts, and `usageSource`:
+`reported` when the parser merged a usage block carrying a count, `salvaged`
+when any merged usage came from a dropped oversized stream line, and
+`missing` when no usage was merged. An empty usage object (`{}`) carries no
+count and records `missing`, not a reported zero. No usage is estimated.
+A cancelled stream that never received a usage block therefore records `usageSource=missing` with zero counts; the
+record states that usage is absent, it does not recover the tokens.
+
+The record is the per-request source for reconciling consumption, including
+interrupted sessions that contribute no histogram observation. Summing the
+histograms and the audit records together double-counts completed requests.
+Emission is once per session lifecycle in-process; a process exit before
+session close emits no record, so consumers keyed by request ID must
+tolerate gaps. Sessions are the denominator: requests rejected before a
+session exists produce no record. The record contains no prompt, completion,
+headers or credentials, and adds no metric labels. Volume is one log line
+per session; control it with log verbosity.
+
 Per-surface p95 latency uses the histogram buckets:
 
 ```promql
