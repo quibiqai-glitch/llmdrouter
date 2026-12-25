@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
+SCRIPT_ROOT=$(dirname "${BASH_SOURCE[0]}")/..
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
 GIE_VERSION="${GIE_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api-inference-extension" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
@@ -918,7 +918,8 @@ verify_caller_auth_validation_failure "a callerAuth value that is not a map" --s
 echo "Caller-auth validation checks passed."
 
 echo "Verifying coordinator validations..."
-coordinator_args=(${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth)
+read -r -a coordinator_args <<<"${coordinator_base_flags}"
+coordinator_args+=(--set router.callerAuth.secretName=caller-auth)
 render_coordinator() {
   "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
     "${coordinator_args[@]}" "$@" || { echo "Coordinator render failed: $*" >&2; exit 1; }
@@ -1028,7 +1029,8 @@ for counts in "0 0 0" "1 0 1" "0 2 2" "1 2 3" "0 - "; do
   stats="http.http-8081.downstream_rq_active: ${client_count}
 http.http-9500.downstream_rq_active: ${gateway_count}
 http.admin.downstream_rq_active: 1"
-  active=unset
+  export stats
+  active="unset"
   eval "${drain_count}"
   if [ "${active}" != "${expected}" ]; then
     echo "graceful drain with client and gateway requests '${client_count} ${gateway_count}': expected '${expected}', got '${active}'"
@@ -1136,7 +1138,8 @@ expect_reject llm-d-router-gateway 'add /v1/run to requestHandler.httpAllowedPat
   "${omni_stage_flags[@]}" "${custom_epp_flags[@]}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/run' > /dev/null || exit 1
 expect_reject llm-d-router-gateway 'is not a valid HTTPRoute name' \
   ${coordinator_gateway_flags} "${omni_stage_flags[@]}" --set 'router.coordinator.config.pipeline.steps[0].params.profile=Thinker_1'
-frontend_args=("${coordinator_args[@]}" ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc)
+read -r -a frontend_flags <<<"${coordinator_frontend_flags}"
+frontend_args=("${coordinator_args[@]}" "${frontend_flags[@]}" --set router.coordinator.config.pipeline.worker_protocol=grpc)
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.enabled must be a boolean' "${coordinator_args[@]}" \
   --set-string router.coordinator.frontend.enabled=false
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.image.registry, repository and tag (or digest) are required' "${coordinator_args[@]}" \
@@ -2156,8 +2159,8 @@ echo "Verifying priority routing discovers each standby through its own ClusterI
 standby_output="${TEMP_DIR}/priority-standby.yaml"
 standby_args=(template ha "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace proxy-ns
   -f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml"
-  --set router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2
-  --set router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local)
+  --set "router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2"
+  --set "router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local")
 "${HELM}" "${standby_args[@]}" --set router.proxy.proxyType=agentgateway > "${standby_output}" || exit 1
 if grep -Fq "name: ha-epp-standby-" "${standby_output}"; then
   echo "Unexpected Envoy standby Service for Agentgateway"
