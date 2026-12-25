@@ -18,6 +18,7 @@ package requestcontrol
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -263,7 +264,10 @@ func TestFlowControlAdmissionController_RealControllerSeam(t *testing.T) {
 
 		err := waitAdmit(t, admitAsync(ctx, h.ac, "overflow-req"))
 		headers := requireDropped(t, err, errcommon.ResourceExhausted, errcommon.RequestDroppedReasonSaturated)
-		assert.Equal(t, "3", headers[errcommon.RetryAfterHeaderKey])
+		secs, err := strconv.ParseInt(headers[errcommon.RetryAfterHeaderKey], 10, 64)
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, secs, int64(3), "retry-after is never below the projection")
+		assert.LessOrEqual(t, secs, int64(4), "retry-after jitter is bounded")
 
 		h.cancel()
 		require.Error(t, waitAdmit(t, filler), "queued filler should be evicted on shutdown")

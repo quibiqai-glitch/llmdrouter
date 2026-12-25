@@ -512,7 +512,7 @@ func TestRequestHeader_LowestClassOverRateRejects(t *testing.T) {
 	e := requireCode(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), errcommon.ResourceExhausted)
 	assert.Equal(t, string(errcommon.RequestDroppedReasonOverQuota), e.Headers[errcommon.RequestDroppedReasonHeaderKey])
 	assert.Equal(t, "batch", e.Headers[ClassHeader])
-	assert.Equal(t, "6", e.Headers[errcommon.RetryAfterHeaderKey], "the request at 0s leaves the 10s window at 10s")
+	assertRetryAfterBetween(t, e, 6, 7, "the request at 0s leaves the 10s window at 10s")
 
 	clock.t = start.Add(10 * time.Second)
 	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), "the request at 0s left the window")
@@ -615,7 +615,7 @@ func TestRequestHeader_LowestClassOverInputRateRejects(t *testing.T) {
 	e := requireCode(t, p.RequestHeader(t.Context(), newRequest("team-i", 400, 10)), errcommon.ResourceExhausted)
 	assert.Equal(t, string(errcommon.RequestDroppedReasonOverQuota), e.Headers[errcommon.RequestDroppedReasonHeaderKey])
 	assert.Equal(t, "batch", e.Headers[ClassHeader])
-	assert.Equal(t, "3", e.Headers[errcommon.RetryAfterHeaderKey], "100 tokens are left, the other 300 refill in 3s")
+	assertRetryAfterBetween(t, e, 3, 4, "100 tokens are left, the other 300 refill in 3s")
 
 	clock.t = clock.t.Add(3 * time.Second)
 	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-i", 400, 10)), "the rejection took no tokens")
@@ -635,7 +635,7 @@ func TestInputRateSettlesToReportedPromptTokens(t *testing.T) {
 	assert.InDelta(t, -130, inputLevel(p, "team-i"), 1e-9, "the 150 tokens the estimate understated are a debt")
 
 	e := requireCode(t, p.RequestHeader(t.Context(), newRequest("team-i", 10, 10)), errcommon.ResourceExhausted)
-	assert.Equal(t, "2", e.Headers[errcommon.RetryAfterHeaderKey], "the debt and the request refill in 1.4s")
+	assertRetryAfterBetween(t, e, 2, 3, "the debt and the request refill in 1.4s")
 }
 
 func TestTokenRatesRefundAbandonedRequestsInFull(t *testing.T) {
@@ -1311,4 +1311,14 @@ func TestUntilNextDay(t *testing.T) {
 			assert.Equal(t, tc.want, untilNextDay(tc.now))
 		})
 	}
+}
+
+// assertRetryAfterBetween checks the decorrelated retry-after hint: never
+// below the projected refill instant, and jitter bounded above it.
+func assertRetryAfterBetween(t *testing.T, e errcommon.Error, minSecs, maxSecs int64, msg string) {
+	t.Helper()
+	secs, err := strconv.ParseInt(e.Headers[errcommon.RetryAfterHeaderKey], 10, 64)
+	require.NoError(t, err, msg)
+	assert.GreaterOrEqual(t, secs, minSecs, msg)
+	assert.LessOrEqual(t, secs, maxSecs, msg)
 }

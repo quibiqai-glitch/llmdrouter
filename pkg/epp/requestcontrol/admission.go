@@ -373,7 +373,7 @@ func translateFlowControlError(err error, poolEmpty func() bool) error {
 		headers := map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)}
 		var capErr *types.QueueCapacityError
 		if errors.As(err, &capErr) {
-			if secs := int64(capErr.RetryAfterHint / time.Second); secs > 0 {
+			if secs := errcommon.RetryAfterSeconds(capErr.RetryAfterHint); secs > 0 {
 				headers[errcommon.RetryAfterHeaderKey] = strconv.FormatInt(secs, 10)
 			}
 		}
