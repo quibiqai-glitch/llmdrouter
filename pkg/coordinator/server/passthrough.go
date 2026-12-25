@@ -219,7 +219,10 @@ var passthroughProxyPool = sync.Pool{New: func() any { return newPassthroughProx
 // trailers-only response is not flushed before END_STREAM, and -1
 // (flush immediately) otherwise.
 func checkoutPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientMethod, clientPath string, markUnsanitizedBody, isGRPC bool) *passthroughProxyEntry {
-	entry := passthroughProxyPool.Get().(*passthroughProxyEntry)
+	return bindPassthroughProxy(passthroughProxyPool.Get().(*passthroughProxyEntry), logger, gatewayURL, transport, requestID, clientMethod, clientPath, markUnsanitizedBody, isGRPC)
+}
+
+func bindPassthroughProxy(entry *passthroughProxyEntry, logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientMethod, clientPath string, markUnsanitizedBody, isGRPC bool) *passthroughProxyEntry {
 	*entry.state = passthroughProxyState{logger: logger, gatewayURL: gatewayURL,
 		requestID: requestID, clientMethod: clientMethod, clientPath: clientPath, markUnsanitizedBody: markUnsanitizedBody}
 	entry.proxy.Transport = transport
@@ -250,8 +253,10 @@ func (e *passthroughProxyEntry) releaseOnReturn() {
 	e.release()
 }
 
+// newPassthroughProxy builds an unpooled proxy for callers that hold it
+// beyond one request; the pooled path is checkoutPassthroughProxy.
 func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientMethod, clientPath string, markUnsanitizedBody bool) *httputil.ReverseProxy {
-	return checkoutPassthroughProxy(logger, gatewayURL, transport, requestID, clientMethod, clientPath, markUnsanitizedBody, false).proxy
+	return bindPassthroughProxy(newPassthroughProxyEntry(), logger, gatewayURL, transport, requestID, clientMethod, clientPath, markUnsanitizedBody, false).proxy
 }
 
 // newPassthroughProxyEntry builds a pooled reverse proxy that streams to the gateway.
