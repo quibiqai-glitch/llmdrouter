@@ -313,6 +313,29 @@ func (s *lruStore) evictBudgetLocked(keep uint64, maxClear int) (clears int, sta
 	}
 }
 
+// maxBudgetClears caps visited-bit clears one budget loop may spend, so a
+// single Add cannot walk the whole index under the write lock. Leftover
+// debt is retried by the next Add; the hand stays where the scan stopped.
+const maxBudgetClears = 8 * maxSecondChances
+
+// evictToBudget drops non-keep nodes while over reports the store over
+// budget, under one write-lock hold. over receives the resident key count
+// because it runs under that lock and must not call store methods; it may
+// read atomics and other structures. The loop stops when over clears, when
+// only the keep run remains (the admitted batch is never dropped for its
+// own budget), or when the clear cap is spent.
+func (s *lruStore) evictToBudget(keep uint64, over func(keys int) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for clears := maxBudgetClears; over(len(s.nodes)); {
+		spent, state := s.evictBudgetLocked(keep, clears)
+		clears -= spent
+		if state != evicted {
+			return
+		}
+	}
+}
+
 // drop unlinks n, moves the hand off it, and runs onEvict.
 func (s *lruStore) drop(n *sieveNode) {
 	if s.hand == n {
