@@ -564,7 +564,8 @@ func (p *proxyBufferPool) Put(buf []byte) {
 	if cap(buf) != proxyBufferSize {
 		return
 	}
-	p.pool.Put(buf[:proxyBufferSize])
+	buf = buf[:proxyBufferSize]
+	p.pool.Put(buf)
 }
 
 // newProxyTransport returns the shared http.RoundTripper for the scheme and
