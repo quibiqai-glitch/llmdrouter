@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -1466,4 +1467,54 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		copy(input2[grpcframe.HeaderLen+oversizedLen:], partial)
 		assert.Equal(t, partial, completeGRPCFrames(ctx, s2, input2, true))
 	})
+}
+
+// Derived totals that would overflow are dropped to zero; the measured
+// components are kept and no wrapped value is recorded.
+func TestMergeUsageCheckedSums(t *testing.T) {
+	dst := fwkrequest.Usage{PromptTokens: math.MaxInt}
+	mergeUsage(&dst, fwkrequest.Usage{CompletionTokens: 1})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 1}, dst)
+
+	dst = fwkrequest.Usage{CompletionTokens: 1}
+	acc := fwkrh.DisjointInputTokens{Uncached: math.MaxInt}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 1}, dst)
+
+	dst = fwkrequest.Usage{CompletionTokens: 5}
+	acc = fwkrh.DisjointInputTokens{Uncached: math.MaxInt, CacheRead: 1}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5, TotalTokens: 5}, dst)
+
+	dst = fwkrequest.Usage{PromptTokens: 10}
+	samples := map[int]int{0: math.MaxInt, 1: 1}
+	mergeSampleCompletionTokens(&dst, &samples, nil, 0)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}, dst)
+
+	// A sum that lands exactly on math.MaxInt is representable and kept.
+	dst = fwkrequest.Usage{PromptTokens: math.MaxInt - 1}
+	mergeUsage(&dst, fwkrequest.Usage{CompletionTokens: 1})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: math.MaxInt - 1, CompletionTokens: 1, TotalTokens: math.MaxInt}, dst)
+
+	// Negative counts are rejected as operands, so no derived total is
+	// recorded from them.
+	dst = fwkrequest.Usage{PromptTokens: -5, CompletionTokens: 10, TotalTokens: 99}
+	mergeUsage(&dst, fwkrequest.Usage{})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: -5, CompletionTokens: 10}, dst)
+
+	dst = fwkrequest.Usage{CompletionTokens: 5}
+	acc = fwkrh.DisjointInputTokens{Uncached: -4, CacheRead: 10}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5, TotalTokens: 5}, dst)
+
+	dst = fwkrequest.Usage{PromptTokens: 10}
+	samples = map[int]int{0: -3}
+	mergeSampleCompletionTokens(&dst, &samples, nil, 0)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}, dst)
+
+	// Invalid disjoint buckets leave prior prompt (stale) and recompute total.
+	dst = fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5}
+	acc = fwkrh.DisjointInputTokens{Uncached: math.MaxInt, CacheRead: 1}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55}, dst)
 }

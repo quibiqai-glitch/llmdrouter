@@ -19,6 +19,7 @@ package usage
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -39,6 +40,10 @@ func TestPromptTokens(t *testing.T) {
 		{name: "messages with string buckets", block: map[string]any{"input_tokens": "3", "cache_read_input_tokens": "40", "cache_creation_input_tokens": "5"}, want: 48, ok: true},
 		{name: "chat prompt_tokens ignores messages cache fields", block: map[string]any{"prompt_tokens": 12.0, "cache_read_input_tokens": 40.0}, want: 12, ok: true},
 		{name: "output only (messages delta)", block: map[string]any{"output_tokens": 5.0}, ok: false},
+		{name: "bucket sum overflow", block: map[string]any{"input_tokens": "9223372036854775807", "cache_read_input_tokens": 1.0}, ok: false},
+		{name: "bucket sum exact fit", block: map[string]any{"input_tokens": "9223372036854775806", "cache_read_input_tokens": 1.0}, want: math.MaxInt, ok: true},
+		{name: "creation bucket overflow", block: map[string]any{"input_tokens": "9223372036854775806", "cache_read_input_tokens": 1.0, "cache_creation_input_tokens": 1.0}, ok: false},
+		{name: "creation bucket exact fit", block: map[string]any{"input_tokens": "9223372036854775805", "cache_read_input_tokens": 1.0, "cache_creation_input_tokens": 1.0}, want: math.MaxInt, ok: true},
 		{name: "not an object", block: nil, ok: false},
 	}
 	for _, tc := range tests {

@@ -234,7 +234,9 @@ func (s *usageSalvager) finish() *fwkrequest.Usage {
 
 // parseSalvagedUsage decodes a usage object covering the OpenAI chat
 // (prompt_tokens/completion_tokens), Responses, and Anthropic
-// (input_tokens/output_tokens) field namings.
+// (input_tokens/output_tokens) field namings. Every count is read through
+// usage.Count, so salvaged usage never contains a value the validated
+// parser would reject.
 func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 	var fields map[string]any
 	if err := json.Unmarshal(obj, &fields); err != nil {
@@ -243,8 +245,8 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 	prompt, _ := usagepkg.PromptTokens(fields)
 	var completion int
 	for _, key := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
-		if f, ok := fields[key].(float64); ok {
-			completion = int(f)
+		if n, ok := usagepkg.Count(fields[key]); ok {
+			completion = n
 			break
 		}
 	}
@@ -255,19 +257,18 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 		PromptTokens:     prompt,
 		CompletionTokens: completion,
 	}
-	if f, ok := fields[reqcommon.FieldTotalTokens].(float64); ok {
-		usage.TotalTokens = int(f)
-	}
-	if usage.TotalTokens == 0 {
-		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	if total, ok := usagepkg.Count(fields[reqcommon.FieldTotalTokens]); ok && total != 0 {
+		usage.TotalTokens = total
+	} else if total, ok := checkedTokenSum(usage.PromptTokens, usage.CompletionTokens); ok {
+		usage.TotalTokens = total
 	}
 	if cached, ok := usagepkg.CachedTokens(fields); ok {
-		usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: cached}
+		usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: min(cached, prompt)}
 	}
 	// Anthropic reports the cache read at the root of the usage object.
 	if usage.PromptTokenDetails == nil {
-		if f, ok := fields[reqcommon.FieldCacheReadInputTokens].(float64); ok && int(f) != 0 {
-			usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: int(f)}
+		if cached, ok := usagepkg.Count(fields[reqcommon.FieldCacheReadInputTokens]); ok && cached != 0 {
+			usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: min(cached, prompt)}
 		}
 	}
 	return usage

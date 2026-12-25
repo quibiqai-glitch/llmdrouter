@@ -18,6 +18,7 @@ package usage
 
 import (
 	"encoding/json"
+	"math"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
@@ -83,5 +84,8 @@ func PromptTokens(block any) (int, bool) {
 	// Cache buckets are best-effort; a malformed bucket counts as zero.
 	read, _ := Count(fields[reqcommon.FieldCacheReadInputTokens])
 	created, _ := Count(fields[reqcommon.FieldCacheCreationInputTokens])
+	if read > math.MaxInt-n || created > math.MaxInt-n-read {
+		return 0, false
+	}
 	return n + read + created, true
 }

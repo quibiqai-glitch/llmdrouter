@@ -590,3 +590,46 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 	assert.Equal(t, 999, reqCtx.Usage.CompletionTokens)
 	assert.Equal(t, 1998, reqCtx.Usage.TotalTokens)
 }
+
+// Salvaged counts go through the same validation as parsed usage: a
+// negative, fractional, or out-of-range count is dropped, never recorded,
+// and a string count is read the way the validated parser reads it.
+func TestSalvageUsageRejectsInvalidCounts(t *testing.T) {
+	usage := func(prompt, completion, total, cached int) *fwkrequest.Usage {
+		u := &fwkrequest.Usage{PromptTokens: prompt, CompletionTokens: completion, TotalTokens: total}
+		if cached >= 0 {
+			u.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: cached}
+		}
+		return u
+	}
+	tests := []struct {
+		name string
+		obj  string
+		want *fwkrequest.Usage
+	}{
+		{"negative completion", `{"prompt_tokens":10,"completion_tokens":-5}`, usage(10, 0, 10, -1)},
+		{"fractional completion", `{"prompt_tokens":10,"completion_tokens":10.9}`, usage(10, 0, 10, -1)},
+		{"huge completion", `{"prompt_tokens":10,"completion_tokens":1e30}`, usage(10, 0, 10, -1)},
+		{"string completion", `{"prompt_tokens":10,"completion_tokens":"123"}`, usage(10, 123, 133, -1)},
+		{"string grammar plus", `{"prompt_tokens":10,"completion_tokens":"+5"}`, usage(10, 5, 15, -1)},
+		{"string grammar exponent", `{"prompt_tokens":10,"completion_tokens":"1e3"}`, usage(10, 1000, 1010, -1)},
+		{"string grammar decimal", `{"prompt_tokens":10,"completion_tokens":"100.0"}`, usage(10, 100, 110, -1)},
+		{"invalid total falls back to sum", `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":-1}`, usage(10, 5, 15, -1)},
+		{"string total kept", `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":"99"}`, usage(10, 5, 99, -1)},
+		{"sum overflow drops total", `{"prompt_tokens":"9223372036854775807","completion_tokens":1}`, usage(9223372036854775807, 1, 0, -1)},
+		{"invalid primary falls through to alias", `{"prompt_tokens":10,"completion_tokens":-5,"output_tokens":7}`, usage(10, 7, 17, -1)},
+		{"valid zero primary wins over alias", `{"prompt_tokens":10,"completion_tokens":0,"output_tokens":7}`, usage(10, 0, 10, -1)},
+		{"negative cache read dropped", `{"input_tokens":30,"output_tokens":5,"cache_read_input_tokens":-3}`, usage(30, 5, 35, -1)},
+		{"string cache read kept", `{"prompt_tokens":30,"completion_tokens":5,"cache_read_input_tokens":"12"}`, usage(30, 5, 35, 12)},
+		{"cached details clamped to prompt", `{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":40}}`, usage(10, 5, 15, 10)},
+		{"root cache read clamped to prompt", `{"prompt_tokens":10,"completion_tokens":5,"cache_read_input_tokens":40}`, usage(10, 5, 15, 10)},
+		{"duplicate keys last wins", `{"prompt_tokens":10,"prompt_tokens":20,"completion_tokens":5}`, usage(20, 5, 25, -1)},
+		{"zero total falls back to sum", `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":0}`, usage(10, 5, 15, -1)},
+		{"all invalid", `{"prompt_tokens":-1,"completion_tokens":-5}`, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, parseSalvagedUsage([]byte(tc.obj)))
+		})
+	}
+}
