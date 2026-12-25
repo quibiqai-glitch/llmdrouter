@@ -56,11 +56,11 @@ func proxiedBefore(t *testing.T, route string) [2]float64 {
 // non-inference response the shared buffer pool copies.
 func TestProxiedMetricsCatchAll(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("hel"))
+		_, _ = w.Write([]byte("abc"))
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
-		_, _ = w.Write([]byte("lo"))
+		_, _ = w.Write([]byte("de"))
 	}))
 	defer upstream.Close()
 	upstreamURL, err := url.Parse(upstream.URL)
@@ -74,8 +74,8 @@ func TestProxiedMetricsCatchAll(t *testing.T) {
 	interceptedBefore := proxiedBefore(t, "intercepted")
 	recorder := httptest.NewRecorder()
 	s.createRoutes().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
-	if recorder.Code != http.StatusOK || recorder.Body.String() != "hello" {
-		t.Fatalf("catch-all response = %d %q, want 200 hello", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "abcde" {
+		t.Fatalf("catch-all response = %d %q, want 200 abcde", recorder.Code, recorder.Body.String())
 	}
 	if got := proxiedDelta(t, "catch_all", catchAllBefore); got != [2]float64{1, 5} {
 		t.Fatalf("catch_all delta = %v, want [1 5]", got)

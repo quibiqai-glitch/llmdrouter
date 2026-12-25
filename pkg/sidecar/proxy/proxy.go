@@ -425,6 +425,14 @@ func NewProxy(config Config) *Server {
 		nixlRequestIDFn:         newNIXLV2RequestID,
 	}
 
+	// Host gauges start at their configured counts so a scrape before the
+	// first request reads zero prefiller/encoder hosts, not an absent
+	// series. The decoder count is the data-parallel size: each rank is a
+	// distinct host:port with its own proxy handler.
+	metrics.SetProxyHosts(metrics.RolePrefiller, 0)
+	metrics.SetProxyHosts(metrics.RoleEncoder, 0)
+	metrics.SetProxyHosts(metrics.RoleDecoder, max(1, config.DataParallelSize))
+
 	server.setKVConnector()
 	if config.UseTLSForPrefiller {
 		server.prefillerURLPrefix = "https://"
@@ -738,7 +746,6 @@ func (s *Server) createRoutes() http.Handler {
 
 	s.decoderProxy = s.createDecoderProxyHandler(s.config.DecoderURL, s.config.InsecureSkipVerifyForDecoder)
 
-	metrics.SetProxyHosts(metrics.RoleDecoder, 1)
 	// The catch-all bypasses the intercepted handler, so it records its own
 	// proxied response; together the two routes are every response the
 	// sidecar proxies to a client.
