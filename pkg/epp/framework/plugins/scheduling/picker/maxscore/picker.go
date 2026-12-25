@@ -62,7 +62,7 @@ const (
 var _ fwksched.Picker = &MaxScorePicker{}
 
 // MaxScorePickerFactory defines the factory function for MaxScorePicker.
-func MaxScorePickerFactory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+func MaxScorePickerFactory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	parameters := picker.PickerParameters{MaxNumOfEndpoints: picker.DefaultMaxNumOfEndpoints}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&parameters); err != nil {
@@ -70,7 +70,21 @@ func MaxScorePickerFactory(name string, rawParameters *json.Decoder, _ fwkplugin
 		}
 	}
 
-	return NewMaxScorePicker(parameters.MaxNumOfEndpoints).WithName(name), nil
+	p := NewMaxScorePicker(parameters.MaxNumOfEndpoints).WithName(name)
+	if handle != nil && handle.Metrics() != nil {
+		if err := registerMetrics(handle.Metrics(), p); err != nil {
+			return nil, err
+		}
+		// The handle context ends with the configuration that created this
+		// picker; stop exporting its counters then.
+		if ctx := handle.Context(); ctx != nil {
+			go func() {
+				<-ctx.Done()
+				pickerStatsCollectorInstance.unregister(p)
+			}()
+		}
+	}
+	return p, nil
 }
 
 // NewMaxScorePicker initializes a new MaxScorePicker and returns its pointer.

@@ -31,3 +31,11 @@ The plugin config supports:
 
 > [!TIP]
 > In most production scenarios, `maxNumOfEndpoints` is left at its default value of `1` to select a single target endpoint for the request.
+
+## Metrics
+
+The picker exports counters under the `llm_d_epp_max_score_picker_` prefix, labelled by `plugin_name`:
+`picks_total` by selection `path` (`argmax`, or the `sort_*` reason sorting served the pick),
+`pool_size_picks_total` by `selection` and candidate `pool_size` bucket, `top_tier_picks_total` by
+highest-scoring tier size bucket (`unknown` where tier selection did not establish the size), and
+`tie_at_cutoff_total`. See [docs/metrics.md](../../../../../../../docs/metrics.md) for the full table.
