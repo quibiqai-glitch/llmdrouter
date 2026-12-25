@@ -395,10 +395,12 @@ func decodeBoundedRaw(dec *msgpack.Decoder, extraKeys bool) ([]byte, error) {
 }
 
 // mapKey is one map-encoded event field name. For fixed-string and Str8 keys
-// up to maxMapKeyBytes, raw borrows the caller's stack buffer and is valid
+// up to maxMapKeyBytes, raw borrows the caller's reusable buffer and is valid
 // only until the next key is read: it may be compared within its own loop
-// iteration, never stored. Longer Str8 keys keep their payload in raw as an
-// owned slice. Every other encoding (Str16/Str32, binary, nil, non-string)
+// iteration, never stored. The buffer is not free: escape analysis moves it
+// to the heap, so benchmarks show one allocation per event for it. Longer
+// Str8 keys keep their payload in raw as an owned slice. Every other
+// encoding (Str16/Str32, binary, nil, non-string)
 // goes through decodeString exactly as a plain string key did, in owned.
 // String copies, so deferred fields and error messages own their name.
 type mapKey struct {
@@ -425,8 +427,10 @@ func (k mapKey) String() string {
 }
 
 // decodeMapKey reads one field name. A borrowed key returns its length and
-// leaves the bytes in buf; the caller builds the mapKey view itself, so no
-// slice of the caller's buffer is returned. Longer Str8 keys return their
+// leaves the bytes in buf; the caller builds the mapKey view itself. That
+// view keeps buf reachable for the iteration, and buf escapes to the heap
+// in benchmarks, so borrowing avoids a string allocation per key but does
+// not make the buffer itself allocation-free. Longer Str8 keys return their
 // payload as raw, and other encodings return the decodeString result as
 // owned. Exactly one of the three results is set.
 func decodeMapKey(dec *msgpack.Decoder, buf *[maxMapKeyBytes]byte) (borrowed int, raw []byte, owned string, err error) {
