@@ -202,3 +202,36 @@ func TestMapKeyErrorsKeepFieldName(t *testing.T) {
 		require.ErrorContains(t, err, "map-encoded event field name")
 	})
 }
+
+// Every known field name must borrow the reusable buffer: shrinking
+// maxMapKeyBytes below the longest name (28) silently reintroduces
+// one allocation per long key with no correctness change.
+func TestDecodeMapKeyBorrowsKnownFieldNames(t *testing.T) {
+	for _, name := range []string{
+		"type", "block_hashes", "parent_block_hash", "token_ids",
+		"block_size", "lora_id", "medium", "lora_name", "extra_keys",
+		"group_idx", "kv_cache_spec_kind",
+		"kv_cache_spec_sliding_window", "locality", "ownership",
+		"session_id", "mm_routing_spans", "request_cache_salt",
+		"cache_salt",
+	} {
+		for _, writeKey := range []func(*bytes.Buffer, string){
+			func(buf *bytes.Buffer, key string) {
+				buf.WriteByte(0xa0 | byte(len(key))) // fixed-string
+				buf.WriteString(key)
+			},
+			writeStr8Key,
+		} {
+			var buf bytes.Buffer
+			writeKey(&buf, name)
+			var keyBuf [maxMapKeyBytes]byte
+			borrowed, raw, owned, err := decodeMapKey(
+				msgpack.NewDecoder(&buf), &keyBuf)
+			require.NoError(t, err, name)
+			require.Equal(t, len(name), borrowed, name)
+			require.Nil(t, raw, name)
+			require.Empty(t, owned, name)
+			require.Equal(t, name, string(keyBuf[:borrowed]))
+		}
+	}
+}
