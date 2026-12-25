@@ -204,6 +204,43 @@ func TestRequestBodyReservationConcurrentRetainRelease(t *testing.T) {
 	assert.Zero(t, budget.UsedBytes())
 }
 
+// TestRequestBodyReservationHammerSingleRetainedRelease pins idempotence at
+// a small holder count: with only the initial holder and one retained
+// handle live, hammering the retained release must decrement exactly once,
+// so the charge survives until the initial holder releases. A release that
+// decremented on every call would cross zero during the hammer and return
+// the bytes early.
+func TestRequestBodyReservationHammerSingleRetainedRelease(t *testing.T) {
+	t.Parallel()
+
+	budget := NewRequestBodyBudget(128)
+	require.True(t, budget.TryReserve(64))
+	res := budget.NewReservation(64)
+	release := res.Retain()
+
+	const callers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			release()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	// The initial holder is still live, so the charge must not have moved.
+	assert.EqualValues(t, 64, budget.UsedBytes())
+	assert.EqualValues(t, 1, res.refs.Load())
+
+	res.Release()
+	assert.Zero(t, budget.UsedBytes())
+	assert.Zero(t, res.refs.Load())
+}
+
 var benchRelease func()
 
 // BenchmarkRequestBodyReservationRetainRelease measures one Retain plus its
