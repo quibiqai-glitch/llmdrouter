@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -153,25 +154,46 @@ func TestRequestBodyReservationConcurrentRetainRelease(t *testing.T) {
 	require.True(t, budget.TryReserve(64))
 	res := budget.NewReservation(64)
 
+	// Retain concurrently from many goroutines.
 	const holders = 32
 	releases := make([]func(), holders)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
 	for i := range releases {
-		releases[i] = res.Retain()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			releases[i] = res.Retain()
+		}()
 	}
+	close(start)
+	wg.Wait()
 	res.Release()
 	assert.EqualValues(t, 64, budget.UsedBytes())
 
-	done := make(chan struct{}, holders)
-	for _, release := range releases {
-		go func() {
-			// Each release is idempotent, including under concurrent calls.
-			release()
-			release()
-			done <- struct{}{}
-		}()
+	// Hammer one handle from many goroutines at once: exactly one of those
+	// calls may decrement, so the charge must survive while other holders live.
+	hammer := func(release func()) {
+		const callers = 16
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				release()
+			}()
+		}
+		close(start)
+		wg.Wait()
 	}
-	for range holders {
-		<-done
+	hammer(releases[0])
+	assert.EqualValues(t, 64, budget.UsedBytes())
+
+	for _, release := range releases[1:] {
+		hammer(release)
 	}
 	assert.Zero(t, budget.UsedBytes())
 
