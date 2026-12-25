@@ -376,7 +376,7 @@ func (r *recordingReader) UnreadByte() error {
 	return nil
 }
 
-func decodeBoundedRaw(dec *msgpack.Decoder, name string) ([]byte, error) {
+func decodeBoundedRaw(dec *msgpack.Decoder, extraKeys bool) ([]byte, error) {
 	reader := dec.Buffered()
 	scanner, ok := reader.(io.ByteScanner)
 	if !ok {
@@ -386,12 +386,78 @@ func decodeBoundedRaw(dec *msgpack.Decoder, name string) ([]byte, error) {
 	dec.ResetReader(recording)
 	limit := maxDecodeDepth
 	// Typed extra keys use the depth limit after the outer and item arrays.
-	if name == "extra_keys" {
+	if extraKeys {
 		limit += 2
 	}
 	err := skipValueWithDepth(dec, limit)
 	dec.ResetReader(reader)
 	return recording.data, err
+}
+
+// mapKey is one map-encoded event field name. For fixed-string and Str8 keys
+// up to maxMapKeyBytes, raw borrows the caller's stack buffer and is valid
+// only until the next key is read: it may be compared within its own loop
+// iteration, never stored. Longer Str8 keys keep their payload in raw as an
+// owned slice. Every other encoding (Str16/Str32, binary, nil, non-string)
+// goes through decodeString exactly as a plain string key did, in owned.
+// String copies, so deferred fields and error messages own their name.
+type mapKey struct {
+	raw   []byte
+	owned string
+}
+
+// maxMapKeyBytes covers the longest known field name,
+// "kv_cache_spec_sliding_window" (28 bytes), with room to spare.
+const maxMapKeyBytes = 32
+
+func (k mapKey) is(name string) bool {
+	if k.raw != nil {
+		return string(k.raw) == name
+	}
+	return k.owned == name
+}
+
+func (k mapKey) String() string {
+	if k.raw != nil {
+		return string(k.raw)
+	}
+	return k.owned
+}
+
+// decodeMapKey reads one field name. A borrowed key returns its length and
+// leaves the bytes in buf; the caller builds the mapKey view itself, so no
+// slice of the caller's buffer is returned. Longer Str8 keys return their
+// payload as raw, and other encodings return the decodeString result as
+// owned. Exactly one of the three results is set.
+func decodeMapKey(dec *msgpack.Decoder, buf *[maxMapKeyBytes]byte) (borrowed int, raw []byte, owned string, err error) {
+	code, err := dec.PeekCode()
+	if err != nil {
+		return -1, nil, "", err
+	}
+	if !msgpcode.IsFixedString(code) && code != msgpcode.Str8 {
+		name, err := decodeString(dec)
+		return -1, nil, name, err
+	}
+	// Fixed-string and Str8 headers bound the length to 255 bytes, so the
+	// declared length cannot force a large allocation.
+	length, err := dec.DecodeBytesLen()
+	if err != nil {
+		return -1, nil, "", err
+	}
+	if length < 0 || length > 255 {
+		return -1, nil, "", fmt.Errorf("invalid map key length: %d", length)
+	}
+	if length <= maxMapKeyBytes {
+		if err := dec.ReadFull(buf[:length]); err != nil {
+			return -1, nil, "", err
+		}
+		return length, nil, "", nil
+	}
+	payload := make([]byte, length)
+	if err := dec.ReadFull(payload); err != nil {
+		return -1, nil, "", err
+	}
+	return -1, payload, "", nil
 }
 
 func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevents.GenericEvent, error) {
@@ -403,14 +469,19 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 	fields := typedEventFields{}
 	// Buffer fields before the tag because the tag defines their schema.
 	var deferred []rawTypedMapField
+	var keyBuf [maxMapKeyBytes]byte
 	for range fieldCount {
-		name, err := decodeString(dec)
+		borrowed, raw, owned, err := decodeMapKey(dec, &keyBuf)
 		if err != nil {
 			return nil, fmt.Errorf("map-encoded event field name: %w", err)
 		}
+		key := mapKey{raw: raw, owned: owned}
+		if borrowed >= 0 {
+			key.raw = keyBuf[:borrowed]
+		}
 
 		switch {
-		case name == "type":
+		case key.is("type"):
 			if fields.hasTag {
 				return nil, fmt.Errorf("map-encoded event has more than one %q tag", "type")
 			}
@@ -418,29 +489,29 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 			fields.hasTag = err == nil
 			if err == nil && isKnownVLLMEventTag(fields.tag) {
 				for _, field := range deferred {
-					if err := decodeTypedMapField(msgpack.NewDecoder(bytes.NewReader(field.value)), field.name, fields.tag, &fields, schema); err != nil {
+					if err := decodeTypedMapField(msgpack.NewDecoder(bytes.NewReader(field.value)), mapKey{owned: field.name}, fields.tag, &fields, schema); err != nil {
 						return nil, fmt.Errorf("map-encoded event field %q: %w", field.name, err)
 					}
 				}
 			}
 			deferred = nil
 		case !fields.hasTag:
-			if _, knownField := findTypedMapFieldDecoder(eventTagBlockStored, name, schema); !knownField {
+			if _, knownField := findTypedMapFieldDecoder(eventTagBlockStored, key, schema); !knownField {
 				err = skipValue(dec)
 				break
 			}
-			value, decodeErr := decodeBoundedRaw(dec, name)
+			value, decodeErr := decodeBoundedRaw(dec, key.is("extra_keys"))
 			if decodeErr != nil {
-				return nil, fmt.Errorf("map-encoded event field %q: %w", name, decodeErr)
+				return nil, fmt.Errorf("map-encoded event field %q: %w", key.String(), decodeErr)
 			}
-			deferred = append(deferred, rawTypedMapField{name: name, value: value})
+			deferred = append(deferred, rawTypedMapField{name: key.String(), value: value})
 		case isKnownVLLMEventTag(fields.tag):
-			err = decodeTypedMapField(dec, name, fields.tag, &fields, schema)
+			err = decodeTypedMapField(dec, key, fields.tag, &fields, schema)
 		default:
 			err = skipValue(dec)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("map-encoded event field %q: %w", name, err)
+			return nil, fmt.Errorf("map-encoded event field %q: %w", key.String(), err)
 		}
 	}
 
@@ -469,15 +540,15 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 	}
 }
 
-func findTypedMapFieldDecoder(tag, name string, schema *eventWireSchema) (eventFieldDecoder, bool) {
+func findTypedMapFieldDecoder(tag string, key mapKey, schema *eventWireSchema) (eventFieldDecoder, bool) {
 	for _, field := range typedFieldDecoders(tag, schema) {
-		if field.name == name {
+		if key.is(field.name) {
 			return field, true
 		}
 	}
 	if tag == eventTagBlockStored {
 		for _, field := range schema.storedMapOnlyFields {
-			if field.name == name {
+			if key.is(field.name) {
 				return field, true
 			}
 		}
@@ -487,12 +558,12 @@ func findTypedMapFieldDecoder(tag, name string, schema *eventWireSchema) (eventF
 
 func decodeTypedMapField(
 	dec *msgpack.Decoder,
-	name string,
+	key mapKey,
 	tag string,
 	fields *typedEventFields,
 	schema *eventWireSchema,
 ) error {
-	if field, ok := findTypedMapFieldDecoder(tag, name, schema); ok {
+	if field, ok := findTypedMapFieldDecoder(tag, key, schema); ok {
 		return field.decode(dec, fields)
 	}
 	return skipValue(dec)
