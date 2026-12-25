@@ -40,22 +40,31 @@ func (r *InferenceRequest) InitializeAttributeStore() {
 //
 // Both methods record the rejection they report, so a caller that denies an
 // access does not also have to count it.
+//
+// The generation is the stamp the scope was issued under (see
+// WithAttributeScope). It travels by value on the request copy, so a copy
+// retained past its invocation presents its old stamp and the scope can
+// fail it closed once the issuer has moved on, without the stamp itself
+// allocating.
 type AttributeScope interface {
 	// AllowPut reports whether the plugin declared key in Produces().
-	AllowPut(key fwkplugin.DataKey) bool
+	AllowPut(key fwkplugin.DataKey, generation uint64) bool
 	// AllowGet reports whether the plugin declared key in Consumes(), or in
 	// Produces() since a producer may read back its own output.
-	AllowGet(key fwkplugin.DataKey) bool
+	AllowGet(key fwkplugin.DataKey, generation uint64) bool
 	// Declares answers the same question as AllowGet without recording a
 	// rejection, for enumerating the store. Listing a key the plugin may not
 	// read is not an access, so it counts as no violation.
-	Declares(key fwkplugin.DataKey) bool
+	Declares(key fwkplugin.DataKey, generation uint64) bool
 }
 
 // WithAttributeScope returns a shallow copy of the request whose attribute
 // access is confined to what scope allows. The copy shares the backing store,
 // so an allowed write is visible to the framework and to every later plugin.
-// A nil scope returns the request unchanged, leaving it unconfined.
+// A nil scope returns the request unchanged, leaving it unconfined. The
+// generation is stored by value on the copy and presented to scope on every
+// access; an issuer that reuses one scope across invocations stamps each
+// copy with a fresh generation so a retained copy fails closed.
 //
 // The store and the header map are materialized on the receiver before the
 // copy is taken. A shallow copy cannot propagate an assignment to a field, and
@@ -63,17 +72,29 @@ type AttributeScope interface {
 // Headers before setting one), so an allocation that landed on the copy would
 // be dropped when the plugin returned. A caller sharing the request across
 // goroutines materializes both first, as the data-producer executor does.
-func (r *InferenceRequest) WithAttributeScope(scope AttributeScope) *InferenceRequest {
+func (r *InferenceRequest) WithAttributeScope(scope AttributeScope, generation uint64) *InferenceRequest {
 	if r == nil || scope == nil {
 		return r
 	}
+	var scoped InferenceRequest
+	r.CopyWithAttributeScope(&scoped, scope, generation)
+	return &scoped
+}
+
+// CopyWithAttributeScope writes the shallow copy WithAttributeScope returns
+// into dst instead of allocating it. dst is overwritten in full, so a caller
+// reusing one dst across sequential invocations must not retain a previous
+// copy past the next call, and must not hand dst to a goroutine it may
+// abandon while reusing it. The store and header map are materialized on the
+// receiver first, for the reason WithAttributeScope documents.
+func (r *InferenceRequest) CopyWithAttributeScope(dst *InferenceRequest, scope AttributeScope, generation uint64) {
 	r.InitializeAttributeStore()
 	if r.Headers == nil {
 		r.Headers = map[string]string{}
 	}
-	scoped := *r
-	scoped.scope = scope
-	return &scoped
+	*dst = *r
+	dst.scope = scope
+	dst.scopeGeneration = generation
 }
 
 // PutAttribute stores value at key in the request's attribute store.
@@ -89,7 +110,7 @@ func (r *InferenceRequest) WithAttributeScope(scope AttributeScope) *InferenceRe
 // error return surface it through Violations; the rest leave the counter as the
 // only signal, matching endpoint attributes.
 func (r *InferenceRequest) PutAttribute(key fwkplugin.DataKey, value any) {
-	if r.scope != nil && !r.scope.AllowPut(key) {
+	if r.scope != nil && !r.scope.AllowPut(key, r.scopeGeneration) {
 		return
 	}
 	r.InitializeAttributeStore()
@@ -128,7 +149,7 @@ func (d DynamicRequestAttribute) resolve() (any, bool) {
 // A read the request's scope rejects resolves as absent.
 // Prefer ReadRequestAttribute for type-safe access.
 func (r *InferenceRequest) GetAttribute(key fwkplugin.DataKey) (any, bool) {
-	if r.scope != nil && !r.scope.AllowGet(key) {
+	if r.scope != nil && !r.scope.AllowGet(key, r.scopeGeneration) {
 		return nil, false
 	}
 	if r.attributes == nil {
@@ -163,7 +184,7 @@ func (r *InferenceRequest) AttributeKeys() []fwkplugin.DataKey {
 	// PutAttribute is the only writer, so every key is a DataKey.
 	r.attributes.Range(func(k, _ any) bool {
 		key := k.(fwkplugin.DataKey)
-		if r.scope == nil || r.scope.Declares(key) {
+		if r.scope == nil || r.scope.Declares(key, r.scopeGeneration) {
 			keys = append(keys, key)
 		}
 		return true
