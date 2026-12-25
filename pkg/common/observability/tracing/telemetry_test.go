@@ -930,3 +930,65 @@ func TestTracerEnabledScopes(t *testing.T) {
 		}
 	})
 }
+
+// A provider installed after the first lookup must take over: spans started
+// after the swap record on the new provider.
+func TestTracerCacheFollowsProviderSwap(t *testing.T) {
+	// Mutates process globals; never call t.Parallel here.
+	origTP := otel.GetTracerProvider()
+	t.Cleanup(func() {
+		enabledScopes.Store(nil)
+		otel.SetTracerProvider(origTP)
+	})
+	enabledScopes.Store(nil)
+
+	first := tracetest.NewSpanRecorder()
+	tp1 := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(first))
+	t.Cleanup(func() { _ = tp1.Shutdown(context.Background()) })
+	otel.SetTracerProvider(tp1)
+	if Tracer("llm-d-router/cache-test") != Tracer("llm-d-router/cache-test") {
+		t.Fatal("repeated Tracer lookups for one scope returned different tracers")
+	}
+	_, span := Tracer("llm-d-router/cache-test").Start(context.Background(), "before-swap")
+	span.End()
+	if len(first.Ended()) != 1 {
+		t.Fatalf("first recorder has %d spans, want 1", len(first.Ended()))
+	}
+
+	second := tracetest.NewSpanRecorder()
+	tp2 := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(second))
+	t.Cleanup(func() { _ = tp2.Shutdown(context.Background()) })
+	otel.SetTracerProvider(tp2)
+	_, span = Tracer("llm-d-router/cache-test").Start(context.Background(), "after-swap")
+	span.End()
+	if len(second.Ended()) != 1 || second.Ended()[0].Name() != "after-swap" {
+		t.Fatalf("second recorder has %v spans, want the after-swap span", second.Ended())
+	}
+	if len(first.Ended()) != 1 {
+		t.Fatalf("first recorder has %d spans after swap, want still 1", len(first.Ended()))
+	}
+}
+
+type uncomparableProvider struct {
+	trace.TracerProvider
+	extra any
+}
+
+// A provider whose value is not comparable must not be cached or compared:
+// the second lookup panics if it is.
+func TestTracerUncomparableProvider(t *testing.T) {
+	origTP := otel.GetTracerProvider()
+	t.Cleanup(func() { enabledScopes.Store(nil); otel.SetTracerProvider(origTP) })
+	enabledScopes.Store(nil)
+	otel.SetTracerProvider(uncomparableProvider{
+		TracerProvider: sdktrace.NewTracerProvider(), extra: []int{1},
+	})
+	firstTracer := Tracer("llm-d-router/cache-test")
+	secondTracer := Tracer("llm-d-router/cache-test")
+	if firstTracer == nil || secondTracer == nil {
+		t.Fatal("Tracer returned nil for an uncomparable provider")
+	}
+	if snap := tracerCache.Load(); snap != nil && snap.provider == otel.GetTracerProvider() {
+		t.Fatal("uncomparable provider was cached")
+	}
+}

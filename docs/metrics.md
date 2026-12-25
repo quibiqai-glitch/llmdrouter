@@ -164,6 +164,7 @@ lifecycle handled by the router.
 | `llm_d_epp_request_streaming_itl_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Inter-token latency for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_body_fields_sanitized_total` | Counter | `component`, `route`, `action` | External text requests where EPP stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. |
 | `llm_d_epp_trusted_caller_auth_failures_total` | Counter | `check`, `reason` | Failed trusted caller authentication checks. `check` is `body_fields` for `x-llm-d-trusted-caller-auth` verification of router-owned body fields, or `routing_headers` for `x-llm-d-trusted-routing-auth` verification of protected routing headers. `reason` is `missing`, `malformed`, `expired`, or `invalid`. |
+| `llm_d_tracer_calls_total` | Counter | `excluded` | Tracer resolutions in every binary (EPP, coordinator, sidecar). `excluded="true"` counts resolutions for scopes `OTEL_TRACES_ENABLED_SCOPES` leaves out. The tracing-on share is the `excluded="false"` share of the total. |
 
 Requests answered locally by a responder, such as `GET /v1/models`, are not counted in
 `llm_d_epp_request_total` or `llm_d_epp_request_size_bytes`. A responder error is counted in
