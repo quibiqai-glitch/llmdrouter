@@ -42,6 +42,8 @@ func TestPromptTokens(t *testing.T) {
 		{name: "output only (messages delta)", block: map[string]any{"output_tokens": 5.0}, ok: false},
 		{name: "bucket sum overflow", block: map[string]any{"input_tokens": "9223372036854775807", "cache_read_input_tokens": 1.0}, ok: false},
 		{name: "bucket sum exact fit", block: map[string]any{"input_tokens": "9223372036854775806", "cache_read_input_tokens": 1.0}, want: math.MaxInt, ok: true},
+		{name: "creation bucket overflow", block: map[string]any{"input_tokens": "9223372036854775806", "cache_read_input_tokens": 1.0, "cache_creation_input_tokens": 1.0}, ok: false},
+		{name: "creation bucket exact fit", block: map[string]any{"input_tokens": "9223372036854775805", "cache_read_input_tokens": 1.0, "cache_creation_input_tokens": 1.0}, want: math.MaxInt, ok: true},
 		{name: "not an object", block: nil, ok: false},
 	}
 	for _, tc := range tests {

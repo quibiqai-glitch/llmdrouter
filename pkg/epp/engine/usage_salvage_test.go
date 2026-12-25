@@ -624,6 +624,7 @@ func TestSalvageUsageRejectsInvalidCounts(t *testing.T) {
 		{"cached details clamped to prompt", `{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":40}}`, usage(10, 5, 15, 10)},
 		{"root cache read clamped to prompt", `{"prompt_tokens":10,"completion_tokens":5,"cache_read_input_tokens":40}`, usage(10, 5, 15, 10)},
 		{"duplicate keys last wins", `{"prompt_tokens":10,"prompt_tokens":20,"completion_tokens":5}`, usage(20, 5, 25, -1)},
+		{"zero total falls back to sum", `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":0}`, usage(10, 5, 15, -1)},
 		{"all invalid", `{"prompt_tokens":-1,"completion_tokens":-5}`, nil},
 	}
 	for _, tc := range tests {
