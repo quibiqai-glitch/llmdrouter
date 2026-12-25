@@ -162,13 +162,13 @@ func startBlockingGRPC(t *testing.T, sd GRPCShutdown) *blockingGRPC {
 	return b
 }
 
-func (b *blockingGRPC) waitDone(t *testing.T, timeout time.Duration) error {
+func (b *blockingGRPC) waitDone(t *testing.T) error {
 	t.Helper()
 	select {
 	case err := <-b.done:
 		return err
-	case <-time.After(timeout):
-		t.Fatalf("Start did not return within %v", timeout)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return within 10s")
 		return nil
 	}
 }
@@ -188,7 +188,7 @@ func TestGRPCShutdownBoundedForcesStuckRPC(t *testing.T) {
 	b.cancel()
 	// Nil if the join lands inside the reserve, otherwise the bound error:
 	// either way Start returns by the bound instead of hanging on the RPC.
-	if err := b.waitDone(t, 10*time.Second); err != nil &&
+	if err := b.waitDone(t); err != nil &&
 		!strings.Contains(err.Error(), "exceeded bound") {
 		t.Fatalf("Start = %v, want nil or shutdown-bound error", err)
 	}
@@ -215,7 +215,7 @@ func TestGRPCShutdownBoundedGracefulWithinBound(t *testing.T) {
 		t.Fatalf("RPC = %v, want nil", err)
 	}
 	b.cancel()
-	if err := b.waitDone(t, 10*time.Second); err != nil {
+	if err := b.waitDone(t); err != nil {
 		t.Fatalf("Start = %v, want nil", err)
 	}
 	if got := forced.Load(); got != 0 {
@@ -236,7 +236,7 @@ func TestGRPCShutdownUnboundedWaitsForStuckRPC(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 	close(b.release)
-	if err := b.waitDone(t, 10*time.Second); err != nil {
+	if err := b.waitDone(t); err != nil {
 		t.Fatalf("Start = %v, want nil", err)
 	}
 	if got := forced.Load(); got != 0 {
@@ -252,7 +252,7 @@ func TestGRPCShutdownPanickingOnForced(t *testing.T) {
 	defer close(b.release)
 	start := time.Now()
 	b.cancel()
-	if err := b.waitDone(t, 10*time.Second); err != nil &&
+	if err := b.waitDone(t); err != nil &&
 		!strings.Contains(err.Error(), "exceeded bound") {
 		t.Fatalf("Start = %v, want nil or shutdown-bound error despite OnForced panic", err)
 	}
