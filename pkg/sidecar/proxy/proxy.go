@@ -552,12 +552,13 @@ const proxyBufferSize = 32 * 1024
 
 var sharedProxyBufferPool = &proxyBufferPool{pool: sync.Pool{
 	New: func() any {
-		return make([]byte, proxyBufferSize)
+		buf := make([]byte, proxyBufferSize)
+		return &buf
 	},
 }}
 
 func (p *proxyBufferPool) Get() []byte {
-	return p.pool.Get().([]byte)
+	return *p.pool.Get().(*[]byte)
 }
 
 func (p *proxyBufferPool) Put(buf []byte) {
@@ -565,7 +566,7 @@ func (p *proxyBufferPool) Put(buf []byte) {
 		return
 	}
 	buf = buf[:proxyBufferSize]
-	p.pool.Put(buf)
+	p.pool.Put(&buf)
 }
 
 // newProxyTransport returns the shared http.RoundTripper for the scheme and
