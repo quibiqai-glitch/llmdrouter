@@ -1132,9 +1132,10 @@ func TestPassthrough_DataParallelRank(t *testing.T) {
 			req.Header.Set(reqcommon.HeaderContentType, tc.contentType)
 			req.Header.Set(routing.DataParallelRankHeader, "3")
 			out := req.Clone(t.Context())
-			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", req.Method, req.URL.Path, tc.markUnsanitizedBody)
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-dp-rank", req.Method, req.URL.Path, tc.markUnsanitizedBody)
 			proxy.Rewrite(&httputil.ProxyRequest{In: req, Out: out})
 			require.Equal(t, tc.want, out.Header.Get(routing.DataParallelRankHeader))
+			require.Equal(t, "req-dp-rank", out.Header.Get(reqcommon.RequestIDHeaderKey))
 		})
 	}
 }
