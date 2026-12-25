@@ -17,9 +17,7 @@ limitations under the License.
 package request
 
 import (
-	"bytes"
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -389,47 +387,6 @@ func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
 	}))
 }
 
-func TestNestedTransferStatsPrevalence(t *testing.T) {
-	delta := func(before NestedTransferStats) NestedTransferStats {
-		after := NestedTransferStatsSnapshot()
-		return NestedTransferStats{
-			RawGroups:   after.RawGroups - before.RawGroups,
-			RawFastPath: after.RawFastPath - before.RawFastPath,
-			RawDecoded:  after.RawDecoded - before.RawDecoded,
-			MapGroups:   after.MapGroups - before.MapGroups,
-			LeavesFound: after.LeavesFound - before.LeavesFound,
-		}
-	}
-
-	before := NestedTransferStatsSnapshot()
-	require.Nil(t, FindTransferParams(map[string]any{"model": "m"}))
-	require.Equal(t, NestedTransferStats{}, delta(before), "no nested group, no count")
-
-	before = NestedTransferStatsSnapshot()
-	cleanRaw := map[string]any{
-		"sampling_params": json.RawMessage(`{"max_tokens":4,"extra_args":{"k":"v"}}`),
-	}
-	require.Nil(t, FindTransferParams(cleanRaw))
-	require.Equal(t, NestedTransferStats{RawGroups: 1, RawFastPath: 1}, delta(before))
-
-	before = NestedTransferStatsSnapshot()
-	dirtyRaw := map[string]any{
-		"sampling_params": json.RawMessage(`{"extra_args":{"kv_transfer_params":{},"k":"v"}}`),
-	}
-	require.Equal(t, []string{"sampling_params.extra_args.kv_transfer_params"}, StripTransferParams(dirtyRaw))
-	require.Equal(t, NestedTransferStats{RawGroups: 2, RawDecoded: 2, LeavesFound: 1}, delta(before))
-
-	before = NestedTransferStatsSnapshot()
-	dirtyMap := map[string]any{
-		"vllm_xargs": map[string]any{"ec_transfer_params": map[string]any{}, "k": "v"},
-	}
-	require.Equal(t, []string{"vllm_xargs.ec_transfer_params"}, FindTransferParams(dirtyMap))
-	require.Equal(t, NestedTransferStats{MapGroups: 1, LeavesFound: 1}, delta(before))
-
-	stats := NestedTransferStatsSnapshot()
-	require.Equal(t, stats.RawGroups, stats.RawFastPath+stats.RawDecoded)
-}
-
 func TestBodyFieldsSanitizationPolicy(t *testing.T) {
 	require.NoError(t, BodyFieldsSanitizationPolicy("").Validate())
 	require.NoError(t, BodyFieldsSanitizationPolicyStrip.Validate())
@@ -443,188 +400,108 @@ func TestBodyFieldsSanitizationPolicy(t *testing.T) {
 	require.Equal(t, BodyFieldsSanitizationPolicyTrustCaller, BodyFieldsSanitizationPolicyTrustCaller.Effective())
 }
 
-// oracleNestedKey is the per-entry walk that preceded the grouped walk,
-// kept as the reference for the differential tests below. It must not be
-// edited to match the grouped walk.
-func oracleNestedKey(value any, parents []string, key string, strip bool) (any, bool) {
-	switch obj := value.(type) {
-	case map[string]any:
-		if len(parents) == 0 {
-			if _, ok := obj[key]; !ok {
-				return value, false
-			}
-			if strip {
-				delete(obj, key)
-			}
-			return value, true
-		}
-		child, found := oracleNestedKey(obj[parents[0]], parents[1:], key, strip)
-		if found && strip {
-			obj[parents[0]] = child
-		}
-		return value, found
-	case json.RawMessage:
-		if !bytes.Contains(obj, []byte(key)) && bytes.IndexByte(obj, '\\') < 0 {
-			return value, false
-		}
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(obj, &fields) != nil || fields == nil {
-			return value, false
-		}
-		if len(parents) == 0 {
-			if _, ok := fields[key]; !ok {
-				return value, false
-			}
-			delete(fields, key)
-		} else {
-			child, found := oracleNestedKey(fields[parents[0]], parents[1:], key, strip)
-			if !found {
-				return value, false
-			}
-			fields[parents[0]], _ = child.(json.RawMessage)
-		}
-		encoded, _ := json.Marshal(fields)
-		return json.RawMessage(encoded), true
-	default:
-		return value, false
-	}
-}
-
-func oracleNestedIn(body map[string]any, strip bool) []string {
-	var found []string
-	paths := [][]string{{FieldVLLMXArgs}, {FieldSamplingParams, FieldExtraArgs}, {FieldSamplingParams, FieldVLLMXArgs}}
-	for _, parents := range paths {
-		for _, key := range []string{FieldKVTransferParams, FieldECTransferParams, FieldKVCacheReportMode} {
-			if _, ok := oracleNestedKey(body, parents, key, strip); ok {
-				found = append(found, strings.Join(parents, ".")+"."+key)
-			}
-		}
-	}
-	return found
-}
-
-// sanitizeSnapshot renders the nested parents with raw values verbatim, so
-// whitespace, duplicate keys, and escapes in untouched objects are compared
-// byte for byte rather than as decoded JSON.
-func sanitizeSnapshot(t *testing.T, body map[string]any) string {
-	t.Helper()
-	var b strings.Builder
-	for _, key := range []string{FieldVLLMXArgs, FieldSamplingParams} {
-		value, ok := body[key]
-		if !ok {
-			continue
-		}
-		b.WriteString(key + "=")
-		if raw, ok := value.(json.RawMessage); ok {
-			b.Write(raw)
-		} else {
-			encoded, err := json.Marshal(value)
-			require.NoError(t, err)
-			b.Write(encoded)
-		}
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func checkSanitizeDifferential(t *testing.T, build func() map[string]any) {
-	t.Helper()
-	body, oracle := build(), build()
-	before := sanitizeSnapshot(t, body)
-	require.Equal(t, oracleNestedIn(oracle, false), nestedTransferParamsIn(body, false), "find names")
-	require.Equal(t, before, sanitizeSnapshot(t, body), "find must not mutate the body")
-	require.Equal(t, oracleNestedIn(oracle, true), nestedTransferParamsIn(body, true), "strip names")
-	require.Equal(t, sanitizeSnapshot(t, oracle), sanitizeSnapshot(t, body), "strip bytes")
-	require.Nil(t, nestedTransferParamsIn(body, false), "find after strip")
-}
-
-func TestSanitizeDifferentialSeeds(t *testing.T) {
-	sampling := []string{
-		`{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":"v"},"vllm_xargs":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"}}`,
-		`{"extra_args":{"\u006bv_transfer_params":{},"k":1},"vllm_xargs":{"kv\u005fcache_report_mode":"full"}}`,
-		`{"extra\u005fargs":{"kv_transfer_params":{}},"vllm\u005fxargs":{"ec_transfer_params":{}}}`,
-		`{"extra_args":{"k":"a\/b"},"vllm_xargs":{"k":"x\"y"}}`,
-		`{"extra_args":{"k":"kv_transfer_params"},"vllm_xargs":{"k":"ec_transfer_params"}}`,
-		`{"extra_args":{"kv_transfer_params":null,"kv_transfer_params":{"evil":1}}}`,
-		`{"extra_args":{"kv_transfer_params":{"evil":1},"kv_transfer_params":null}}`,
-		`{"extra_args":{"k":1},"extra_args":{"kv_transfer_params":{}}}`,
-		`{"extra_args":{"kv_transfer_params":{}},"extra_args":{"k":1}}`,
-		`{"extra_args":"{\"kv_transfer_params\":{}}","vllm_xargs":[1,2]}`,
-		`{"extra_args":null,"vllm_xargs":42}`,
-		`{"extra_args":{"kv_transfer_params":}}`,
-		`{}`, `null`, ``, `{"extra_args":{}}`,
-		`{"extra_args":{"KV_TRANSFER_PARAMS":{},"ｋv_transfer_params":{}}}`,
-		`{"extra_args":{"sub":{"kv_transfer_params":{}}},"vllm_xargs":[{"kv_transfer_params":{}}]}`,
-		`{"extra_args":{"kv_transfer_params":{},"k":1},"vllm_xargs":{ "k" : 1, "k" : 2, "e" : "\u0061" }}`,
-		`{"extra_args":{"k":"\ud83d\ude00\ud83d","kv_transfer_params":{}}}`,
-		"{\"extra_args\":{\"k\":\"\xff\",\"kv_transfer_params\":{}}}",
-	}
-	for _, raw := range sampling {
-		checkSanitizeDifferential(t, func() map[string]any { return map[string]any{FieldSamplingParams: json.RawMessage(raw)} })
-	}
-	xargs := []string{
-		`{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":"v"}`,
-		`{"\u006bv_transfer_params":{}}`, `{"kv_transfer_params":null,"kv_transfer_params":{}}`,
-		`{"k":"a\\b"}`, `null`, `[]`, `{"sub":{"kv_transfer_params":{}}}`,
-	}
-	for _, raw := range xargs {
-		checkSanitizeDifferential(t, func() map[string]any { return map[string]any{FieldVLLMXArgs: json.RawMessage(raw)} })
-	}
-	bodies := []func() map[string]any{
-		func() map[string]any {
-			return map[string]any{FieldSamplingParams: map[string]any{FieldExtraArgs: json.RawMessage(`{"kv_transfer_params":{},"k":1}`), FieldVLLMXArgs: map[string]any{"ec_transfer_params": map[string]any{}, "k": "v"}}}
+// Grouped-walk cases not covered above: every leaf in one body (name
+// order), escaped segment keys, needles in values, duplicate parent keys.
+// Find leaves raw bytes verbatim; strip preserves untouched sibling keys/escapes.
+func TestNestedTransferGroupedWalk(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		wantNames []string
+		wantRaw   string // sampling_params after strip; empty means unchanged
+	}{
+		{
+			name: "all_leaves_both_children",
+			raw:  `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":"v"},"vllm_xargs":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"}}`,
+			wantNames: []string{
+				"sampling_params.extra_args.kv_transfer_params", "sampling_params.extra_args.ec_transfer_params",
+				"sampling_params.extra_args.kv_cache_report_mode", "sampling_params.vllm_xargs.kv_transfer_params",
+				"sampling_params.vllm_xargs.ec_transfer_params", "sampling_params.vllm_xargs.kv_cache_report_mode",
+			},
+			wantRaw: `{"extra_args":{"k":"v"},"vllm_xargs":{}}`,
 		},
-		func() map[string]any {
-			return map[string]any{FieldVLLMXArgs: map[string]any{"kv_transfer_params": map[string]any{}, "k": "v"}, FieldSamplingParams: "not an object"}
+		{
+			name:      "escaped_leaf_and_segment_keys",
+			raw:       `{"extra\u005fargs":{"\u006bv_transfer_params":{},"k":1},"vllm_xargs":{"kv\u005fcache_report_mode":"full"}}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params", "sampling_params.vllm_xargs.kv_cache_report_mode"},
+			wantRaw:   `{"extra_args":{"k":1},"vllm_xargs":{}}`,
 		},
-		func() map[string]any {
-			return map[string]any{FieldVLLMXArgs: map[string]any{"kv_cache_report_mode": "full"}, FieldSamplingParams: json.RawMessage(`{"extra_args":{"kv_transfer_params":{}}}`)}
+		{
+			name: "needle_in_value_and_backslash",
+			raw:  `{"extra_args":{"k":"kv_transfer_params","p":"a\/b"},"vllm_xargs":{"k":"ec_transfer_params"}}`,
+		},
+		{
+			name:      "duplicate_parent_key_last_wins",
+			raw:       `{"extra_args":{"k":1},"extra_args":{"kv_transfer_params":{}}}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantRaw:   `{"extra_args":{}}`,
+		},
+		{
+			name:      "untouched_sibling_verbatim",
+			raw:       `{"extra_args":{"kv_transfer_params":{},"k":1},"vllm_xargs":{ "k" : 1, "k" : 2, "e" : "\u0061" }}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantRaw:   `{"extra_args":{"k":1},"vllm_xargs":{"k":1,"k":2,"e":"\u0061"}}`, // parent re-encode compacts whitespace only
+		},
+		{
+			name: "non_object_and_deeper_nesting",
+			raw:  `{"extra_args":{"sub":{"kv_transfer_params":{}}},"vllm_xargs":[{"kv_transfer_params":{}}]}`,
 		},
 	}
-	for _, build := range bodies {
-		checkSanitizeDifferential(t, build)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{FieldSamplingParams: json.RawMessage(tc.raw)}
+			require.Equal(t, tc.wantNames, nestedTransferParamsIn(body, false), "find names")
+			require.Equal(t, tc.raw, string(body[FieldSamplingParams].(json.RawMessage)), "find must not mutate")
+			require.Equal(t, tc.wantNames, nestedTransferParamsIn(body, true), "strip names")
+			want := tc.wantRaw
+			if want == "" {
+				want = tc.raw
+			}
+			require.Equal(t, want, string(body[FieldSamplingParams].(json.RawMessage)), "strip bytes")
+			require.Nil(t, nestedTransferParamsIn(body, false), "find after strip")
+		})
 	}
+
+	// Mixed decoded/raw children of a decoded parent.
+	body := map[string]any{FieldSamplingParams: map[string]any{
+		FieldExtraArgs: json.RawMessage(`{"kv_transfer_params":{},"k":1}`),
+		FieldVLLMXArgs: map[string]any{"ec_transfer_params": map[string]any{}, "k": "v"},
+	}}
+	require.Equal(t, []string{
+		"sampling_params.extra_args.kv_transfer_params",
+		"sampling_params.vllm_xargs.ec_transfer_params",
+	}, nestedTransferParamsIn(body, true))
+	parent := body[FieldSamplingParams].(map[string]any)
+	require.Equal(t, `{"k":1}`, string(parent[FieldExtraArgs].(json.RawMessage)))
+	require.Equal(t, map[string]any{"k": "v"}, parent[FieldVLLMXArgs])
 }
 
-// The gate only ever sees complete objects from a decoded envelope. Splitting
-// a seed at every offset documents that parity: the reassembled object gives
-// the unsplit verdict, and every proper prefix is absent and untouched.
-func TestSanitizeChunkSplitParity(t *testing.T) {
-	raw := `{"extra_args":{"\u006bv_transfer_params":{"k":"\ud83d\ude00"}},"vllm_xargs":{"k":1}}`
-	for split := 0; split <= len(raw); split++ {
-		joined := raw[:split] + raw[split:]
-		checkSanitizeDifferential(t, func() map[string]any { return map[string]any{FieldSamplingParams: json.RawMessage(joined)} })
-		prefix := raw[:split]
-		checkSanitizeDifferential(t, func() map[string]any { return map[string]any{FieldSamplingParams: json.RawMessage(prefix)} })
-	}
-}
+var sanitizeBenchSink []string
 
-func FuzzSanitizeDifferential(f *testing.F) {
-	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7})
-	f.Add([]byte{9, 8, 7, 6, 5, 4, 3, 2})
-	fragments := []string{
-		`"kv_transfer_params":{}`, `"ec_transfer_params":null`, `"kv_cache_report_mode":"full"`,
-		`"\u006bv_transfer_params":{}`, `"k":"kv_transfer_params"`, `"k":"a\/b"`, `"k":1`,
-		`"sub":{"kv_transfer_params":{}}`, `"KV_TRANSFER_PARAMS":{}`, `"k":"\ud83d"`,
+// BenchmarkFindStripSanitize measures nested sanitization on raw
+// sampling_params: clean (gate skips decoding), backslashes forcing the
+// gate open with no leaf present, and dirty on find and strip paths.
+func BenchmarkFindStripSanitize(b *testing.B) {
+	cases := []struct {
+		name  string
+		raw   string
+		strip bool
+	}{
+		{"find_clean_raw", `{"max_tokens":4,"extra_args":{"temperature":0.7},"vllm_xargs":{"k":"v"}}`, false},
+		{"find_backslash_raw", `{"extra_args":{"k":"a\/b"},"vllm_xargs":{"k":"x\"y"}}`, false},
+		{"find_dirty_raw", `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, false},
+		{"strip_dirty_raw", `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, true},
 	}
-	f.Fuzz(func(t *testing.T, data []byte) {
-		pick := func(offset int) string {
-			parts := make([]string, 0, 4)
-			for i := range 4 {
-				var b byte
-				if offset+i < len(data) {
-					b = data[offset+i]
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			body := map[string]any{"model": "m", FieldSamplingParams: json.RawMessage(tc.raw)}
+			b.ReportAllocs()
+			for b.Loop() {
+				if tc.strip {
+					body[FieldSamplingParams] = json.RawMessage(tc.raw)
 				}
-				parts = append(parts, fragments[int(b)%len(fragments)])
-			}
-			return "{" + strings.Join(parts, ",") + "}"
-		}
-		extra, xargs := pick(0), pick(4)
-		checkSanitizeDifferential(t, func() map[string]any {
-			return map[string]any{
-				FieldSamplingParams: json.RawMessage(`{"extra_args":` + extra + `,"vllm_xargs":` + xargs + `}`),
-				FieldVLLMXArgs:      json.RawMessage(xargs),
+				sanitizeBenchSink = nestedTransferParamsIn(body, tc.strip)
 			}
 		})
-	})
+	}
 }

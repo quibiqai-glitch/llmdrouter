@@ -105,9 +105,6 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 | `body_fields_sanitized_total` | Counter | External text requests where the coordinator stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. Uses labels `component`, `route`, and `action`. |
 | `nested_transfer_raw_groups_total` | Counter | Nested transfer-field groups scanned in raw JSON form. One increment per group per find/strip scan, so a find-then-strip request counts twice. |
 | `nested_transfer_raw_fast_path_total` | Counter | Raw nested groups proven free of transfer leaves without decoding. Divide by `nested_transfer_raw_groups_total` for the share that skipped decoding. |
-| `nested_transfer_raw_decoded_total` | Counter | Raw nested groups that took the decode path. Fast-path plus decoded equals raw groups. |
-| `nested_transfer_map_groups_total` | Counter | Nested groups scanned in already-decoded map form. |
-| `nested_transfer_leaves_found_total` | Counter | Nested transfer-field leaf copies found during scans. |
 
 **Key details:**
 *   `request_ttft_seconds` runs from the coordinator receiving the request to the first response body byte it writes to the client, so it covers the body read, every step ahead of decode, and the decode worker's wait for its first token.

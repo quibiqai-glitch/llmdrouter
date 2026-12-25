@@ -20,7 +20,10 @@ package metrics
 import (
 	"fmt"
 
+	"github.com/prometheus/client_golang/prometheus"
 	compbasemetrics "k8s.io/component-base/metrics"
+
+	"github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 const (
@@ -103,4 +106,29 @@ var ResponseSizeBuckets = []float64{
 	16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
 	65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608,
 	16777216, 33554432, 67108864,
+}
+
+// NestedTransferCollectors returns scrape-time gate counters under
+// subsystem, read from pkg/common/request only when scraped (no
+// request-path work, cannot be reset). Fast-path share is
+// nested_transfer_raw_fast_path_total / nested_transfer_raw_groups_total.
+func NestedTransferCollectors(subsystem string) []prometheus.Collector {
+	counter := func(name, help string, fastPath bool) prometheus.Collector {
+		return prometheus.NewCounterFunc(
+			prometheus.CounterOpts{Subsystem: subsystem, Name: name,
+				Help: HelpMsgWithStability(help, compbasemetrics.ALPHA)},
+			func() float64 {
+				fast, total := request.NestedTransferRawScans()
+				if fastPath {
+					return float64(fast)
+				}
+				return float64(total)
+			})
+	}
+	return []prometheus.Collector{
+		counter("nested_transfer_raw_groups_total",
+			"Total nested transfer-field groups scanned in raw JSON form.", false),
+		counter("nested_transfer_raw_fast_path_total",
+			"Total raw nested transfer-field groups proven free of transfer leaves without decoding.", true),
+	}
 }
