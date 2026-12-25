@@ -117,3 +117,67 @@ func TestSessionClose_EmitsOneUsageAuditRecord(t *testing.T) {
 		})
 	}
 }
+
+// TestSessionClose_UsageAuditWiringThroughResponseBody drives usage through
+// the real merge sites in handleResponseBodyAt instead of setting the
+// provenance flags directly, so deleting either flag set there — or the
+// emit call in Close — fails this test.
+func TestSessionClose_UsageAuditWiringThroughResponseBody(t *testing.T) {
+	t.Parallel()
+
+	newWiredSession := func(t *testing.T) (*Session, *[]string) {
+		t.Helper()
+		var lines []string
+		sess := NewSession(context.Background(), SessionDeps{
+			ParserRegistry: newTestParserRegistry(),
+			Director:       &noopDirector{},
+		})
+		sess.logger = funcr.New(func(_, args string) {
+			lines = append(lines, args)
+		}, funcr.Options{Verbosity: 5})
+		sess.Request.ID = "req-audit-1"
+		sess.IncomingModelName = "model-a"
+		sess.TargetModelName = "model-a"
+		return sess, &lines
+	}
+
+	t.Run("parsed_usage_reported", func(t *testing.T) {
+		t.Parallel()
+		sess, lines := newWiredSession(t)
+		sess.Response.Headers = map[string]string{}
+		sess.OnResponseBodyChunk(context.Background(), []byte(respBodyFixture), true)
+		require.Equal(t, 11, sess.Usage.PromptTokens)
+		require.Equal(t, 100, sess.Usage.CompletionTokens)
+
+		sess.Close(context.Background())
+		records := auditRecords(*lines)
+		require.Len(t, records, 1, "exactly one audit record per session")
+		assert.Contains(t, records[0], `"outcome"="completed"`)
+		assert.Contains(t, records[0], `"usageSource"="reported"`)
+		assert.Contains(t, records[0], `"promptTokens"=11`)
+		assert.Contains(t, records[0], `"completionTokens"=100`)
+	})
+
+	t.Run("salvaged_usage_from_dropped_oversized_line", func(t *testing.T) {
+		t.Parallel()
+		sess, lines := newWiredSession(t)
+		sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+		stream := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes) +
+			`"}}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}`
+		for i := 0; i < len(stream); i += 65536 {
+			end := min(i+65536, len(stream))
+			sess.handleResponseBody(context.Background(), []byte(stream[i:end]), end == len(stream))
+		}
+		require.Equal(t, 42, sess.Usage.PromptTokens)
+		require.Equal(t, 7, sess.Usage.CompletionTokens)
+
+		sess.Close(context.Background())
+		records := auditRecords(*lines)
+		require.Len(t, records, 1, "exactly one audit record per session")
+		assert.Contains(t, records[0], `"outcome"="incomplete"`)
+		assert.Contains(t, records[0], `"partial"=true`)
+		assert.Contains(t, records[0], `"usageSource"="salvaged"`)
+		assert.Contains(t, records[0], `"promptTokens"=42`)
+		assert.Contains(t, records[0], `"completionTokens"=7`)
+	})
+}
