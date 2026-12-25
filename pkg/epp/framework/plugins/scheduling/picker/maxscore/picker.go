@@ -50,6 +50,11 @@ const (
 	// Each selected tier costs one scan of the candidates, so a large
 	// maxNumOfEndpoints is cheaper to serve from a single sort.
 	maxArgmaxEndpoints = 8
+
+	// maxCollectedTier bounds the equal-score tier pickTopTiers collects
+	// in a stack buffer. A larger tier takes the sort path, which orders
+	// the candidates in place instead of allocating a tier slice.
+	maxCollectedTier = 64
 )
 
 // compile-time type validation
@@ -160,14 +165,16 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 //
 // It reports false when sorting is the cheaper or safer route: when every
 // candidate is returned, when maxNumOfEndpoints exceeds maxArgmaxEndpoints,
-// or when a score is NaN, which has no order against other scores.
+// when a selected tier exceeds maxCollectedTier, or when a score is NaN,
+// which has no order against other scores.
 func (p *MaxScorePicker) pickTopTiers(scoredEndpoints []*fwksched.ScoredEndpoint, counter int) ([]fwksched.Endpoint, bool) {
 	if p.maxNumOfEndpoints >= len(scoredEndpoints) || p.maxNumOfEndpoints > maxArgmaxEndpoints {
 		return nil, false
 	}
 
 	selected := make([]fwksched.Endpoint, 0, p.maxNumOfEndpoints)
-	var tier []*fwksched.ScoredEndpoint
+	var tierBuffer [maxCollectedTier]*fwksched.ScoredEndpoint
+	tier := tierBuffer[:0]
 	var ceiling float64 // tiers after the first score strictly below the previous tier
 	for len(selected) < p.maxNumOfEndpoints {
 		tier = tier[:0]
@@ -185,6 +192,9 @@ func (p *MaxScorePicker) pickTopTiers(scoredEndpoints []*fwksched.ScoredEndpoint
 				tierScore = score
 				tier = append(tier[:0], candidate)
 			case score == tierScore:
+				if len(tier) == maxCollectedTier {
+					return nil, false
+				}
 				tier = append(tier, candidate)
 			}
 		}

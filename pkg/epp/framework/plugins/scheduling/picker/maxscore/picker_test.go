@@ -501,6 +501,27 @@ func TestPickTopTiersRejectsNaN(t *testing.T) {
 	}
 }
 
+func TestPickTopTiersRejectsOversizedTier(t *testing.T) {
+	scored := make([]*fwksched.ScoredEndpoint, maxCollectedTier+1)
+	for i := range scored {
+		endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID: k8stypes.NamespacedName{Namespace: "default", Name: fmt.Sprintf("pod-%d", i)},
+		}, nil, nil)
+		scored[i] = &fwksched.ScoredEndpoint{Endpoint: endpoint, Score: 50}
+	}
+	if _, ok := NewMaxScorePicker(1).pickTopTiers(scored, 0); ok {
+		t.Fatal("pickTopTiers collected a tier larger than maxCollectedTier; it must take the sort path")
+	}
+	// The sort path still returns the rotated head of the tier.
+	picker := NewMaxScorePicker(1)
+	for counter := range 3 {
+		got := picker.Pick(context.Background(), slices.Clone(scored)).TargetEndpoints[0].GetMetadata().ID.String()
+		if want := referencePick(scored, 1, counter)[0]; got != want {
+			t.Fatalf("counter=%d: got %s, want %s", counter, got, want)
+		}
+	}
+}
+
 var pickResultSink *fwksched.ProfileRunResult
 
 func BenchmarkMaxScorePicker_PickSizes(b *testing.B) {
