@@ -983,7 +983,9 @@ func TestTracerUncomparableProvider(t *testing.T) {
 	otel.SetTracerProvider(uncomparableProvider{
 		TracerProvider: sdktrace.NewTracerProvider(), extra: []int{1},
 	})
-	if Tracer("llm-d-router/cache-test") == nil || Tracer("llm-d-router/cache-test") == nil {
+	firstTracer := Tracer("llm-d-router/cache-test")
+	secondTracer := Tracer("llm-d-router/cache-test")
+	if firstTracer == nil || secondTracer == nil {
 		t.Fatal("Tracer returned nil for an uncomparable provider")
 	}
 	if snap := tracerCache.Load(); snap != nil && snap.provider == otel.GetTracerProvider() {
