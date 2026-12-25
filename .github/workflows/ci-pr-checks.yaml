@@ -79,6 +79,7 @@ jobs:
             helm:
               - 'config/charts/**'
               - 'hack/verify-helm.sh'
+              - 'test/scripts/test-helm-pinned-image-gate.sh'
               - 'go.mod'
               - '.github/workflows/ci-pr-checks.yaml'
             sglang-proto:
@@ -186,6 +187,11 @@ jobs:
 
       - name: Run make verify-helm-charts
         run: make verify-helm-charts
+
+      # make verify-helm-charts installs bin/helm; the script renders only,
+      # so it needs no cluster and no further setup.
+      - name: Run pinned-image gate chart test
+        run: HELM="$PWD/bin/helm" bash test/scripts/test-helm-pinned-image-gate.sh
 
   test:
     needs: check-changes

@@ -24,17 +24,18 @@ standalone="$root/config/charts/llm-d-router-standalone"
 gateway="$root/config/charts/llm-d-router-gateway"
 linked="$root/config/charts/llm-d-router-linked"
 digest="sha256:$(printf 'a%.0s' {1..64})"
+helm="${HELM:-helm}"
 failures=0
 
 for chart in "$standalone" "$gateway" "$linked"; do
-  helm dependency build "$chart" >/dev/null
+  "$helm" dependency build "$chart" >/dev/null
 done
 
 # render <chart> [helm --set args...]; stdout is the render or the error.
 render() {
   local chart="$1"
   shift
-  helm template rel "$chart" \
+  "$helm" template rel "$chart" \
     --set router.modelServers.matchLabels.app=vllm "$@" 2>&1
 }
 
@@ -116,6 +117,31 @@ expect_ok coordinator-pinned "$standalone" "llm-d-router-coordinator:v1.2.3" \
   --set router.coordinator.image.tag=v1.2.3
 expect_ok coordinator-disabled "$standalone" "llm-d-router-endpoint-picker:v1.2.3" \
   "${gate[@]}" --set router.epp.image.tag=v1.2.3
+
+# Values must not redirect the gate to an image the chart does not deploy.
+# An injected router.linked.image block does not make the standalone or
+# gateway chart deploy the linked image, so the EPP image is still checked.
+expect_fail linked-block-standalone "$standalone" "router.epp.image is not pinned" \
+  "${gate[@]}" --set router.linked.image.tag=v1.2.3
+expect_fail linked-block-gateway "$gateway" "router.epp.image is not pinned" \
+  "${gate[@]}" --set router.linked.image.tag=v1.2.3
+# router.chartKind is a values marker, so setting it to linked must not skip
+# the coordinator check in a chart that deploys the coordinator. The extra
+# values are the ones that marker makes the coordinator validation require.
+coord_spoof=("${coord[@]}" --set router.chartKind=linked
+  --set router.coordinator.config.gateway.address=http://my-gateway
+  --set router.inferencePool.failureMode=FailClose
+  --set router.coordinator.secureServing=false)
+expect_fail chartkind-spoof-standalone "$standalone" \
+  "router.coordinator.image is not pinned" \
+  "${gate[@]}" --set router.epp.image.tag=v1.2.3 "${coord_spoof[@]}"
+expect_fail chartkind-spoof-gateway "$gateway" \
+  "router.coordinator.image is not pinned" \
+  "${gate[@]}" --set router.epp.image.tag=v1.2.3 "${coord_spoof[@]}" \
+  --set httpRoute.create=true
+# The linked chart checks its own image even when chartKind says otherwise.
+expect_fail chartkind-spoof-linked "$linked" "router.linked.image is not pinned" \
+  "${gate[@]}" --set router.chartKind=standalone --set router.epp.image.tag=v1.2.3
 
 # A non-boolean gate value fails instead of being read as truthy or falsy.
 expect_fail gate-non-bool "$standalone" "router.requirePinnedImages must be a boolean" \

@@ -137,7 +137,7 @@ config keys that the chart or cmd/router owns.
 {{- if or (empty $router.modelServers) (not $router.modelServers.matchLabels) -}}
   {{- fail ".Values.router.modelServers.matchLabels is required: cmd/router selects the model server pods by these labels" -}}
 {{- end -}}
-{{- include "llm-d-router.validations.pinnedImages" . -}}
+{{- include "llm-d-router.validations.pinnedImages" (dict "root" . "linked" true) -}}
 {{- include "llm-d-router.validations.deprecations" . -}}
 {{- include "llm-d-router.validations.epp.requestHandler" . -}}
 {{- $epp := $router.epp | default dict -}}

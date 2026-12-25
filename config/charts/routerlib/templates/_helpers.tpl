@@ -880,27 +880,33 @@ Checks every image this chart deploys whose default tag is mutable: the
 linked router image in the linked chart, the EPP image otherwise, and the
 coordinator image when the coordinator is enabled. Images that already
 default to version tags (tokenizer, latency predictor, proxy) are not gated.
+Parameters: root (the chart root) and linked (whether the calling chart is
+the linked chart). The caller states which chart it is; values such as
+router.chartKind or an injected router.linked.image block must not decide
+which deployed image is checked, or setting them would skip the check for
+the image the chart actually deploys.
 */}}
 {{- define "llm-d-router.validations.pinnedImages" -}}
-{{- $gate := .Values.router.requirePinnedImages -}}
+{{- $root := .root -}}
+{{- $router := $root.Values.router | default dict -}}
+{{- $gate := $router.requirePinnedImages -}}
 {{- if and (not (kindIs "invalid" $gate)) (not (kindIs "bool" $gate)) -}}
 {{- fail (printf ".Values.router.requirePinnedImages must be a boolean, got %q" (toString $gate)) -}}
 {{- end -}}
 {{- if and (kindIs "bool" $gate) $gate -}}
-{{- $linked := dig "linked" "image" dict (.Values.router | default dict) -}}
-{{- if $linked -}}
-{{- include "llm-d-router.validations.pinnedImage" (dict "image" $linked "path" "router.linked.image") -}}
+{{- if .linked -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" (dig "linked" "image" dict $router) "path" "router.linked.image") -}}
 {{- else -}}
-{{- include "llm-d-router.validations.pinnedImage" (dict "image" .Values.router.epp.image "path" "router.epp.image") -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" (dig "epp" "image" dict $router) "path" "router.epp.image") -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" $root) "true" -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" (dig "coordinator" "image" dict $router) "path" "router.coordinator.image") -}}
 {{- end -}}
-{{- if and (ne .Values.router.chartKind "linked") (eq (include "llm-d-router.coordinator.enabled" .) "true") -}}
-{{- include "llm-d-router.validations.pinnedImage" (dict "image" .Values.router.coordinator.image "path" "router.coordinator.image") -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 
 {{- define "llm-d-router.validations.epp" -}}
-{{- include "llm-d-router.validations.pinnedImages" . }}
+{{- include "llm-d-router.validations.pinnedImages" (dict "root" . "linked" false) }}
 {{- include "llm-d-router.validations.deprecations" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}
 {{- include "llm-d-router.validations.epp.inferenceObjectives" . }}
