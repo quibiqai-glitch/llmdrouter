@@ -1076,7 +1076,7 @@ func TestNewRenderTransport_IdleTimeoutBelowVLLMKeepAlive(t *testing.T) {
 	assert.Positive(t, transport.IdleConnTimeout)
 	assert.Less(t, transport.IdleConnTimeout, 5*time.Second)
 	assert.Equal(t, 128, transport.MaxIdleConnsPerHost)
-	assert.Equal(t, 512, transport.MaxIdleConns)
+	assert.Equal(t, 1024, transport.MaxIdleConns)
 }
 
 // burstServer holds every request until burstSize have arrived, so all of
@@ -1176,13 +1176,14 @@ func BenchmarkRenderTransportBurstReuse(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
+	before := server.newConn.Load()
 	b.ResetTimer()
 	for b.Loop() {
 		if err := server.burst(client); err != nil {
 			b.Fatal(err)
 		}
 	}
-	b.ReportMetric(float64(server.newConn.Load()), "conns_total")
+	b.ReportMetric(float64(server.newConn.Load()-before)/float64(b.N), "new_conns/op")
 }
 
 func TestVLLMHTTPRendererRejectsRedirect(t *testing.T) {

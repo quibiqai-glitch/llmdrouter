@@ -294,10 +294,19 @@ const renderIdleConnTimeout = 4 * time.Second
 // closes the excess connections when a burst drains, and the next burst
 // pays a fresh dial (plus a TLS handshake for https) per excess request.
 // The total cap bounds idle file descriptors when endpoint discovery
-// spreads renders over many hosts.
+// spreads renders over many hosts. It replaces an unlimited total, so
+// it is a deliberate trade-off, not a pure increase: effective idle
+// connections per host are min(128, 1024/hosts) when hosts compete for
+// the pool. That stays at or above the previous 16 per host up to 64
+// hosts (1024/64 = 16) and drops below 16 per host beyond 64 hosts
+// (for example ~10 per host at 100 hosts), where the old unlimited
+// total retained 16 per host. 1024 matches the sidecar proxy default
+// in this repository and bounds worst-case idle sockets at 1024 file
+// descriptors; the 4s idle timeout above bounds how long any of them
+// are retained after a burst drains.
 const (
 	renderMaxIdleConnsPerHost = 128
-	renderMaxIdleConns        = 512
+	renderMaxIdleConns        = 1024
 )
 
 // newRenderTransport returns an http.Transport tuned for the render endpoint:
