@@ -41,7 +41,7 @@ import (
 // the emitted value is never below the rounded projection, and never above
 // it by more than the spread.
 func RetryAfterSeconds(hint time.Duration) int64 {
-	return retryAfterSeconds(hint, rand.Float64())
+	return retryAfterSeconds(hint, rand.Float64()) //#nosec G404 -- retry jitter, not security-sensitive
 }
 
 // maxRetryAfterJitterSeconds caps the jitter spread. Beyond a two-minute
