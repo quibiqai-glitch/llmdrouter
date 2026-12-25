@@ -114,7 +114,7 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 				continue
 			}
 			p.node.markVisited()
-			if !p.pc.visitEntries(pos, visit, m.pods.namesSnapshot(), m.tiers.namesSnapshot(), &scratch) {
+			if !p.pc.visitEntries(pos, visit, m.pods, m.tiers, &scratch) {
 				return ctx.Err()
 			}
 		}
@@ -145,9 +145,12 @@ const (
 func (p packedEntry) speculative() bool { return p.flags&packedFlagSpeculative != 0 }
 
 // entryRef reconstructs the EntryRef p was packed from. podNames and
-// tierNames must be snapshots taken after p's ordinals were interned;
-// internRecords publishes a name before any entry carrying its ordinal is
-// stored, so a snapshot loaded after the entry is visible covers it.
+// tierNames must be snapshots taken under the owning cache's lock:
+// internRecords publishes a name before Add stores any entry carrying its
+// ordinal under that lock, so a snapshot loaded once the lock is held
+// covers every entry visible under it. Loading before taking the lock
+// races a concurrent Add of a new pod, whose entry can land before the
+// lock is granted while its ordinal is beyond the earlier snapshot.
 func (p packedEntry) entryRef(podNames, tierNames []string) EntryRef {
 	return EntryRef{
 		PodEntry: PodEntry{
@@ -166,9 +169,10 @@ func (p packedEntry) entryRef(podNames, tierNames []string) EntryRef {
 // across the positions of one walk, so a walk allocates at most one backing
 // array, grown to the widest key it visits) and lends the result to visit
 // under the cache lock, as the walk contract requires.
-func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []EntryRef) bool, podNames, tierNames []string, scratch *[]EntryRef) bool {
+func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []EntryRef) bool, pods, tiers *interner, scratch *[]EntryRef) bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+	podNames, tierNames := pods.namesSnapshot(), tiers.namesSnapshot()
 	entries := (*scratch)[:0]
 	for _, p := range pc.entries {
 		entries = append(entries, p.entryRef(podNames, tierNames))

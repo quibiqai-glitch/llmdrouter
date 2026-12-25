@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/go-logr/logr"
@@ -103,4 +104,69 @@ func TestAddRejectsGroupIndexOutOfRange(t *testing.T) {
 	assert.Empty(t, index.tiers.ids)
 	_, found := index.data.Peek(9)
 	assert.False(t, found)
+}
+
+// A reader that reaches a key while a concurrent Add of a never-seen pod is
+// storing its entry must still resolve that pod's name: the name snapshot
+// has to be taken under the key's lock, after the entry it covers is
+// visible, not before blocking on the lock. The interleaving is forced by
+// holding the key's lock while the reader blocks on it, then publishing and
+// storing the new pod's entry exactly as Add does (intern, then append
+// under the lock) before releasing it.
+func TestPackedEntryReaderSeesConcurrentlyInternedPod(t *testing.T) {
+	ctx := log.IntoContext(context.Background(), logr.Discard())
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 1 << 10, PodCacheSize: 8})
+	require.NoError(t, err)
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{7}, []PodEntry{
+		{PodIdentifier: "pod-a", DeviceTier: "gpu"},
+	}))
+	pc, found := index.data.Peek(7)
+	require.True(t, found)
+
+	// Lookup path.
+	pc.mu.Lock()
+	lookupDone := make(chan []PodEntry, 1)
+	go func() {
+		got, err := index.Lookup(ctx, []BlockHash{7}, sets.New[string]())
+		assert.NoError(t, err)
+		lookupDone <- got[7]
+	}()
+	// Let the reader reach the key and block on its lock.
+	time.Sleep(50 * time.Millisecond)
+	recs, err := index.internRecords([]PodEntry{{PodIdentifier: "pod-b", DeviceTier: "gpu"}})
+	require.NoError(t, err)
+	pc.entries = append(pc.entries, recs...)
+	pc.mu.Unlock()
+
+	got := <-lookupDone
+	assert.ElementsMatch(t, []PodEntry{
+		{PodIdentifier: "pod-a", DeviceTier: "gpu"},
+		{PodIdentifier: "pod-b", DeviceTier: "gpu"},
+	}, got)
+
+	// WalkKeys path, same interleaving with another new pod.
+	pc.mu.Lock()
+	walkDone := make(chan []EntryRef, 1)
+	go func() {
+		var walked []EntryRef
+		err := index.WalkKeys(ctx, []BlockHash{7}, func(_ int, found bool, refs []EntryRef) bool {
+			assert.True(t, found)
+			walked = append(walked, refs...)
+			return true
+		})
+		assert.NoError(t, err)
+		walkDone <- walked
+	}()
+	time.Sleep(50 * time.Millisecond)
+	recs, err = index.internRecords([]PodEntry{{PodIdentifier: "pod-c", DeviceTier: "cpu"}})
+	require.NoError(t, err)
+	pc.entries = append(pc.entries, recs...)
+	pc.mu.Unlock()
+
+	walked := <-walkDone
+	names := make([]string, 0, len(walked))
+	for _, ref := range walked {
+		names = append(names, ref.PodIdentifier+"/"+ref.DeviceTier)
+	}
+	assert.ElementsMatch(t, []string{"pod-a/gpu", "pod-b/gpu", "pod-c/cpu"}, names)
 }

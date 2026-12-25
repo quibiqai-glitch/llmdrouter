@@ -287,10 +287,12 @@ func (pc *PodCache) size() int {
 }
 
 // filteredEntries returns the entries whose PodIdentifier is in allowed (all
-// entries when allowed is empty) plus the unfiltered entry count.
-func (pc *PodCache) filteredEntries(allowed sets.Set[string], podNames, tierNames []string) (filtered []PodEntry, total int) {
+// entries when allowed is empty) plus the unfiltered entry count. The name
+// snapshots are taken under pc.mu, for the reason entryRef documents.
+func (pc *PodCache) filteredEntries(allowed sets.Set[string], pods, tiers *interner) (filtered []PodEntry, total int) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+	podNames, tierNames := pods.namesSnapshot(), tiers.namesSnapshot()
 	total = len(pc.entries)
 	if total == 0 {
 		return nil, 0
@@ -425,7 +427,7 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 		}
 		var filtered []PodEntry
 		if pods != nil {
-			filtered, _ = pods.filteredEntries(podIdentifierSet, m.pods.namesSnapshot(), m.tiers.namesSnapshot())
+			filtered, _ = pods.filteredEntries(podIdentifierSet, m.pods, m.tiers)
 		}
 		if len(filtered) == 0 {
 			if traceLogger.Enabled() {
