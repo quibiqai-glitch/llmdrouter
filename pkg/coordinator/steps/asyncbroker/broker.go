@@ -231,9 +231,8 @@ func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) err
 	if tenant == "" {
 		tenant = defaultAsyncTenant
 	}
-	if strings.Contains(tenant, ":") {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
-			fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":"))
+	if msg := s.tenantValidationError(tenant); msg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest, msg)
 		return responded(http.StatusBadRequest, pipeline.ErrBadRequest)
 	}
 

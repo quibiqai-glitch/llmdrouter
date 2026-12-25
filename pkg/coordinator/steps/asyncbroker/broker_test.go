@@ -266,6 +266,12 @@ func TestAsyncBrokerRejections(t *testing.T) {
 			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: "a:b"},
 			wantMsg: "must not contain",
 		},
+		{
+			name:    "tenant too long",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: strings.Repeat("a", 129)},
+			wantMsg: "must be at most",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -800,6 +806,19 @@ func TestAsyncBrokerRoutes(t *testing.T) {
 
 	// Unknown id: gone.
 	rec := do(http.MethodGet, "/v1/requests/nope", "team-a")
+	assert.Equal(t, http.StatusGone, rec.Code)
+
+	// Over-long tenant: rejected before any Redis key is composed, on both
+	// fetch and delete, matching the enqueue-side bound.
+	longTenant := strings.Repeat("a", 129)
+	rec = do(http.MethodGet, "/v1/requests/nope", longTenant)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "must be at most")
+	rec = do(http.MethodDelete, "/v1/requests/nope", longTenant)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Exactly at the bound is accepted (unknown id, so gone).
+	rec = do(http.MethodGet, "/v1/requests/nope", strings.Repeat("a", 128))
 	assert.Equal(t, http.StatusGone, rec.Code)
 
 	// Pending: active token exists, no result yet.
