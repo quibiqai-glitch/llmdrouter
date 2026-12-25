@@ -455,8 +455,10 @@ func Tracer(scope ...string) trace.Tracer {
 		name = scope[0]
 	}
 	if !scopeEnabled(name) {
+		recordTracerCall(name, true)
 		return excludedTracer{}
 	}
+	recordTracerCall(name, false)
 	// Callers resolve a tracer per request (and per pipeline step), so
 	// cache by scope: otel.Tracer rebuilds the instrumentation config and
 	// attribute set on every call. The entry is keyed to the global
