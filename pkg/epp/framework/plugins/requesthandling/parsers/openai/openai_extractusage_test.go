@@ -323,8 +323,9 @@ func TestExtractUsageStreaming_NullUsageZeroAllocs(t *testing.T) {
 func TestExtractRawUsage_DirectDecodeAllocs(t *testing.T) {
 	raw := json.RawMessage(`{"input_tokens":512,"output_tokens":128,"total_tokens":640,"input_tokens_details":{"cached_tokens":256}}`)
 
-	// Direct decode stays under 25 allocs; a json.Marshal round-trip exceeds 28 allocs.
-	const maxDirectDecodeAllocs = 25
+	// Direct decode stays under 8 allocs; the map[string]any decode it replaced
+	// allocated over 15 for this shape.
+	const maxDirectDecodeAllocs = 8
 	allocs := testing.AllocsPerRun(100, func() {
 		if u := extractRawUsage(raw); u == nil || u.PromptTokens != 512 {
 			t.Fatalf("unexpected usage: %+v", u)
@@ -332,5 +333,65 @@ func TestExtractRawUsage_DirectDecodeAllocs(t *testing.T) {
 	})
 	if allocs > maxDirectDecodeAllocs {
 		t.Errorf("extractRawUsage allocated %.1f times, ceiling %d", allocs, maxDirectDecodeAllocs)
+	}
+}
+
+// Corpus for the streaming usage decode: presence, alias precedence, details
+// overwrite, count coercion, and stream-event handling. Expected values are
+// the behaviour of the map-based decode this replaced, except inner keys are
+// matched case-insensitively like the outer event fields, and an integer
+// count past 2^53 reads exactly instead of through float64.
+func TestExtractUsageStreaming_Corpus(t *testing.T) {
+	u := func(p, c, total, cached int) *request.Usage {
+		out := &request.Usage{PromptTokens: p, CompletionTokens: c, TotalTokens: total}
+		if cached >= 0 {
+			out.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: cached}
+		}
+		return out
+	}
+	tests := []struct {
+		name string
+		body string
+		want *request.Usage
+	}{
+		{"empty_object", `data: {"usage":{}}`, u(0, 0, 0, -1)},
+		{"unknown_fields", `data: {"usage":{"unknown":{"a":[1,{"b":"}"}]},"prompt_tokens":7}}`, u(7, 0, 0, -1)},
+		{"wrong_type_usage", `data: {"usage":"oops","response":{"usage":{"input_tokens":3}},"type":"response.completed"}`, u(3, 0, 0, -1)},
+		{"array_usage", `data: {"usage":[]}`, nil},
+		{"number_usage", `data: {"usage":123}`, nil},
+		{"prompt_wins_over_input", `data: {"usage":{"prompt_tokens":1,"input_tokens":2,"completion_tokens":3,"output_tokens":4,"total_tokens":5}}`, u(1, 3, 5, -1)},
+		{"null_prompt_falls_to_input", `data: {"usage":{"prompt_tokens":null,"input_tokens":2,"completion_tokens":null,"output_tokens":4}}`, u(2, 4, 0, -1)},
+		{"malformed_prompt_no_fallback", `data: {"usage":{"prompt_tokens":"x","input_tokens":2,"completion_tokens":true,"output_tokens":4,"total_tokens":"x"}}`, u(0, 0, 0, -1)},
+		{"details_cached_null", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":null}}}`, u(0, 0, 0, 0)},
+		{"input_details_overwrite_null", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"input_tokens_details":{"cached_tokens":null}}}`, u(0, 0, 0, 0)},
+		{"input_details_empty_retains", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"input_tokens_details":{}}}`, u(0, 0, 0, 9)},
+		{"input_details_wrong_type_retains", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"input_tokens_details":0}}`, u(0, 0, 0, 9)},
+		{"input_details_malformed_cached_overwrites", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"input_tokens_details":{"cached_tokens":"x"}}}`, u(0, 0, 0, 0)},
+		{"details_without_cached", `data: {"usage":{"prompt_tokens":7,"prompt_tokens_details":{}}}`, u(7, 0, 0, -1)},
+		{"duplicate_details_last_wins", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"prompt_tokens_details":{}}}`, u(0, 0, 0, -1)},
+		{"duplicate_count_last_wins", `data: {"usage":{"prompt_tokens":1,"prompt_tokens":2}}`, u(2, 0, 0, -1)},
+		{"duplicate_usage_last_wins", `data: {"usage":{"prompt_tokens":1},"usage":{"prompt_tokens":2}}`, u(2, 0, 0, -1)},
+		{"float_and_exponent_counts", `data: {"usage":{"prompt_tokens":100.0,"completion_tokens":1e3,"total_tokens":10e-1}}`, u(100, 1000, 1, -1)},
+		{"string_counts", `data: {"usage":{"prompt_tokens":"1024","completion_tokens":"1e3","total_tokens":"+1"}}`, u(1024, 1000, 1, -1)},
+		{"rejected_counts", `data: {"usage":{"prompt_tokens":-1,"completion_tokens":1.5,"total_tokens":1e100}}`, u(0, 0, 0, -1)},
+		{"rejected_string_counts", `data: {"usage":{"prompt_tokens":" 1","completion_tokens":"NaN","total_tokens":""}}`, u(0, 0, 0, -1)},
+		{"exact_past_float53", `data: {"usage":{"prompt_tokens":9007199254740993}}`, u(9007199254740993, 0, 0, -1)},
+		{"inner_key_case_insensitive", `data: {"usage":{"Prompt_Tokens":7}}`, u(7, 0, 0, -1)},
+		{"escaped_inner_key", `data: {"usage":{"prompt\u005ftokens":7}}`, u(7, 0, 0, -1)},
+		{"speech_done_wrong_type_usage", "data: {\"type\":\"speech.audio.done\",\"usage\":\"oops\",\"meta\":{\"usage\":{\"prompt_tokens\":1}}}\n" + `data: {"usage":{"prompt_tokens":7}}`, nil},
+		{"speech_non_done_skips", "data: {\"type\":\"speech.audio.delta\",\"usage\":{\"prompt_tokens\":7}}\n" + `data: {"usage":{"prompt_tokens":8}}`, u(8, 0, 0, -1)},
+		{"responses_in_progress_ignored", `data: {"type":"response.in_progress","response":{"usage":{"input_tokens":3}}}`, nil},
+		{"continuous_last_wins", "data: {\"usage\":{\"prompt_tokens\":1}}\n" + `data: {"usage":{"prompt_tokens":2}}`, u(2, 0, 0, -1)},
+		{"wrong_type_type_skips_line", `data: {"type":123,"usage":{"prompt_tokens":7}}`, nil},
+		{"wrong_type_response_skips_line", `data: {"response":"oops","usage":{"prompt_tokens":7}}`, nil},
+		{"null_response_keeps_usage", `data: {"response":null,"usage":{"prompt_tokens":7}}`, u(7, 0, 0, -1)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractUsageStreaming([]byte(tc.body))
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("extractUsageStreaming() mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

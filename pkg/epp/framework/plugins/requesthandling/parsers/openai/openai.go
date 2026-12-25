@@ -1194,9 +1194,9 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			continue
 		}
 		var streamResponse struct {
-			Usage    json.RawMessage `json:"usage"`
+			Usage    usageBlock `json:"usage"`
 			Response struct {
-				Usage json.RawMessage `json:"usage"` // Delay JSON decoding until we know we have usage data
+				Usage usageBlock `json:"usage"`
 			} `json:"response"`
 			Type string `json:"type"`
 		}
@@ -1204,25 +1204,20 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			continue
 		}
 		// Standard ChatCompletion / vLLM usage format
-		if len(streamResponse.Usage) > 0 {
+		if streamResponse.Usage.present {
 			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
 				if streamResponse.Type == "speech.audio.done" {
-					if bytes.Equal(streamResponse.Usage, jsonNull) {
-						return nil
-					}
-					return extractRawUsage(streamResponse.Usage)
+					return streamResponse.Usage.usage()
 				}
 				continue
 			}
-			if !bytes.Equal(streamResponse.Usage, jsonNull) {
-				if usage := extractRawUsage(streamResponse.Usage); usage != nil {
-					result = usage
-				}
+			if usage := streamResponse.Usage.usage(); usage != nil {
+				result = usage
 			}
 		}
 		// Responses API streaming format
-		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && isResponsesTerminalEvent(streamResponse.Type) {
-			if usage := extractRawUsage(streamResponse.Response.Usage); usage != nil {
+		if isResponsesTerminalEvent(streamResponse.Type) {
+			if usage := streamResponse.Response.Usage.usage(); usage != nil {
 				result = usage
 			}
 		}
@@ -1243,11 +1238,142 @@ func isResponsesTerminalEvent(eventType string) bool {
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {
-	var fields map[string]any
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	var block usageBlock
+	if err := json.Unmarshal(raw, &block); err != nil {
 		return nil
 	}
-	return usageFromFields(fields)
+	return block.usage()
+}
+
+// usageCount is one token count as sent on the wire. seen records the field
+// was present at all; present records a non-null value, which wins over the
+// alias field even when malformed (and then reads as zero).
+type usageCount struct {
+	n       int
+	seen    bool
+	present bool
+}
+
+func (c *usageCount) UnmarshalJSON(data []byte) error {
+	*c = usageCount{seen: true}
+	if bytes.Equal(data, jsonNull) {
+		return nil
+	}
+	c.present = true
+	c.n = countRaw(data)
+	return nil
+}
+
+// countRaw reads a raw JSON count value: a number, or a numeric string from
+// a non-conforming provider. Plain digit runs parse in place; every other
+// form goes through usagecommon.Count, which owns the coercion rules.
+func countRaw(data []byte) int {
+	digits := len(data) > 0
+	n := 0
+	for _, b := range data {
+		if b < '0' || b > '9' {
+			digits = false
+			break
+		}
+		d := int(b - '0')
+		if n > (math.MaxInt-d)/10 {
+			return 0
+		}
+		n = n*10 + d
+	}
+	if digits {
+		return n
+	}
+	if len(data) > 0 && data[0] == '"' {
+		var str string
+		if err := json.Unmarshal(data, &str); err != nil {
+			return 0
+		}
+		v, _ := usagecommon.Count(str)
+		return v
+	}
+	v, _ := usagecommon.Count(json.Number(data))
+	return v
+}
+
+// usageDetails is a prompt/input token details object. ok is false for a
+// non-object value, which leaves any details already read in place.
+type usageDetails struct {
+	Cached usageCount `json:"cached_tokens"`
+	ok     bool
+}
+
+func (d *usageDetails) UnmarshalJSON(data []byte) error {
+	*d = usageDetails{}
+	if len(data) == 0 || data[0] != '{' {
+		return nil
+	}
+	type alias usageDetails
+	if err := json.Unmarshal(data, (*alias)(d)); err != nil {
+		*d = usageDetails{}
+		return nil
+	}
+	d.ok = true
+	return nil
+}
+
+// usageBlock is the streaming usage object, decoded in the same pass as the
+// stream event instead of a RawMessage copy plus a map[string]any decode.
+// present records the field was sent; isObject is false for null and for
+// non-object values, which read as no usage without failing the event.
+type usageBlock struct {
+	PromptTokens     usageCount   `json:"prompt_tokens"`
+	InputTokens      usageCount   `json:"input_tokens"`
+	CompletionTokens usageCount   `json:"completion_tokens"`
+	OutputTokens     usageCount   `json:"output_tokens"`
+	TotalTokens      usageCount   `json:"total_tokens"`
+	PromptDetails    usageDetails `json:"prompt_tokens_details"`
+	InputDetails     usageDetails `json:"input_tokens_details"`
+	present          bool
+	isObject         bool
+}
+
+func (u *usageBlock) UnmarshalJSON(data []byte) error {
+	*u = usageBlock{present: true}
+	if len(data) == 0 || data[0] != '{' {
+		return nil
+	}
+	type alias usageBlock
+	if err := json.Unmarshal(data, (*alias)(u)); err != nil {
+		*u = usageBlock{present: true}
+		return nil
+	}
+	u.present, u.isObject = true, true
+	return nil
+}
+
+// usage mirrors usageFromFields: prompt/completion take the first present
+// non-null alias, details have no break (input details overwrite prompt
+// details when they carry a cached count, null included).
+func (u *usageBlock) usage() *request.Usage {
+	if !u.isObject {
+		return nil
+	}
+	out := &request.Usage{}
+	if u.PromptTokens.present {
+		out.PromptTokens = u.PromptTokens.n
+	} else if u.InputTokens.present {
+		out.PromptTokens = u.InputTokens.n
+	}
+	if u.CompletionTokens.present {
+		out.CompletionTokens = u.CompletionTokens.n
+	} else if u.OutputTokens.present {
+		out.CompletionTokens = u.OutputTokens.n
+	}
+	for _, details := range []usageDetails{u.PromptDetails, u.InputDetails} {
+		if details.ok && details.Cached.seen {
+			out.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: details.Cached.n}
+		}
+	}
+	if u.TotalTokens.present {
+		out.TotalTokens = u.TotalTokens.n
+	}
+	return out
 }
 
 // parseFormBool parses a boolean form field with the values the model servers'
