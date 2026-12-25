@@ -18,6 +18,7 @@ package maxscore
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -38,17 +39,21 @@ func gatherValues(t *testing.T, registry *prometheus.Registry, pluginName string
 	values := map[string]float64{}
 	for _, family := range families {
 		for _, metric := range family.GetMetric() {
-			key := family.GetName()
+			var key strings.Builder
+			key.WriteString(family.GetName())
 			matched := false
 			for _, label := range metric.GetLabel() {
 				if label.GetName() == "plugin_name" {
 					matched = label.GetValue() == pluginName
 					continue
 				}
-				key += "|" + label.GetName() + "=" + label.GetValue()
+				key.WriteString("|")
+				key.WriteString(label.GetName())
+				key.WriteString("=")
+				key.WriteString(label.GetValue())
 			}
 			if matched {
-				values[key] = metric.GetCounter().GetValue()
+				values[key.String()] = metric.GetCounter().GetValue()
 			}
 		}
 	}
