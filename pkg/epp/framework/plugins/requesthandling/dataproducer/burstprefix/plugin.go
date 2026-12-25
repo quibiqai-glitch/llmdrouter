@@ -175,6 +175,14 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		// assign itself is too late to exclude, as before.
 		if !e.cancelled.Swap(true) && !b.closed {
 			b.live--
+			// Compact once cancelled entries outnumber live ones, so
+			// retained entries stay within twice the live count instead
+			// of growing with cancellation churn inside one window. Each
+			// compaction removes more than half the slice, so the scan
+			// is amortised O(1) per cancellation.
+			if len(b.entries) > 2*b.live {
+				b.entries = slices.DeleteFunc(b.entries, func(e *entry) bool { return e.cancelled.Load() })
+			}
 		}
 		p.mu.Unlock()
 		return ctx.Err()

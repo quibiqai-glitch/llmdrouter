@@ -127,8 +127,10 @@ type entry struct {
 	// request is scored 0 on every endpoint so other scorers decide.
 	assigned *fwkdl.ID
 	// cancelled marks a request whose context ended while waiting. It is
-	// pruned at seal so it cannot influence joint placement; marking is O(1)
-	// under the batch lock instead of an O(n) slice deletion.
+	// pruned at seal so it cannot influence joint placement. Cancellation
+	// marks the entry under the batch lock and compacts the slice only
+	// once cancelled entries outnumber live ones, so the cost is
+	// amortised O(1) per cancellation.
 	cancelled atomic.Bool
 }
 
@@ -137,7 +139,9 @@ type entry struct {
 type batch struct {
 	entries []*entry
 	// live counts entries not marked cancelled; MaxBatchSize is checked
-	// against it so a cancellation frees its slot immediately.
+	// against it so a cancellation frees its slot immediately. Retained
+	// entries stay within twice live: cancellation compacts the slice
+	// once cancelled entries outnumber live ones.
 	live   int
 	sealed chan struct{}
 	closed bool
