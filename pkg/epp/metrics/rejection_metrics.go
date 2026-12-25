@@ -102,7 +102,7 @@ func boundedDroppedReason(reason string) string {
 // flow-control hint is capped at 30s, so "30" isolates hints at that cap
 // (where jitter is truncated away) from the spread below it, while the
 // bands above 30s cover quota refill and daily-budget resets. An absent
-// header is "none"; a present but unparseable or non-positive value is
+// header is "none"; a present but unparsable or non-positive value is
 // "invalid", so a broken emitter is visible instead of reading as no hint.
 func retryAfterBand(value string) string {
 	if value == "" {
