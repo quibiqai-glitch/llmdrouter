@@ -230,22 +230,29 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	}
 	defer reqCtx.RunDeferred()
 
-	timings := make([]stepTiming, len(p.steps))
-	started := map[string]bool{}
-	executed := map[string]bool{}
+	// Per-step timings feed only the summary log line, so they are
+	// collected only when that line will be emitted. Step duration
+	// metrics are recorded in runStep either way.
+	var timings []stepTiming
+	if logger.V(logutil.DEFAULT).Enabled() {
+		timings = make([]stepTiming, len(p.steps))
+	}
+	var started, executed stepFlags
 	cancelledIn := ""
 	doneBy := ""
 	defer func() {
-		stats := make([]any, 0, (len(timings)+1)*2)
-		if reqCtx.ParseDuration > 0 {
-			stats = append(stats, "parse", reqCtx.ParseDuration.String())
-		}
-		for _, t := range timings {
-			if t.name != "" && t.duration > 0 {
-				stats = append(stats, t.name, t.duration.String())
+		if v := logger.V(logutil.DEFAULT); v.Enabled() && timings != nil {
+			stats := make([]any, 0, (len(timings)+1)*2)
+			if reqCtx.ParseDuration > 0 {
+				stats = append(stats, "parse", reqCtx.ParseDuration.String())
 			}
+			for _, t := range timings {
+				if t.name != "" && t.duration > 0 {
+					stats = append(stats, t.name, t.duration.String())
+				}
+			}
+			v.Info("pipeline step timings", stats...)
 		}
-		logger.V(logutil.DEFAULT).Info("pipeline step timings", stats...)
 
 		// Classify path from steps that ran, success or failure, so a
 		// request that reached decode and failed there still contributes
@@ -256,7 +263,7 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			coordmetrics.IncExecutionPath(reqCtx.Model, path)
 			span.SetAttributes(semconv.LLMDCoordinatorPipelineExecutionPath(path))
 		}
-		if executed["render"] && !reqCtx.IsGRPC() {
+		if executed.render && !reqCtx.IsGRPC() {
 			if reqCtx.OriginalPath != reqcommon.PathSGLangGenerate {
 				// An empty completions prompt is a valid zero-token observation.
 				coordmetrics.RecordRequestInputTokens(reqCtx.Model, len(reqCtx.TokenIDs))
@@ -275,12 +282,12 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			return cancelled
 		}
 		name := step.Name()
-		started[name] = true
+		started.mark(name)
 		logger.V(logutil.TRACE).Info("step starting", "step", name)
 		if err := p.runStep(ctx, reqCtx, step, idx, timings); err != nil {
 			if errors.Is(err, ErrPipelineDone) {
 				// Clean early exit (e.g. conditional-decode cache hit); not an error.
-				executed[name] = true
+				executed.mark(name)
 				doneBy = name
 				return nil
 			}
@@ -311,7 +318,7 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			span.SetStatus(codes.Error, failed.Error())
 			return failed
 		}
-		executed[name] = true
+		executed.mark(name)
 		logger.V(logutil.TRACE).Info("step complete", "step", name)
 	}
 	return nil
@@ -355,7 +362,9 @@ func (p *Pipeline) runStep(
 		coordmetrics.RecordStepDuration(ctx, name, d)
 		coordmetrics.DecStepRunning(name)
 		reqCtx.StepDuration += d
-		timings[idx] = stepTiming{name: name, duration: d}
+		if timings != nil {
+			timings[idx] = stepTiming{name: name, duration: d}
+		}
 		if r := recover(); r != nil {
 			coordmetrics.IncStepErrorTotal(name, coordmetrics.ErrorCodeInternal)
 			// The panic value can hold anything the step was working on, so
@@ -384,6 +393,34 @@ func IsClientCancellation(ctx context.Context, err error) bool {
 	return ctxErr != nil && errors.Is(err, ctxErr)
 }
 
+// stepFlags records which of the steps Execute's deferred accounting
+// queries have started or executed. Only these names are ever read back
+// (path classification and the render input-token observation), so two
+// flag sets replace the per-request maps Execute used to allocate. The
+// names match each step file's own StepName constant by contract.
+type stepFlags struct {
+	encode            bool
+	prefill           bool
+	decode            bool
+	conditionalDecode bool
+	render            bool
+}
+
+func (f *stepFlags) mark(name string) {
+	switch name {
+	case "encode":
+		f.encode = true
+	case "prefill":
+		f.prefill = true
+	case "decode":
+		f.decode = true
+	case "conditional-decode":
+		f.conditionalDecode = true
+	case "render":
+		f.render = true
+	}
+}
+
 // classifyExecutionPath maps the set of steps that ran (success or failure)
 // to the execution_path_total label. Returns false when no decode-ish step
 // started, so pipelines aborted before decode do not spuriously record a
@@ -391,21 +428,21 @@ func IsClientCancellation(ctx context.Context, err error) bool {
 // cannot import the steps package without introducing a dependency cycle.
 // They match each step file's own StepName constant by contract; keep the
 // two in sync.
-func classifyExecutionPath(started, executed map[string]bool, doneBy, cancelledIn string) (string, bool) {
+func classifyExecutionPath(started, executed stepFlags, doneBy, cancelledIn string) (string, bool) {
 	// A conditional-decode probe is the decode phase unless it deferred to
 	// prefill (cache miss) or the client abandoned it before the worker answered; in
 	// those cases the decode phase is the decode step, so the path is unknown
 	// until that step starts.
-	probeDeferred := executed["conditional-decode"] && doneBy != "conditional-decode"
+	probeDeferred := executed.conditionalDecode && doneBy != "conditional-decode"
 	probeAbandoned := cancelledIn == "conditional-decode"
-	probeIsDecode := started["conditional-decode"] && !probeDeferred && !probeAbandoned
-	if !started["decode"] && !probeIsDecode {
+	probeIsDecode := started.conditionalDecode && !probeDeferred && !probeAbandoned
+	if !started.decode && !probeIsDecode {
 		return "", false
 	}
 	switch {
-	case started["encode"] && started["prefill"]:
+	case started.encode && started.prefill:
 		return metricsutil.DisaggPathEncodePrefillDecode, true
-	case started["prefill"]:
+	case started.prefill:
 		return metricsutil.DisaggPathPrefillDecode, true
 	default:
 		return metricsutil.DisaggPathDecodeOnly, true
