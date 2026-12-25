@@ -248,6 +248,70 @@ func (s *lruStore) evict(keep uint64) {
 	s.drop(n)
 }
 
+// evictState is how one evictBudget call ended. The three states are
+// distinct outcomes, not degrees of one outcome: a caller enforcing a
+// byte budget attributes debt left by keepExhausted to the batch it
+// admitted and debt left by clearExhausted to its own work cap.
+type evictState int
+
+const (
+	// evicted means one non-keep node was dropped and onEvict ran for it.
+	evicted evictState = iota
+	// keepExhausted means every node is in the keep run, so nothing was
+	// dropped and no visited bit was cleared.
+	keepExhausted
+	// clearExhausted means the clear budget was spent before an
+	// unvisited node was reached, so nothing was dropped. Bits cleared
+	// stay cleared and the hand stays at the first unexamined node.
+	clearExhausted
+)
+
+// evictBudget drops at most one node whose seq is below keep, scanning
+// from the hand toward the head and wrapping to the tail at the keep
+// run, as evict does. It differs from evict in two ways: it never drops
+// a keep-run node, and it stops after maxClear visited-bit clears
+// instead of always dropping a node. The budget is checked before a
+// node is examined, so clearExhausted reports exactly maxClear clears
+// (zero when maxClear is not positive) even when the next node is
+// unvisited; the next call resumes at that node. keepExhausted is
+// checked before the budget, so an all-keep store reports
+// keepExhausted at any maxClear. Once maxSecondChances bits were
+// cleared in one call the node at the hand is dropped regardless of
+// its bit, as in evict, so a maxClear above maxSecondChances always
+// evicts when a non-keep node exists. A caller with a total clear cap
+// passes the remaining budget on each call; a fixed small per-call
+// budget would not carry that guarantee. The dropped value is not
+// returned: drop runs onEvict, which owns the accounting, and a caller
+// draining the value again would count it twice. onEvict runs with
+// the write lock held, as in evict, and must not call store methods.
+func (s *lruStore) evictBudget(keep uint64, maxClear int) (clears int, state evictState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tail == nil || s.tail.seq >= keep {
+		return 0, keepExhausted
+	}
+	n := s.hand
+	if n == nil || n.seq >= keep {
+		n = s.tail
+	}
+	for {
+		if clears >= maxClear {
+			s.hand = n
+			return clears, clearExhausted
+		}
+		if clears == maxSecondChances || !n.visited.Swap(false) {
+			s.hand = n
+			s.drop(n)
+			return clears, evicted
+		}
+		clears++
+		n = n.prev
+		if n == nil || n.seq >= keep {
+			n = s.tail
+		}
+	}
+}
+
 // drop unlinks n, moves the hand off it, and runs onEvict.
 func (s *lruStore) drop(n *sieveNode) {
 	if s.hand == n {
