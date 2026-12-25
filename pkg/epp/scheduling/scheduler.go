@@ -78,11 +78,13 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	tracer := tracing.Tracer(TracerScope)
 	loggerVerbose := logger.V(logutil.VERBOSE)
 	verboseEnabled := loggerVerbose.Enabled()
-	handlerName := s.profileHandler.TypedName()
 
+	// The defers are registered before the profile handler is touched so a
+	// panic in TypedName or in decision-history setup is recovered and
+	// recorded like a panic from any other extension point. collector stays
+	// nil until Begin returns; the metrics defer guards on it.
 	scheduleStart := time.Now()
-	collector := s.decisionHistory.Begin(request.RequestID, request.TargetModel)
-	ctx = decisionhistory.ContextWithCollector(ctx, collector)
+	var collector *decisionhistory.Collector
 	var failureReason string
 	defer func() {
 		metrics.RecordSchedulerE2ELatency(ctx, time.Since(scheduleStart))
@@ -124,6 +126,10 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 			}
 		}
 	}()
+
+	handlerName := s.profileHandler.TypedName()
+	collector = s.decisionHistory.Begin(request.RequestID, request.TargetModel)
+	ctx = decisionhistory.ContextWithCollector(ctx, collector)
 
 	profileRunResults := map[string]*fwksched.ProfileRunResult{}
 	// Keyed like profileRunResults so a profile that fails in one iteration and
