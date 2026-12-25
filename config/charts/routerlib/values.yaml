@@ -10,6 +10,16 @@ clusterDomain: cluster.local
 # Secrets holding credentials for pulling images from private registries
 imagePullSecrets: []
 
+# Opt-in pinned-image gate. The EPP, coordinator and linked-router images
+# default to the mutable tag "main" with pullPolicy Always, so a pod restart
+# can silently change the running binary and rollback to "the previous
+# version" is undefined. When true, rendering fails unless each of those
+# images that the chart deploys is pinned: a digest (the strong form, see
+# router.epp.image.digest) or at least a version-looking tag such as v1.2.3.
+# Version tags stay mutable in a registry, so a digest is preferred. When
+# false (the default) rendering is unchanged.
+requirePinnedImages: false
+
 # Additional exact client-facing paths for built-in EPP configs and generated routes.
 clientHTTPAdditionalPaths: []
 

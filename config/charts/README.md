@@ -250,6 +250,37 @@ authorized route.
 
 ---
 
+### Pinning images (`router.requirePinnedImages`)
+
+The EPP, coordinator and linked-router images default to the mutable tag
+`main` with `pullPolicy: Always`. A pod restart can therefore change the
+running binary without a values change, and rolling back to the previous
+binary is not defined. Set `router.requirePinnedImages: true` to make the
+chart refuse to render until each of those images that the chart deploys is
+pinned:
+
+```yaml
+router:
+  requirePinnedImages: true
+  epp:
+    image:
+      digest: sha256:<64 hex characters>
+  # With router.coordinator.enabled, pin router.coordinator.image the same
+  # way. The linked chart pins router.linked.image instead of the EPP image.
+```
+
+A digest is the strong form: the image renders as
+`registry/repository@digest` and cannot move. A version-looking tag such as
+`v1.2.3` also passes, and a registry can still move that tag, so prefer the
+digest. Mutable names (`main`, `latest`, `nightly`) and partial versions
+(`v1`, `1.2`) fail the render with the values path to fix. To migrate a
+running install, read the digest of the image the pod is running
+(`kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[0].imageID}'`),
+set it as the digest, and enable the gate in the same upgrade. Images that
+already default to version tags (the tokenizer, latency predictor and proxy
+images) are not gated. The gate is off by default and changes nothing about
+chart versioning.
+
 ### 1. EPP Core Configuration
 
 Core settings for the Endpoint Picker Proxy (EPP) container and pod, including scaling, images, command-line flags, custom environment variables, resources, and plugins configuration.

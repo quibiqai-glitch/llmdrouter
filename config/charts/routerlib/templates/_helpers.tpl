@@ -850,7 +850,57 @@ true
 {{- end }}
 {{- end -}}
 
+{{/*
+Pinned-image gate (router.requirePinnedImages). Parameters: image (the image
+values block) and path (its values path, named in the error). A digest passes
+when it is well-formed; the same grammar llm-d-router.image enforces at
+container render is checked here so the gate fails on its own. Without a
+digest the tag must look like a version (v1.2.3, optionally with a prerelease
+or build suffix). Mutable names such as main, latest, edge, nightly, v1 or
+1.2 fail the version pattern, so there is no denylist to maintain.
+*/}}
+{{- define "llm-d-router.validations.pinnedImage" -}}
+{{- $image := .image | default dict -}}
+{{- $digest := toString ($image.digest | default "") -}}
+{{- $tag := toString ($image.tag | default "") -}}
+{{- if $digest -}}
+{{- if not (regexMatch "^[a-z0-9]+([+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+$" $digest) -}}
+{{- fail (printf ".Values.%s.digest must be an OCI digest such as sha256:<64 hex characters>, got %q" .path $digest) -}}
+{{- end -}}
+{{- if and (hasPrefix "sha256:" $digest) (not (regexMatch "^sha256:[a-f0-9]{64}$" $digest)) -}}
+{{- fail (printf ".Values.%s.digest must be sha256: followed by 64 lowercase hex characters, got %q" .path $digest) -}}
+{{- end -}}
+{{- else if not (regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$" $tag) -}}
+{{- fail (printf ".Values.%s is not pinned (tag %q) and router.requirePinnedImages is true: set .Values.%s.digest to a digest such as sha256:<64 hex characters> (preferred; a version tag can still be moved in the registry), or set .Values.%s.tag to a version tag such as v1.2.3" .path $tag .path .path) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Checks every image this chart deploys whose default tag is mutable: the
+linked router image in the linked chart, the EPP image otherwise, and the
+coordinator image when the coordinator is enabled. Images that already
+default to version tags (tokenizer, latency predictor, proxy) are not gated.
+*/}}
+{{- define "llm-d-router.validations.pinnedImages" -}}
+{{- $gate := .Values.router.requirePinnedImages -}}
+{{- if and (not (kindIs "invalid" $gate)) (not (kindIs "bool" $gate)) -}}
+{{- fail (printf ".Values.router.requirePinnedImages must be a boolean, got %q" (toString $gate)) -}}
+{{- end -}}
+{{- if and (kindIs "bool" $gate) $gate -}}
+{{- $linked := dig "linked" "image" dict (.Values.router | default dict) -}}
+{{- if $linked -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" $linked "path" "router.linked.image") -}}
+{{- else -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" .Values.router.epp.image "path" "router.epp.image") -}}
+{{- end -}}
+{{- if and (ne .Values.router.chartKind "linked") (eq (include "llm-d-router.coordinator.enabled" .) "true") -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" .Values.router.coordinator.image "path" "router.coordinator.image") -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "llm-d-router.validations.epp" -}}
+{{- include "llm-d-router.validations.pinnedImages" . }}
 {{- include "llm-d-router.validations.deprecations" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}
 {{- include "llm-d-router.validations.epp.inferenceObjectives" . }}
