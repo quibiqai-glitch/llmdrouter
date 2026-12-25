@@ -132,6 +132,7 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			if grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
 				span.SetStatus(codes.Error, "grpc-status "+grpcStatus)
 			}
+			metrics.RecordProxiedResponse(metrics.RouteIntercepted, status.bytesWritten)
 			summary.log(logger, route, status, grpcStatus, time.Since(requestStart))
 		}()
 

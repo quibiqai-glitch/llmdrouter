@@ -41,6 +41,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/metrics"
 )
 
 const (
@@ -397,8 +398,12 @@ func (s *Server) currentDecodePodIP(ctx context.Context) string {
 
 // NewProxy creates a new routing reverse proxy from the given Config.
 func NewProxy(config Config) *Server {
-	prefillerCache, _ := lru.New[string, http.Handler](1024)
-	encoderCache, _ := lru.New[string, http.Handler](1024)
+	prefillerCache, _ := lru.NewWithEvict[string, http.Handler](1024, func(string, http.Handler) {
+		metrics.RecordProxyHostEviction(metrics.RolePrefiller)
+	})
+	encoderCache, _ := lru.NewWithEvict[string, http.Handler](1024, func(string, http.Handler) {
+		metrics.RecordProxyHostEviction(metrics.RoleEncoder)
+	})
 	mooncakeEngineIDs, _ := lru.New[string, map[string]string](1024)
 	mooncakeRefreshAt, _ := lru.New[string, time.Time](1024)
 
@@ -733,7 +738,17 @@ func (s *Server) createRoutes() http.Handler {
 
 	s.decoderProxy = s.createDecoderProxyHandler(s.config.DecoderURL, s.config.InsecureSkipVerifyForDecoder)
 
-	mux.Handle("/", s.decoderProxy)
+	metrics.SetProxyHosts(metrics.RoleDecoder, 1)
+	// The catch-all bypasses the intercepted handler, so it records its own
+	// proxied response; together the two routes are every response the
+	// sidecar proxies to a client.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writer, status := captureResponseStatus(w)
+		defer func() {
+			metrics.RecordProxiedResponse(metrics.RouteCatchAll, status.bytesWritten)
+		}()
+		s.decoderProxy.ServeHTTP(writer, r)
+	})
 
 	return redirectEncodedInferencePath(mux, routing.PDHTTPPaths, grpcPaths)
 }
@@ -741,6 +756,7 @@ func (s *Server) createRoutes() http.Handler {
 // createProxyHandler creates a reverse proxy handler for the given host:port.
 // It uses the provided cache, URL prefix, and TLS settings.
 func (s *Server) createProxyHandler(
+	role string,
 	hostPort string,
 	cache *lru.Cache[string, http.Handler],
 	urlPrefix string,
@@ -780,12 +796,14 @@ func (s *Server) createProxyHandler(
 		}
 	}
 	cache.Add(hostPort, newProxy)
+	metrics.RecordProxyHostCreation(role, cache.Len())
 
 	return newProxy, nil
 }
 
 func (s *Server) prefillerProxyHandler(hostPort string) (http.Handler, error) {
 	proxy, err := s.createProxyHandler(
+		metrics.RolePrefiller,
 		hostPort,
 		s.prefillerProxies,
 		s.prefillerURLPrefix,
@@ -799,6 +817,7 @@ func (s *Server) prefillerProxyHandler(hostPort string) (http.Handler, error) {
 
 func (s *Server) encoderProxyHandler(hostPort string) (http.Handler, error) {
 	return s.createProxyHandler(
+		metrics.RoleEncoder,
 		hostPort,
 		s.encoderProxies,
 		s.encoderURLPrefix,
