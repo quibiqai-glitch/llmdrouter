@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
+SCRIPT_ROOT=$(dirname "${BASH_SOURCE[0]}")/..
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
 GIE_VERSION="${GIE_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api-inference-extension" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
@@ -918,7 +918,8 @@ verify_caller_auth_validation_failure "a callerAuth value that is not a map" --s
 echo "Caller-auth validation checks passed."
 
 echo "Verifying coordinator validations..."
-coordinator_args=(${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth)
+read -r -a coordinator_args <<<"${coordinator_base_flags}"
+coordinator_args+=(--set router.callerAuth.secretName=caller-auth)
 render_coordinator() {
   "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
     "${coordinator_args[@]}" "$@" || { echo "Coordinator render failed: $*" >&2; exit 1; }
@@ -1028,7 +1029,8 @@ for counts in "0 0 0" "1 0 1" "0 2 2" "1 2 3" "0 - "; do
   stats="http.http-8081.downstream_rq_active: ${client_count}
 http.http-9500.downstream_rq_active: ${gateway_count}
 http.admin.downstream_rq_active: 1"
-  active=unset
+  export stats
+  active="unset"
   eval "${drain_count}"
   if [ "${active}" != "${expected}" ]; then
     echo "graceful drain with client and gateway requests '${client_count} ${gateway_count}': expected '${expected}', got '${active}'"
@@ -1136,7 +1138,8 @@ expect_reject llm-d-router-gateway 'add /v1/run to requestHandler.httpAllowedPat
   "${omni_stage_flags[@]}" "${custom_epp_flags[@]}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/run' > /dev/null || exit 1
 expect_reject llm-d-router-gateway 'is not a valid HTTPRoute name' \
   ${coordinator_gateway_flags} "${omni_stage_flags[@]}" --set 'router.coordinator.config.pipeline.steps[0].params.profile=Thinker_1'
-frontend_args=("${coordinator_args[@]}" ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc)
+read -r -a frontend_flags <<<"${coordinator_frontend_flags}"
+frontend_args=("${coordinator_args[@]}" "${frontend_flags[@]}" --set router.coordinator.config.pipeline.worker_protocol=grpc)
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.enabled must be a boolean' "${coordinator_args[@]}" \
   --set-string router.coordinator.frontend.enabled=false
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.image.registry, repository and tag (or digest) are required' "${coordinator_args[@]}" \
@@ -2156,8 +2159,8 @@ echo "Verifying priority routing discovers each standby through its own ClusterI
 standby_output="${TEMP_DIR}/priority-standby.yaml"
 standby_args=(template ha "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace proxy-ns
   -f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml"
-  --set router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2
-  --set router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local)
+  --set "router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2"
+  --set "router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local")
 "${HELM}" "${standby_args[@]}" --set router.proxy.proxyType=agentgateway > "${standby_output}" || exit 1
 if grep -Fq "name: ha-epp-standby-" "${standby_output}"; then
   echo "Unexpected Envoy standby Service for Agentgateway"
@@ -3603,3 +3606,62 @@ epp.endpoint_target_ports epp.endpoint_target_ports[0]=1
 EOF_LINKED_OWNED
 expect_reject "${linked_chart}" "EPP_REDIS_PASSWORD is reserved" "${linked_args[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis --set router.epp.crossReplica.redis.address=redis:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set 'router.linked.env[0].name=EPP_REDIS_PASSWORD' --set 'router.linked.env[0].value=x'
 expect_reject "${linked_chart}" "EPP_STARTUP_CONFIG_REVISION is reserved" "${linked_args[@]}" --set router.epp.watchConfigFile=true --set 'router.linked.env[0].name=EPP_STARTUP_CONFIG_REVISION' --set 'router.linked.env[0].value=x'
+
+echo "Verifying the p2p NetworkPolicy render matrix..."
+# count|any-source ports|proxy-scoped ports|peer rule selects the policy pods|policyTypes|namespace|protocols
+np_case() {
+  local name="$1" chart="$2" want="$3"
+  shift 3
+  local out got
+  out=$("${HELM}" template rel "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" --namespace np-ns \
+    --set router.modelServers.matchLabels.app=x "$@") || { echo "np ${name}: render failed"; exit 1; }
+  local np='select(.kind == "NetworkPolicy")'
+  got=$("${YQ}" ea -N "[${np}] | length" <<<"${out}")
+  got+="|$("${YQ}" ea -N "[${np} | .spec.ingress[] | select(has(\"from\") | not) | .ports[].port] | sort | join(\",\")" <<<"${out}")"
+  got+="|$("${YQ}" ea -N "[${np} | .spec.ingress[] | select(.from[0].podSelector.matchLabels | has(\"llm-d-router-proxy\")) | .ports[].port] | sort | join(\",\")" <<<"${out}")"
+  local sel peer
+  sel=$("${YQ}" ea -N "[${np} | .spec.podSelector.matchLabels | to_entries | sort_by(.key) | map(.key + \"=\" + .value) | join(\",\")] | join(\";\")" <<<"${out}")
+  peer=$("${YQ}" ea -N "[${np} | .spec.ingress[] | select(.ports[0].port == 9005) | .from[0].podSelector.matchLabels | to_entries | sort_by(.key) | map(.key + \"=\" + .value) | join(\",\")] | join(\";\")" <<<"${out}")
+  if [ -n "${sel}" ]; then [ "${sel}" = "${peer}" ] && got+="|true" || got+="|false"; else got+="|"; fi
+  got+="|$("${YQ}" ea -N "[${np} | .spec.policyTypes[]] | join(\",\")" <<<"${out}")"
+  got+="|$("${YQ}" ea -N "[${np} | .metadata.namespace] | join(\",\")" <<<"${out}")"
+  got+="|$("${YQ}" ea -N "[${np} | .spec.ingress[]? | .ports[]?] | select(length > 0) | map(.protocol // \"MISSING\") | unique | sort | join(\",\")" <<<"${out}")"
+  [ "${got}" = "${want}" ] || { echo "np ${name}: got ${got}, want ${want}"; exit 1; }
+  echo "np ${name} ok"
+}
+np_p2p=(--set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p)
+np_key=router.epp.crossReplica.p2p.networkPolicy
+for np_chart in linked gateway standalone; do
+  np_case "${np_chart}-off" "${np_chart}" "0||||||"
+  np_case "${np_chart}-optout" "${np_chart}" "0||||||" "${np_p2p[@]}" --set "${np_key}.enabled=false"
+done
+np_case linked-p2p linked "1|8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case gateway-p2p gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case standalone-p2p standalone "1|8081,9090,19001|9002,9003|true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case linked-legacy-off linked "0||||||" "${np_p2p[@]}" --set router.linked.networkPolicy.enabled=false
+np_case gateway-legacy-ignored gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set router.linked.networkPolicy.enabled=false
+np_case standalone-legacy-ignored standalone "1|8081,9090,19001|9002,9003|true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"port":1}]}]'
+np_case linked-empty-extra-clears-legacy linked "1|8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"port":1}]}]' \
+  --set-json "${np_key}.extraIngress=[]"
+np_case gateway-app-ports-false gateway "1|||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set "${np_key}.appPortsFromAnySource=false"
+np_case standalone-app-ports-true standalone "1|8081,9002,9003,9090,19001||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set "${np_key}.appPortsFromAnySource=true"
+np_case standalone-proxy-disabled standalone "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set router.proxy.enabled=false
+np_case gateway-null-policy gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set-json "${np_key}=null"
+np_case gateway-extra-ingress gateway "1|6060,9002,9003,9090||true|Ingress|np-ns|TCP,UDP" "${np_p2p[@]}" \
+  --set-json "${np_key}.extraIngress=[{\"ports\":[{\"protocol\":\"UDP\",\"port\":6060}]}]"
+np_case linked-legacy-extra-ingress linked "1|6061,8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"protocol":"TCP","port":6061}]}]'
+np_case linked-extra-overrides-legacy linked "1|6062,8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"protocol":"TCP","port":6061}]}]' \
+  --set-json "${np_key}.extraIngress=[{\"ports\":[{\"protocol\":\"TCP\",\"port\":6062}]}]"
+np_case standalone-redis standalone "0||||||" --set router.epp.crossReplica.enabled=true \
+  --set router.epp.crossReplica.redis.address=r:6379
+expect_reject llm-d-router-gateway "networkPolicy.enabled must be a bool" \
+  --set router.modelServers.matchLabels.app=x "${np_p2p[@]}" --set-string "${np_key}.enabled=false"
+expect_reject llm-d-router-gateway "networkPolicy.appPortsFromAnySource must be a bool" \
+  --set router.modelServers.matchLabels.app=x "${np_p2p[@]}" --set-string "${np_key}.appPortsFromAnySource=false"
+expect_reject llm-d-router-gateway "networkPolicy.extraIngress must be a list of ingress rules" \
+  --set router.modelServers.matchLabels.app=x "${np_p2p[@]}" --set "${np_key}.extraIngress=oops"

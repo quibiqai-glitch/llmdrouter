@@ -189,40 +189,12 @@ spec:
       protocol: TCP
       port: {{ $metricsPort }}
       targetPort: {{ $metricsPort }}
----
-{{- if and $p2pPort (dig "enabled" true ($linked.networkPolicy | default dict)) }}
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "llm-d-router.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "llm-d-router.selectorLabels" . | nindent 6 }}
-  policyTypes:
-    - Ingress
-  ingress:
-    - ports:
-        - protocol: TCP
-          port: {{ $port }}
-        - protocol: TCP
-          port: {{ $metricsPort }}
-    # The p2p port has no encryption and no authentication.
-    - from:
-        - podSelector:
-            matchLabels:
-              {{- include "llm-d-router.selectorLabels" . | nindent 14 }}
-      ports:
-        - protocol: TCP
-          port: {{ $p2pPort }}
-    {{- with ($linked.networkPolicy | default dict).extraIngress }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
----
+{{- $anyPorts := list $port $metricsPort }}
+{{- if eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "false" }}
+{{- $anyPorts = list }}
 {{- end }}
+{{ include "llm-d-router.crossReplica.networkPolicy" (dict "root" . "anySourcePorts" $anyPorts) }}
+---
 {{ include "llm-d-router.gke" . }}
 {{ include "llm-d-epp.sa-token-secret" . }}
 {{ include "llm-d-epp.service-monitor" . }}
