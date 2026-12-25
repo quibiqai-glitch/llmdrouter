@@ -94,11 +94,34 @@ expect_ok linked-version-tag "$linked" "llm-d-router:v1.2.3" \
 expect_ok digest "$standalone" "llm-d-router-endpoint-picker@$digest" \
   "${gate[@]}" --set "router.epp.image.digest=$digest"
 
-# Malformed digests fail.
+# A sha512 digest passes at its full 128 hex characters.
+digest512="sha512:$(printf 'a%.0s' {1..128})"
+expect_ok digest-sha512 "$standalone" "llm-d-router-endpoint-picker@$digest512" \
+  "${gate[@]}" --set "router.epp.image.digest=$digest512"
+
+# Malformed digests fail. Only sha256 (64 hex) and sha512 (128 hex) pass:
+# other algorithms, algorithm suffixes and other lengths fail even though
+# the render helper's algo:value grammar would accept them.
 expect_fail digest-short "$standalone" "router.epp.image.digest" \
   "${gate[@]}" --set router.epp.image.digest=sha256:xyz
 expect_fail digest-uppercase "$standalone" "64 lowercase hex" \
   "${gate[@]}" --set "router.epp.image.digest=sha256:$(printf 'A%.0s' {1..64})"
+expect_fail digest-sha256-63 "$standalone" "router.epp.image.digest" \
+  "${gate[@]}" --set "router.epp.image.digest=sha256:$(printf 'a%.0s' {1..63})"
+expect_fail digest-sha256-65 "$standalone" "router.epp.image.digest" \
+  "${gate[@]}" --set "router.epp.image.digest=sha256:$(printf 'a%.0s' {1..65})"
+expect_fail digest-sha512-nonhex "$standalone" "router.epp.image.digest" \
+  "${gate[@]}" --set router.epp.image.digest=sha512:xyz
+expect_fail digest-sha512-short "$standalone" "router.epp.image.digest" \
+  "${gate[@]}" --set "router.epp.image.digest=sha512:$(printf 'a%.0s' {1..127})"
+expect_fail digest-sha512-padded "$standalone" "router.epp.image.digest" \
+  "${gate[@]}" --set "router.epp.image.digest=${digest512}=="
+expect_fail digest-md5 "$standalone" "router.epp.image.digest" \
+  "${gate[@]}" --set router.epp.image.digest=md5:1
+expect_fail digest-sha384 "$standalone" "router.epp.image.digest" \
+  "${gate[@]}" --set "router.epp.image.digest=sha384:$(printf 'a%.0s' {1..96})"
+expect_fail digest-algo-suffix "$standalone" "router.epp.image.digest" \
+  "${gate[@]}" --set "router.epp.image.digest=sha256+foo:$(printf 'a%.0s' {1..64})"
 
 # Mutable or partial tags fail; there is no denylist, they miss the pattern.
 for tag in "" latest edge dev nightly v1 1.2 main-20261225 MAIN; do

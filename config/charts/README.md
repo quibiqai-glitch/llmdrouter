@@ -270,7 +270,9 @@ router:
 ```
 
 A digest is the strong form: the image renders as
-`registry/repository@digest` and cannot move. A version-looking tag such as
+`registry/repository@digest` and cannot move. The gate accepts `sha256:`
+with 64 lowercase hex characters or `sha512:` with 128; any other digest
+algorithm or length fails the render. A version-looking tag such as
 `v1.2.3` also passes, and a registry can still move that tag, so prefer the
 digest. Mutable names (`main`, `latest`, `nightly`) and partial versions
 (`v1`, `1.2`) fail the render with the values path to fix. To migrate a

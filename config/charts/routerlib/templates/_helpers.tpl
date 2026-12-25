@@ -853,10 +853,11 @@ true
 {{/*
 Pinned-image gate (router.requirePinnedImages). Parameters: image (the image
 values block) and path (its values path, named in the error). A digest passes
-when it is well-formed; the same grammar llm-d-router.image enforces at
-container render is checked here so the gate fails on its own. Without a
-digest the tag must look like a version (v1.2.3, optionally with a prerelease
-or build suffix). Mutable names such as main, latest, edge, nightly, v1 or
+only as sha256 with 64 lowercase hex characters or sha512 with 128; other
+algorithms, algorithm suffixes and other lengths fail, because the render
+helper accepts any algo:value string and would pass a typo to image pull.
+Without a digest the tag must look like a version (v1.2.3, optionally with a
+prerelease or build suffix). Mutable names such as main, latest, edge, nightly, v1 or
 1.2 fail the version pattern, so there is no denylist to maintain.
 */}}
 {{- define "llm-d-router.validations.pinnedImage" -}}
@@ -864,11 +865,8 @@ or build suffix). Mutable names such as main, latest, edge, nightly, v1 or
 {{- $digest := toString ($image.digest | default "") -}}
 {{- $tag := toString ($image.tag | default "") -}}
 {{- if $digest -}}
-{{- if not (regexMatch "^[a-z0-9]+([+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+$" $digest) -}}
-{{- fail (printf ".Values.%s.digest must be an OCI digest such as sha256:<64 hex characters>, got %q" .path $digest) -}}
-{{- end -}}
-{{- if and (hasPrefix "sha256:" $digest) (not (regexMatch "^sha256:[a-f0-9]{64}$" $digest)) -}}
-{{- fail (printf ".Values.%s.digest must be sha256: followed by 64 lowercase hex characters, got %q" .path $digest) -}}
+{{- if not (regexMatch "^(sha256:[a-f0-9]{64}|sha512:[a-f0-9]{128})$" $digest) -}}
+{{- fail (printf ".Values.%s.digest must be sha256: followed by 64 lowercase hex characters, or sha512: followed by 128 lowercase hex characters, got %q" .path $digest) -}}
 {{- end -}}
 {{- else if not (regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$" $tag) -}}
 {{- fail (printf ".Values.%s is not pinned (tag %q) and router.requirePinnedImages is true: set .Values.%s.digest to a digest such as sha256:<64 hex characters> (preferred; a version tag can still be moved in the registry), or set .Values.%s.tag to a version tag such as v1.2.3" .path $tag .path .path) -}}
