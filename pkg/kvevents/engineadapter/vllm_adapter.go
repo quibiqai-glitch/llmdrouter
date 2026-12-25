@@ -21,11 +21,13 @@ import (
 
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
 var vllmWireSchema = eventWireSchema{
 	name:                 "vLLM",
+	engine:               metrics.KVEventEngineVLLM,
 	minimumBatchFields:   2,
 	minimumStoredFields:  5,
 	minimumRemovedFields: 2,
