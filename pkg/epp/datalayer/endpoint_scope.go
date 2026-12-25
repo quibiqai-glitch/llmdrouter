@@ -112,6 +112,12 @@ type ScopedEndpoint struct {
 	inner fwksched.Endpoint
 	scope *invocationScope
 	index int
+	// generation is the ScopeBuffer call that produced this wrapper, or 0
+	// for a wrapper from the allocating Scope path. ScopeBuffer reuses one
+	// embedded scope across calls, so the scope pointer alone cannot tell a
+	// wrapper from the current call from one an earlier call left behind;
+	// Owns compares the generation.
+	generation uint64
 }
 
 // invocationScope is the confinement state shared by the scoped request and
@@ -353,19 +359,52 @@ func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.P
 // concurrently.
 //
 // The next Scope or ScopeInvocation call on the buffer overwrites the returned
-// slice and every ScopedEndpoint wrapper in place. Framework callers and
-// plugins must not retain a scoped endpoint or the returned slice past the
-// current invocation. The next Unscope call reuses the slice that Unscope
-// returns, so callers must not retain it past that call.
+// slice, every ScopedEndpoint wrapper in it, the Violations, and the scoped
+// request in place: the scope and the scoped request live inside the buffer,
+// so a warmed buffer scopes an invocation without allocating either.
+// Framework callers and plugins must not retain a scoped endpoint, the
+// returned slice, the Violations, or the scoped request past the current
+// invocation. The next Unscope call reuses the slice that Unscope returns, so
+// callers must not retain it past that call.
+//
+// A caller that may abandon the goroutine running the plugin, as the
+// data-producer timeout path does, must use ScopeInvocationDetached instead:
+// resetting or reusing the buffer would otherwise overwrite the scope and
+// scoped request under the abandoned producer, widening or clearing its
+// confinement and merging its violations into the next invocation.
 type ScopeBuffer struct {
 	wrappers  []ScopedEndpoint
 	scoped    []fwksched.Endpoint
 	unscoped  []fwksched.Endpoint
 	lastScope *invocationScope
+	// scope and scopedReq back the sequential Scope and ScopeInvocation
+	// calls. generation counts buffer calls so Owns can reject a wrapper an
+	// earlier call left pointing at the same embedded scope.
+	scope      invocationScope
+	scopedReq  fwksched.InferenceRequest
+	generation uint64
+}
+
+// initScope points the buffer's embedded scope at the plugin's declarations
+// and clears the previous invocation's violations. Fields are assigned one by
+// one rather than by struct assignment so the Violations mutex is never
+// copied.
+func (b *ScopeBuffer) initScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) *invocationScope {
+	typedName := p.TypedName()
+	spec := scopeSpecFor(logger, p, typedName)
+	b.scope.allowedPut = spec.allowedPut
+	b.scope.allowedGet = spec.allowedGet
+	b.scope.typedName = typedName
+	b.scope.extensionPoint = extensionPoint
+	b.scope.logger = logger
+	b.scope.violations.write = nil
+	b.scope.violations.readReported = false
+	return &b.scope
 }
 
 func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	b.lastScope = scope
+	b.generation++
 	n := len(endpoints)
 	if cap(b.wrappers) < n {
 		b.wrappers = make([]ScopedEndpoint, n)
@@ -375,22 +414,44 @@ func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksche
 		b.scoped = b.scoped[:n]
 	}
 	for i, endpoint := range endpoints {
-		b.wrappers[i] = ScopedEndpoint{inner: endpoint, scope: scope, index: i}
+		b.wrappers[i] = ScopedEndpoint{inner: endpoint, scope: scope, index: i, generation: b.generation}
 		b.scoped[i] = &b.wrappers[i]
 	}
 	return b.scoped
 }
 
 // Scope confines endpoints to the plugin's declarations and reuses the
-// buffer's backing slices.
+// buffer's backing slices and embedded scope.
 func (b *ScopeBuffer) Scope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
-	scope := newInvocationScope(logger, extensionPoint, p)
+	scope := b.initScope(logger, extensionPoint, p)
 	return b.scopeEndpoints(scope, endpoints), &scope.violations
 }
 
 // ScopeInvocation confines request and endpoint attributes under one
-// Violations and reuses the buffer's backing slices.
+// Violations and reuses the buffer's backing slices, embedded scope, and
+// embedded scoped request. The plugin must finish before the buffer's next
+// call; use ScopeInvocationDetached when it may not.
 func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
+) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
+	scope := b.initScope(logger, extensionPoint, p)
+	var scopedReq *fwksched.InferenceRequest
+	if request != nil {
+		request.CopyWithAttributeScope(&b.scopedReq, scope)
+		scopedReq = &b.scopedReq
+	}
+	return scopedReq, b.scopeEndpoints(scope, endpoints), &scope.violations
+}
+
+// ScopeInvocationDetached is ScopeInvocation for a caller that may abandon
+// the goroutine running the plugin and then reset or drop the buffer, as the
+// data-producer timeout path does. The scope and scoped request are heap
+// allocated for this invocation, so resetting the buffer cannot overwrite
+// them under the abandoned producer. The endpoint wrappers still come from
+// the buffer's slices, so the caller must reset or drop the buffer before
+// any further use rather than scope another invocation into it while the
+// abandoned producer may still read its wrappers.
+func (b *ScopeBuffer) ScopeInvocationDetached(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 ) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
 	scope := newInvocationScope(logger, extensionPoint, p)
@@ -419,10 +480,10 @@ func (b *ScopeBuffer) Unscope(endpoints []fwksched.Endpoint) []fwksched.Endpoint
 	return b.unscoped
 }
 
-// Owns reports whether se belongs to the most recent Scope or ScopeInvocation
-// call on this buffer.
+// Owns reports whether se belongs to the most recent Scope, ScopeInvocation,
+// or ScopeInvocationDetached call on this buffer.
 func (b *ScopeBuffer) Owns(se *ScopedEndpoint) bool {
-	return se != nil && b.lastScope != nil && se.scope == b.lastScope
+	return se != nil && b.lastScope != nil && se.scope == b.lastScope && se.generation == b.generation
 }
 
 // Scope confines endpoints to what plugin declares. extensionPoint labels the
