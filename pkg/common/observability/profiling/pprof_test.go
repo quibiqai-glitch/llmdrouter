@@ -39,10 +39,32 @@ func TestPprofHandlersKeepsMutexProfileFraction(t *testing.T) {
 func TestPprofHandlersServesGoroutineLeak(t *testing.T) {
 	previousMutex := runtime.SetMutexProfileFraction(0)
 	t.Cleanup(func() { runtime.SetMutexProfileFraction(previousMutex) })
-	runtime.SetBlockProfileRate(0)
-	t.Cleanup(func() { runtime.SetBlockProfileRate(0) })
 
-	handler, ok := PprofHandlers()["/debug/pprof/goroutineleak"]
+	handlers := PprofHandlers()
+	wantPaths := []string{
+		"/debug/pprof/",
+		"/debug/pprof/cmdline",
+		"/debug/pprof/profile",
+		"/debug/pprof/symbol",
+		"/debug/pprof/trace",
+		"/debug/pprof/heap",
+		"/debug/pprof/goroutine",
+		"/debug/pprof/goroutineleak",
+		"/debug/pprof/allocs",
+		"/debug/pprof/threadcreate",
+		"/debug/pprof/block",
+		"/debug/pprof/mutex",
+	}
+	if len(handlers) != len(wantPaths) {
+		t.Errorf("PprofHandlers() serves %d paths, want %d: %v", len(handlers), len(wantPaths), handlers)
+	}
+	for _, path := range wantPaths {
+		if _, ok := handlers[path]; !ok {
+			t.Errorf("PprofHandlers() does not serve %s", path)
+		}
+	}
+
+	handler, ok := handlers["/debug/pprof/goroutineleak"]
 	if !ok {
 		t.Fatal("PprofHandlers() does not serve /debug/pprof/goroutineleak")
 	}
