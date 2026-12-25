@@ -3608,12 +3608,12 @@ expect_reject "${linked_chart}" "EPP_REDIS_PASSWORD is reserved" "${linked_args[
 expect_reject "${linked_chart}" "EPP_STARTUP_CONFIG_REVISION is reserved" "${linked_args[@]}" --set router.epp.watchConfigFile=true --set 'router.linked.env[0].name=EPP_STARTUP_CONFIG_REVISION' --set 'router.linked.env[0].value=x'
 
 echo "Verifying the p2p NetworkPolicy render matrix..."
-# count|any-source ports|proxy-scoped ports|peer rule selects the policy pods
+# count|any-source ports|proxy-scoped ports|peer rule selects the policy pods|policyTypes|namespace|protocols
 np_case() {
   local name="$1" chart="$2" want="$3"
   shift 3
   local out got
-  out=$("${HELM}" template rel "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" \
+  out=$("${HELM}" template rel "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" --namespace np-ns \
     --set router.modelServers.matchLabels.app=x "$@") || { echo "np ${name}: render failed"; exit 1; }
   local np='select(.kind == "NetworkPolicy")'
   got=$("${YQ}" ea -N "[${np}] | length" <<<"${out}")
@@ -3623,31 +3623,41 @@ np_case() {
   sel=$("${YQ}" ea -N "[${np} | .spec.podSelector.matchLabels | to_entries | sort_by(.key) | map(.key + \"=\" + .value) | join(\",\")] | join(\";\")" <<<"${out}")
   peer=$("${YQ}" ea -N "[${np} | .spec.ingress[] | select(.ports[0].port == 9005) | .from[0].podSelector.matchLabels | to_entries | sort_by(.key) | map(.key + \"=\" + .value) | join(\",\")] | join(\";\")" <<<"${out}")
   if [ -n "${sel}" ]; then [ "${sel}" = "${peer}" ] && got+="|true" || got+="|false"; else got+="|"; fi
+  got+="|$("${YQ}" ea -N "[${np} | .spec.policyTypes[]] | join(\",\")" <<<"${out}")"
+  got+="|$("${YQ}" ea -N "[${np} | .metadata.namespace] | join(\",\")" <<<"${out}")"
+  got+="|$("${YQ}" ea -N "[${np} | .spec.ingress[]? | .ports[]?] | select(length > 0) | map(.protocol // \"MISSING\") | unique | sort | join(\",\")" <<<"${out}")"
   [ "${got}" = "${want}" ] || { echo "np ${name}: got ${got}, want ${want}"; exit 1; }
   echo "np ${name} ok"
 }
 np_p2p=(--set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p)
 np_key=router.epp.crossReplica.p2p.networkPolicy
 for np_chart in linked gateway standalone; do
-  np_case "${np_chart}-off" "${np_chart}" "0|||"
-  np_case "${np_chart}-optout" "${np_chart}" "0|||" "${np_p2p[@]}" --set "${np_key}.enabled=false"
+  np_case "${np_chart}-off" "${np_chart}" "0||||||"
+  np_case "${np_chart}-optout" "${np_chart}" "0||||||" "${np_p2p[@]}" --set "${np_key}.enabled=false"
 done
-np_case linked-p2p linked "1|8080,9090||true" "${np_p2p[@]}"
-np_case gateway-p2p gateway "1|9002,9003,9090||true" "${np_p2p[@]}"
-np_case standalone-p2p standalone "1|8081,9090,19001|9002,9003|true" "${np_p2p[@]}"
-np_case linked-legacy-off linked "0|||" "${np_p2p[@]}" --set router.linked.networkPolicy.enabled=false
-np_case gateway-legacy-ignored gateway "1|9002,9003,9090||true" "${np_p2p[@]}" --set router.linked.networkPolicy.enabled=false
-np_case standalone-legacy-ignored standalone "1|8081,9090,19001|9002,9003|true" "${np_p2p[@]}" \
+np_case linked-p2p linked "1|8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case gateway-p2p gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case standalone-p2p standalone "1|8081,9090,19001|9002,9003|true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case linked-legacy-off linked "0||||||" "${np_p2p[@]}" --set router.linked.networkPolicy.enabled=false
+np_case gateway-legacy-ignored gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set router.linked.networkPolicy.enabled=false
+np_case standalone-legacy-ignored standalone "1|8081,9090,19001|9002,9003|true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
   --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"port":1}]}]'
-np_case linked-empty-extra-clears-legacy linked "1|8080,9090||true" "${np_p2p[@]}" \
+np_case linked-empty-extra-clears-legacy linked "1|8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
   --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"port":1}]}]' \
   --set-json "${np_key}.extraIngress=[]"
-np_case gateway-app-ports-false gateway "1|||true" "${np_p2p[@]}" --set "${np_key}.appPortsFromAnySource=false"
-np_case standalone-app-ports-true standalone "1|8081,9002,9003,9090,19001||true" "${np_p2p[@]}" \
+np_case gateway-app-ports-false gateway "1|||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set "${np_key}.appPortsFromAnySource=false"
+np_case standalone-app-ports-true standalone "1|8081,9002,9003,9090,19001||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
   --set "${np_key}.appPortsFromAnySource=true"
-np_case standalone-proxy-disabled standalone "1|9002,9003,9090||true" "${np_p2p[@]}" --set router.proxy.enabled=false
-np_case gateway-null-policy gateway "1|9002,9003,9090||true" "${np_p2p[@]}" --set-json "${np_key}=null"
-np_case standalone-redis standalone "0|||" --set router.epp.crossReplica.enabled=true \
+np_case standalone-proxy-disabled standalone "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set router.proxy.enabled=false
+np_case gateway-null-policy gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set-json "${np_key}=null"
+np_case gateway-extra-ingress gateway "1|6060,9002,9003,9090||true|Ingress|np-ns|TCP,UDP" "${np_p2p[@]}" \
+  --set-json "${np_key}.extraIngress=[{\"ports\":[{\"protocol\":\"UDP\",\"port\":6060}]}]"
+np_case linked-legacy-extra-ingress linked "1|6061,8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"protocol":"TCP","port":6061}]}]'
+np_case linked-extra-overrides-legacy linked "1|6062,8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"protocol":"TCP","port":6061}]}]' \
+  --set-json "${np_key}.extraIngress=[{\"ports\":[{\"protocol\":\"TCP\",\"port\":6062}]}]"
+np_case standalone-redis standalone "0||||||" --set router.epp.crossReplica.enabled=true \
   --set router.epp.crossReplica.redis.address=r:6379
 expect_reject llm-d-router-gateway "networkPolicy.enabled must be a bool" \
   --set router.modelServers.matchLabels.app=x "${np_p2p[@]}" --set-string "${np_key}.enabled=false"
