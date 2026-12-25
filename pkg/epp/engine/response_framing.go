@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -323,25 +324,41 @@ func finishPartialGRPCFrame(
 	return kept, offset
 }
 
+// checkedTokenSum adds two token counts, reporting false when either is
+// negative or the sum would overflow int. Callers drop the derived count
+// rather than record a wrapped value.
+func checkedTokenSum(a, b int) (int, bool) {
+	if a < 0 || b < 0 || a > math.MaxInt-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
 // mergeUsage folds a parsed usage block into the usage accumulated for the request.
 // A zero is read as unreported and leaves the accumulated value alone.
 func mergeUsage(dst *fwkrequest.Usage, src fwkrequest.Usage) {
-	if src.PromptTokens != 0 {
+	// A negative count is malformed, not a measurement; it never replaces
+	// the accumulated value.
+	if src.PromptTokens > 0 {
 		dst.PromptTokens = src.PromptTokens
 	}
-	if src.CompletionTokens != 0 {
+	if src.CompletionTokens > 0 {
 		dst.CompletionTokens = src.CompletionTokens
 	}
 	// A later placeholder zero only fills in a cache count that is still unknown.
-	if src.PromptTokenDetails != nil &&
+	if src.PromptTokenDetails != nil && src.PromptTokenDetails.CachedTokens >= 0 &&
 		(src.PromptTokenDetails.CachedTokens != 0 || dst.PromptTokenDetails == nil) {
 		dst.PromptTokenDetails = src.PromptTokenDetails
 	}
-	if src.PromptTokens != 0 && src.CompletionTokens != 0 && src.TotalTokens != 0 {
+	if src.PromptTokens > 0 && src.CompletionTokens > 0 && src.TotalTokens > 0 {
 		dst.TotalTokens = src.TotalTokens
 		return
 	}
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	if total, ok := checkedTokenSum(dst.PromptTokens, dst.CompletionTokens); ok {
+		dst.TotalTokens = total
+	} else {
+		dst.TotalTokens = 0
+	}
 }
 
 // mergeDisjointInput folds the input buckets of one chunk into acc and derives the
@@ -356,10 +373,16 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	if src.CacheCreation > 0 {
 		acc.CacheCreation = src.CacheCreation
 	}
-	if prompt := acc.Uncached + acc.CacheRead + acc.CacheCreation; prompt > 0 {
-		dst.PromptTokens = prompt
+	if prompt, ok := checkedTokenSum(acc.Uncached, acc.CacheRead); ok {
+		if prompt, ok := checkedTokenSum(prompt, acc.CacheCreation); ok && prompt > 0 {
+			dst.PromptTokens = prompt
+		}
 	}
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	if total, ok := checkedTokenSum(dst.PromptTokens, dst.CompletionTokens); ok {
+		dst.TotalTokens = total
+	} else {
+		dst.TotalTokens = 0
+	}
 }
 
 // mergeSampleCompletionTokens records the completion tokens of the samples that
@@ -374,10 +397,19 @@ func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src ma
 	}
 	completion := unindexed
 	for _, tokens := range *acc {
-		completion += tokens
+		sum, ok := checkedTokenSum(completion, tokens)
+		if !ok {
+			completion = 0
+			break
+		}
+		completion = sum
 	}
 	dst.CompletionTokens = completion
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	if total, ok := checkedTokenSum(dst.PromptTokens, dst.CompletionTokens); ok {
+		dst.TotalTokens = total
+	} else {
+		dst.TotalTokens = 0
+	}
 }
 
 // modelNameRewriter precomputes the JSON model-field needles for one request and
