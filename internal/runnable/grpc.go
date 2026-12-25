@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc"
@@ -28,10 +29,34 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 )
 
+// GRPCShutdown bounds graceful shutdown: exactly one of Bound and Unbounded
+// must be set (the zero value is invalid). OnForced is reserved for the
+// bounded-shutdown wiring and is not invoked yet.
+type GRPCShutdown struct {
+	Bound     time.Duration
+	Unbounded bool
+	OnForced  func()
+}
+
+func (sd GRPCShutdown) validate() error {
+	switch {
+	case sd.Bound < 0:
+		return fmt.Errorf("grpc shutdown bound must not be negative: %v", sd.Bound)
+	case sd.Bound == 0 && !sd.Unbounded:
+		return fmt.Errorf("grpc shutdown requires a positive bound or Unbounded")
+	case sd.Bound > 0 && sd.Unbounded:
+		return fmt.Errorf("grpc shutdown bound and Unbounded are mutually exclusive")
+	}
+	return nil
+}
+
 // GRPCServer converts the given gRPC server into a runnable.
 // The server name is just being used for logging.
-func GRPCServer(name string, srv *grpc.Server, port uint16) manager.Runnable {
+func GRPCServer(name string, srv *grpc.Server, port uint16, sd GRPCShutdown) manager.Runnable {
 	return manager.RunnableFunc(func(ctx context.Context) error {
+		if err := sd.validate(); err != nil {
+			return err
+		}
 		// Use "name" key as that is what manager.Server does as well.
 		log := ctrl.Log.WithValues("name", name)
 		log.Info("gRPC server starting")
@@ -50,8 +75,11 @@ func GRPCServer(name string, srv *grpc.Server, port uint16) manager.Runnable {
 // the port in advance of the runnable starting removes the window in which
 // another process can take a port that was selected but not yet bound.
 // Takes ownership of the listener: grpc.Server.Serve closes it on return.
-func GRPCServerOnListener(name string, srv *grpc.Server, lis net.Listener) manager.Runnable {
+func GRPCServerOnListener(name string, srv *grpc.Server, lis net.Listener, sd GRPCShutdown) manager.Runnable {
 	return manager.RunnableFunc(func(ctx context.Context) error {
+		if err := sd.validate(); err != nil {
+			return err
+		}
 		log := ctrl.Log.WithValues("name", name)
 		log.Info("gRPC server starting")
 		log.Info("gRPC server listening", "address", lis.Addr().String())
