@@ -18,6 +18,7 @@ package scheduling
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -187,8 +188,8 @@ func TestScheduleEndsProfileSpanWhenFilterPanics(t *testing.T) {
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
 	_, err := scheduler.Schedule(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
 	root.End()
-	if err == nil {
-		t.Fatal("Schedule returned nil error after filter panic, want recovered panic as error")
+	if err == nil || !strings.Contains(err.Error(), "filter panic") {
+		t.Fatalf("Schedule error = %v, want recovered filter panic as error", err)
 	}
 
 	profileSpans := findSpans(recorder.Ended(), "run_scheduler_profile")
