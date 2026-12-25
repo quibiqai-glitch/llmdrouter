@@ -18,6 +18,7 @@ limitations under the License.
 package request
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -82,4 +83,37 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 	assert.False(t, InputControlHeaders.Has(reqcommon.TrustedCallerAuthHeaderKey))
 	// The coordinator's placeholder spans describe the prompt for the EPP only.
 	assert.True(t, InputControlHeaders.Has(reqcommon.MMPlaceholderSpansHeaderKey))
+}
+
+var systemOwnedSink bool
+
+func BenchmarkIsSystemOwnedHeader(b *testing.B) {
+	keys := []string{
+		"Content-Length",
+		"X-Llm-D-Inference-Fairness-Id",
+		"Authorization",
+		"X-Custom-Header",
+		"content-type",
+		"x-request-id",
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, key := range keys {
+			systemOwnedSink = IsSystemOwnedHeader(key)
+		}
+	}
+}
+
+func TestIsSystemOwnedHeaderCaseAndEdges(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, IsSystemOwnedHeader("CONTENT-LENGTH"))
+	assert.True(t, IsSystemOwnedHeader("Content-Length"))
+	assert.True(t, IsSystemOwnedHeader("TRACEPARENT"))
+	assert.False(t, IsSystemOwnedHeader("Authorization"))
+	assert.False(t, IsSystemOwnedHeader(""))
+	// Longer than the stack buffer: falls back, still case-insensitive.
+	assert.False(t, IsSystemOwnedHeader("X-"+strings.Repeat("A", 80)))
+	// Non-ASCII: falls back to Unicode lowercasing, no false match.
+	assert.False(t, IsSystemOwnedHeader("X-\u00dcser-Data"))
 }

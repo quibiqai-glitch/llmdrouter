@@ -122,8 +122,35 @@ var (
 				Union(ProtocolHeaders)
 )
 
+// IsSystemOwnedHeader reports whether key names a system-owned header,
+// comparing case-insensitively. It runs per header on the request path, so
+// the common ASCII case lowercases into a stack buffer instead of allocating
+// a strings.ToLower copy for every mixed-case name.
 func IsSystemOwnedHeader(key string) bool {
-	return systemOwnedHeaders.Has(strings.ToLower(key))
+	if len(key) > 64 {
+		return systemOwnedHeaders.Has(strings.ToLower(key))
+	}
+	var buf [64]byte
+	changed := false
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 0x80 {
+			// Non-ASCII: keep strings.ToLower Unicode semantics.
+			return systemOwnedHeaders.Has(strings.ToLower(key))
+		}
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+			changed = true
+		}
+		buf[i] = c
+	}
+	if !changed {
+		return systemOwnedHeaders.Has(key)
+	}
+	// Index the set directly: the []byte-to-string conversion in a map
+	// lookup does not allocate, unlike passing it through Has.
+	_, ok := systemOwnedHeaders[string(buf[:len(key)])]
+	return ok
 }
 
 func lowerHeaderNames(keys ...string) sets.Set[string] {
