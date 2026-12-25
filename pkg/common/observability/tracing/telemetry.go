@@ -457,14 +457,35 @@ func Tracer(scope ...string) trace.Tracer {
 	if !scopeEnabled(name) {
 		return excludedTracer{}
 	}
-	return otel.Tracer(
+	// Callers resolve a tracer per request (and per pipeline step), so
+	// cache by scope: otel.Tracer rebuilds the instrumentation config and
+	// attribute set on every call. The entry is keyed to the global
+	// provider it was built from, so a provider installed later (startup
+	// InitTracing, tests) is picked up on the next call.
+	provider := otel.GetTracerProvider()
+	if cached, ok := tracerCache.Load(name); ok {
+		if entry := cached.(*cachedTracer); entry.provider == provider {
+			return entry.tracer
+		}
+	}
+	tracer := otel.Tracer(
 		name,
 		trace.WithInstrumentationVersion(version.BuildRef),
 		trace.WithInstrumentationAttributes(
 			attribute.String("commit-sha", version.CommitSHA),
 		),
 	)
+	tracerCache.Store(name, &cachedTracer{provider: provider, tracer: tracer})
+	return tracer
 }
+
+type cachedTracer struct {
+	provider trace.TracerProvider
+	tracer   trace.Tracer
+}
+
+// tracerCache maps instrumentation scope name to its cachedTracer.
+var tracerCache sync.Map
 
 // excludedTracer is the tracer for a scope OTEL_TRACES_ENABLED_SCOPES leaves out.
 // Its spans are no-op spans, but under a recording parent they report the parent's
