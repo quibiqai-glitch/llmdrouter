@@ -21,6 +21,7 @@ import (
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 )
@@ -42,8 +43,11 @@ func TestRetryAfterBand(t *testing.T) {
 		{name: "at_flow_control_cap", value: "30", want: "30"},
 		{name: "just_above_cap", value: "31", want: "31-60"},
 		{name: "one_minute", value: "60", want: "31-60"},
+		{name: "sixty_one_seconds", value: "61", want: "61-300"},
 		{name: "five_minutes", value: "300", want: "61-300"},
+		{name: "three_hundred_one_seconds", value: "301", want: "301-3600"},
 		{name: "one_hour", value: "3600", want: "301-3600"},
+		{name: "just_over_one_hour", value: "3601", want: "3601+"},
 		{name: "daily_budget", value: "86430", want: "3601+"},
 		{name: "zero", value: "0", want: "invalid"},
 		{name: "negative", value: "-5", want: "invalid"},
@@ -63,9 +67,18 @@ func TestBoundedDroppedReason(t *testing.T) {
 		reason string
 		want   string
 	}{
-		{name: "saturated", reason: string(errcommon.RequestDroppedReasonSaturated), want: "rejected-saturated"},
-		{name: "over_quota", reason: string(errcommon.RequestDroppedReasonOverQuota), want: "rejected-over-quota"},
+		{name: "rejected-saturated", reason: string(errcommon.RequestDroppedReasonSaturated), want: "rejected-saturated"},
+		{name: "rejected-flow-limit", reason: string(errcommon.RequestDroppedReasonFlowLimit), want: "rejected-flow-limit"},
+		{name: "rejected-no-endpoints", reason: string(errcommon.RequestDroppedReasonNoEndpoints), want: "rejected-no-endpoints"},
+		{name: "rejected-ttl-expired", reason: string(errcommon.RequestDroppedReasonTTLExpired), want: "rejected-ttl-expired"},
+		{name: "rejected-context-cancelled", reason: string(errcommon.RequestDroppedReasonContextCancelled), want: "rejected-context-cancelled"},
+		{name: "rejected-shutting-down", reason: string(errcommon.RequestDroppedReasonShuttingDown), want: "rejected-shutting-down"},
+		{name: "rejected-internal", reason: string(errcommon.RequestDroppedReasonInternal), want: "rejected-internal"},
+		{name: "rejected-over-quota", reason: string(errcommon.RequestDroppedReasonOverQuota), want: "rejected-over-quota"},
+		{name: "rejected-size-limit", reason: string(errcommon.RequestDroppedReasonSizeLimit), want: "rejected-size-limit"},
 		{name: "evicted", reason: string(errcommon.RequestDroppedReasonEvicted), want: "evicted"},
+		{name: "evicted-queue-pressure", reason: string(errcommon.RequestDroppedReasonEvictedQueuePressure), want: "evicted-queue-pressure"},
+		{name: "evicted-priority", reason: string(errcommon.RequestDroppedReasonEvictedPriority), want: "evicted-priority"},
 		{name: "absent", reason: "", want: "none"},
 		{name: "unrecognised", reason: "rejected-because-reasons", want: "other"},
 	}
@@ -106,4 +119,22 @@ func TestRecordCapacityRejection(t *testing.T) {
 	require.Equal(t, before["noneNone"]+1, count("none", "none"))
 	require.Equal(t, before["evictedNone"]+1, count("evicted", "none"))
 	require.Equal(t, before["otherInvalid"]+1, count("other", "invalid"))
+}
+
+// Registration is what makes the counter scrapeable; recording into an
+// unregistered CounterVec would increment silently. Pin that Register puts
+// the family on the shared registry under its exported name.
+func TestCapacityRejectionsRegistered(t *testing.T) {
+	RecordCapacityRejection(nil)
+	Register()
+
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == "llm_d_epp_capacity_rejections_total" {
+			require.NotEmpty(t, family.GetMetric())
+			return
+		}
+	}
+	t.Fatal("llm_d_epp_capacity_rejections_total not found on the registry after Register")
 }
