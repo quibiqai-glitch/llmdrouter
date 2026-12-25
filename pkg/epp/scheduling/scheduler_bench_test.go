@@ -18,6 +18,7 @@ package scheduling
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -31,9 +32,12 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/loraaffinity"
 	schedprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
@@ -150,4 +154,81 @@ func makeBenchmarkEndpoints(n int) []fwksched.Endpoint {
 		)
 	}
 	return endpoints
+}
+
+// BenchmarkScheduleIndexedScorers measures Schedule with only the two
+// scorers that can write scores by endpoint index (endpoint-attribute and
+// prefix-cache), with the attribute and prefix match data present on every
+// endpoint. BenchmarkSchedule mixes one such scorer with three map-returning
+// scorers and no prefix match data, so it dilutes the per-scorer score-map
+// cost this benchmark isolates.
+func BenchmarkScheduleIndexedScorers(b *testing.B) {
+	ctx := context.Background()
+
+	attributePlugin, err := endpointattribute.EndpointAttributeScorerFactory(
+		"queue-depth",
+		json.NewDecoder(strings.NewReader(
+			`{"attributeKey": "custom.queue_depth", "algorithm": {"type": "linear_lower_is_better"}}`)),
+		nil,
+	)
+	if err != nil {
+		b.Fatalf("endpoint-attribute scorer setup: %v", err)
+	}
+	attributeScorer, ok := attributePlugin.(fwksched.Scorer)
+	if !ok {
+		b.Fatalf("endpoint-attribute plugin is %T, want fwksched.Scorer", attributePlugin)
+	}
+	prefixCacheScorer, err := schedprefix.New(ctx, schedprefix.PrefixCacheScorerPluginType, "")
+	if err != nil {
+		b.Fatalf("prefix scorer setup: %v", err)
+	}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{attributeScorer, prefixCacheScorer})
+
+	profile := NewSchedulerProfile().
+		WithScorers(
+			NewWeightedScorer(attributeScorer, 1),
+			NewWeightedScorer(prefixCacheScorer, 1),
+		).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	cfg := NewSchedulerConfig(
+		single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"default": profile},
+	)
+	scheduler := NewSchedulerWithConfig(cfg)
+	req := &fwksched.InferenceRequest{
+		RequestID:   uuid.NewString(),
+		TargetModel: "critical",
+		Body: &fwkrequest.InferenceRequestBody{
+			Completions: &fwkrequest.CompletionsRequest{
+				Prompt: fwkrequest.Prompt{Raw: strings.Repeat("the quick brown fox jumps over the lazy dog. ", 8)},
+			},
+		},
+	}
+
+	for _, n := range []int{25, 100} {
+		endpoints := makeBenchmarkEndpoints(n)
+		for i, endpoint := range endpoints {
+			endpoint.Put(
+				attrmetrics.ScalarMetricDataKey("custom.queue_depth"),
+				attrmetrics.ScalarMetricValue(float64(i%16)),
+			)
+			endpoint.Put(
+				attrprefix.PrefixCacheMatchInfoDataKey,
+				attrprefix.NewPrefixCacheMatchInfo(i%10, 10, 16),
+			)
+		}
+		b.Run(fmt.Sprintf("endpoints=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				result, err := scheduler.Schedule(ctx, req, endpoints)
+				if err != nil {
+					b.Fatalf("schedule failed: %v", err)
+				}
+				if result == nil {
+					b.Fatal("nil result")
+				}
+			}
+		})
+	}
 }
