@@ -212,3 +212,56 @@ func TestInMemoryStatsNoDrift(t *testing.T) {
 	require.Equal(t, 0, int(idx.entries.Load()))
 	require.Equal(t, int64(0), idx.entrySlots.Load())
 }
+
+// MaxBytes evicts oldest non-batch keys after Add until the resident
+// estimate fits; the admitted batch itself is never dropped for its own
+// budget, and a non-positive budget keeps count-only behaviour.
+func TestInMemoryMaxBytesEvictsOldest(t *testing.T) {
+	perKey := int64(inMemoryBytesPerKey) + inMemoryBytesPerSlot // one slot, no engine mappings
+	pod := []PodEntry{{PodIdentifier: "pod1", DeviceTier: "gpu"}}
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 100, PodCacheSize: 1, MaxBytes: 2 * perKey})
+	require.NoError(t, err)
+	for k := BlockHash(1); k <= 3; k++ {
+		require.NoError(t, idx.Add(t.Context(), nil, []BlockHash{k}, pod))
+	}
+	require.Equal(t, []BlockHash{2, 3}, idx.data.Keys())
+	require.LessOrEqual(t, idx.Stats().ResidentBytes, 2*perKey)
+	// An over-budget batch is admitted whole (inserted tail-first, so
+	// keys read 6,5,4); the next Add pays the debt from its tail.
+	require.NoError(t, idx.Add(t.Context(), nil, []BlockHash{4, 5, 6}, pod))
+	require.Equal(t, []BlockHash{6, 5, 4}, idx.data.Keys())
+	require.NoError(t, idx.Add(t.Context(), nil, []BlockHash{7}, pod))
+	require.Equal(t, []BlockHash{4, 7}, idx.data.Keys())
+
+	off, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 100, PodCacheSize: 1})
+	require.NoError(t, err)
+	for k := BlockHash(1); k <= 3; k++ {
+		require.NoError(t, off.Add(t.Context(), nil, []BlockHash{k}, pod))
+	}
+	require.Equal(t, []BlockHash{1, 2, 3}, off.data.Keys())
+}
+
+// Concurrent Adds under a byte budget stay race-free and the last Add
+// leaves the estimate within budget with its own key resident.
+func TestInMemoryMaxBytesConcurrentAdds(t *testing.T) {
+	perKey := int64(inMemoryBytesPerKey) + inMemoryBytesPerSlot
+	pod := []PodEntry{{PodIdentifier: "pod1", DeviceTier: "gpu"}}
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 1000, PodCacheSize: 1, MaxBytes: 4 * perKey})
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 50 {
+				k := BlockHash(g*50 + i + 1)
+				_ = idx.Add(t.Context(), nil, []BlockHash{k}, pod)
+				_, _ = idx.Lookup(t.Context(), []BlockHash{k}, nil)
+			}
+		}()
+	}
+	wg.Wait()
+	require.NoError(t, idx.Add(t.Context(), nil, []BlockHash{9999}, pod))
+	require.LessOrEqual(t, idx.Stats().ResidentBytes, 4*perKey)
+	require.Contains(t, idx.data.Keys(), BlockHash(9999))
+}
