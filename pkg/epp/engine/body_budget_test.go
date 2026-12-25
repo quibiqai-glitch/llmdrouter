@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -144,4 +145,125 @@ func TestRequestBodyReservation(t *testing.T) {
 	noopRelease := res.Retain()
 	noopRelease()
 	assert.Zero(t, budget.UsedBytes())
+}
+
+func TestRequestBodyReservationConcurrentRetainRelease(t *testing.T) {
+	t.Parallel()
+
+	budget := NewRequestBodyBudget(128)
+	require.True(t, budget.TryReserve(64))
+	res := budget.NewReservation(64)
+
+	// Retain concurrently from many goroutines.
+	const holders = 32
+	releases := make([]func(), holders)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range releases {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			releases[i] = res.Retain()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	res.Release()
+	assert.EqualValues(t, 64, budget.UsedBytes())
+
+	// Hammer one handle from many goroutines at once: exactly one of those
+	// calls may decrement, so the charge must survive while other holders live.
+	hammer := func(release func()) {
+		const callers = 16
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				release()
+			}()
+		}
+		close(start)
+		wg.Wait()
+	}
+	hammer(releases[0])
+	assert.EqualValues(t, 64, budget.UsedBytes())
+
+	for _, release := range releases[1:] {
+		hammer(release)
+	}
+	assert.Zero(t, budget.UsedBytes())
+
+	// Retaining after zero stays a no-op and does not resurrect the charge.
+	for range holders {
+		res.Retain()()
+	}
+	assert.Zero(t, budget.UsedBytes())
+}
+
+// TestRequestBodyReservationHammerSingleRetainedRelease pins idempotence at
+// a small holder count: with only the initial holder and one retained
+// handle live, hammering the retained release must decrement exactly once,
+// so the charge survives until the initial holder releases. A release that
+// decremented on every call would cross zero during the hammer and return
+// the bytes early.
+func TestRequestBodyReservationHammerSingleRetainedRelease(t *testing.T) {
+	t.Parallel()
+
+	budget := NewRequestBodyBudget(128)
+	require.True(t, budget.TryReserve(64))
+	res := budget.NewReservation(64)
+	release := res.Retain()
+
+	const callers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			release()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	// The initial holder is still live, so the charge must not have moved.
+	assert.EqualValues(t, 64, budget.UsedBytes())
+	assert.EqualValues(t, 1, res.refs.Load())
+
+	res.Release()
+	assert.Zero(t, budget.UsedBytes())
+	assert.Zero(t, res.refs.Load())
+}
+
+var benchRelease func()
+
+// BenchmarkRequestBodyReservationRetainRelease measures one Retain plus its
+// idempotent release against a live reservation.
+func BenchmarkRequestBodyReservationRetainRelease(b *testing.B) {
+	res := NewRequestBodyBudget(1 << 30).NewReservation(1)
+	b.ReportAllocs()
+	for b.Loop() {
+		release := res.Retain()
+		benchRelease = release
+		release()
+	}
+}
+
+// BenchmarkRequestBodyReservationRetainAfterZero measures Retain on a
+// reservation whose count has already reached zero.
+func BenchmarkRequestBodyReservationRetainAfterZero(b *testing.B) {
+	res := NewRequestBodyBudget(1 << 30).NewReservation(1)
+	res.Release()
+	b.ReportAllocs()
+	for b.Loop() {
+		release := res.Retain()
+		benchRelease = release
+		release()
+	}
 }
