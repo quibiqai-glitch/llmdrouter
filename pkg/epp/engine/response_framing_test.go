@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -1466,4 +1467,27 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		copy(input2[grpcframe.HeaderLen+oversizedLen:], partial)
 		assert.Equal(t, partial, completeGRPCFrames(ctx, s2, input2, true))
 	})
+}
+
+// Derived totals that would overflow are dropped to zero; the measured
+// components are kept and no wrapped value is recorded.
+func TestMergeUsageCheckedSums(t *testing.T) {
+	dst := fwkrequest.Usage{PromptTokens: math.MaxInt}
+	mergeUsage(&dst, fwkrequest.Usage{CompletionTokens: 1})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 1}, dst)
+
+	dst = fwkrequest.Usage{CompletionTokens: 1}
+	acc := fwkrh.DisjointInputTokens{Uncached: math.MaxInt}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 1}, dst)
+
+	dst = fwkrequest.Usage{CompletionTokens: 5}
+	acc = fwkrh.DisjointInputTokens{Uncached: math.MaxInt, CacheRead: 1}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5, TotalTokens: 5}, dst)
+
+	dst = fwkrequest.Usage{PromptTokens: 10}
+	samples := map[int]int{0: math.MaxInt, 1: 1}
+	mergeSampleCompletionTokens(&dst, &samples, nil, 0)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}, dst)
 }
