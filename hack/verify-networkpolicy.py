@@ -19,7 +19,11 @@ Usage: HELM=/path/to/helm python3 hack/verify-networkpolicy.py (needs PyYAML).
 Each case checks the exact policy count, any-source and proxy-scoped ports,
 and the peer rule."""
 
-import os, shutil, subprocess, sys, tempfile
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 
 import yaml
 
@@ -31,11 +35,13 @@ P2P = ["--set", "router.epp.crossReplica.enabled=true",
 NP = "router.epp.crossReplica.p2p.networkPolicy"
 EXTRA = '[{"from":[{"podSelector":{"matchLabels":{"app":"caller"}}}],'
 EXTRA += '"ports":[{"protocol":"TCP","port":8080}]}]'
-PER_ROLE = ("--set router.inferencePool.create=false --set router.proxy.mode=service "
-            "--set router.proxy.failOpen=false --set router.coordinator.enabled=true "
-            "--set router.callerAuth.secretName=caller-auth "
-            "--set router.coordinator.eppTopology=perRole "
-            "--set router.coordinator.roles.encode.enabled=true").split()
+PER_ROLE = ["--set", "router.inferencePool.create=false",
+            "--set", "router.proxy.mode=service",
+            "--set", "router.proxy.failOpen=false",
+            "--set", "router.coordinator.enabled=true",
+            "--set", "router.callerAuth.secretName=caller-auth",
+            "--set", "router.coordinator.eppTopology=perRole",
+            "--set", "router.coordinator.roles.encode.enabled=true"]
 
 # (name, chart, args, policies, any-source ports, proxy-scoped ports)
 CASES = []
@@ -64,7 +70,7 @@ CASES += [
 def render(chart, args, release="rel"):
     path = os.path.join(ROOT, "config", "charts", f"llm-d-router-{chart}")
     out = subprocess.run([HELM, "template", release, path] + BASE + args,
-                         capture_output=True, text=True)
+                         check=False, capture_output=True, text=True)
     if out.returncode:
         raise AssertionError(f"{chart} {args}: {out.stderr.strip()}")
     docs = [d for d in yaml.safe_load_all(out.stdout) if d]
@@ -104,7 +110,7 @@ def notes(chart, args):
                     'data:\n  notes: |\n{{ include "llm-d-router.crossReplica.notes" . | indent 4 }}\n')
         out = subprocess.run([HELM, "template", "rel", dst, "--show-only",
                               "templates/test-notes.yaml"] + BASE + args,
-                             capture_output=True, text=True)
+                             check=False, capture_output=True, text=True)
         assert out.returncode == 0, out.stderr
         return yaml.safe_load(out.stdout)["data"]["notes"]
 
@@ -124,7 +130,7 @@ def main():
     # A non-list extraIngress fails the render instead of rendering verbatim.
     path = os.path.join(ROOT, "config", "charts", "llm-d-router-gateway")
     out = subprocess.run([HELM, "template", "rel", path] + BASE + P2P +
-                         ["--set", f"{NP}.extraIngress=oops"], capture_output=True, text=True)
+                         ["--set", f"{NP}.extraIngress=oops"], check=False, capture_output=True, text=True)
     assert out.returncode and "must be a list of ingress rules" in out.stderr, out.stderr
     print("ok invalid-extra-ingress")
     # Two releases in one namespace select only their own pods and peers.
