@@ -184,6 +184,83 @@ func TestProduce_CancelledRequestLeavesOpenBatch(t *testing.T) {
 	})
 }
 
+// Cancellation churn inside one window must not retain one entry per
+// cancelled request: each cancel frees the single live slot, so without
+// compaction the next produce appends again and retained entries grow with
+// churn instead of staying bounded by maxBatchSize.
+func TestProduce_CancelChurnBoundsRetainedEntries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultConfig
+		cfg.MaxBatchSize = 1
+		cfg.BlockSizeTokens = 4
+		cfg.MaxPerReplica = unlimitedPerReplica
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+
+		const churn = 1000
+		for range churn {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			pods := []fwksched.Endpoint{testEndpoint("pod1")}
+			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
+			synctest.Wait()
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+		}
+
+		p.mu.Lock()
+		retained, live := len(p.batch.entries), p.batch.live
+		p.mu.Unlock()
+		assert.LessOrEqual(t, retained, 1, "retained entries must stay bounded by maxBatchSize under cancel churn")
+		assert.Zero(t, live)
+
+		// Admission is not wedged by churn: a live request is still admitted
+		// and released when the window seals.
+		pods := []fwksched.Endpoint{testEndpoint("pod1")}
+		require.NoError(t, p.Produce(t.Context(), tokenizedRequest([]uint32{1, 2, 3, 4}), pods))
+	})
+}
+
+// With live peers held in the window, retained entries stay within twice
+// the live count under churn, and the peers are still released at seal.
+func TestProduce_CancelChurnWithLivePeersBoundsRetainedEntries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultConfig
+		cfg.MaxBatchSize = 4
+		cfg.BlockSizeTokens = 4
+		cfg.MaxPerReplica = unlimitedPerReplica
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+
+		peerDone := make(chan error, 2)
+		for range 2 {
+			pods := []fwksched.Endpoint{testEndpoint("pod1")}
+			go func() { peerDone <- p.Produce(t.Context(), tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
+		}
+		synctest.Wait()
+
+		const churn = 100
+		for range churn {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			pods := []fwksched.Endpoint{testEndpoint("pod1")}
+			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{5, 6, 7, 8}), pods) }()
+			synctest.Wait()
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+		}
+
+		p.mu.Lock()
+		retained, live := len(p.batch.entries), p.batch.live
+		p.mu.Unlock()
+		assert.Equal(t, 2, live)
+		assert.LessOrEqual(t, retained, 2*live, "retained entries must stay within twice the live count under cancel churn")
+
+		require.NoError(t, <-peerDone)
+		require.NoError(t, <-peerDone)
+	})
+}
+
 type cancelOnPutEndpoint struct {
 	fwksched.Endpoint
 	cancel context.CancelFunc
