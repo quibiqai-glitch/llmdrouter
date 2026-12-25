@@ -14,7 +14,9 @@ matching peer discovery.
 {{- define "llm-d-router.crossReplica.networkPolicy" -}}
 {{- $root := .root -}}
 {{- $np := dig "p2p" "networkPolicy" dict ($root.Values.router.epp.crossReplica | default dict) -}}
+{{- if not (kindIs "map" $np) -}}{{- $np = dict -}}{{- end -}}
 {{- $legacy := dig "linked" "networkPolicy" dict $root.Values.router -}}
+{{- if not (kindIs "map" $legacy) -}}{{- $legacy = dict -}}{{- end -}}
 {{- $enabled := true -}}
 {{- if hasKey $legacy "enabled" -}}{{- $enabled = $legacy.enabled -}}{{- end -}}
 {{- if hasKey $np "enabled" -}}{{- $enabled = $np.enabled -}}{{- end -}}
