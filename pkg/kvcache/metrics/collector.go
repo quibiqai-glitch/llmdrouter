@@ -295,6 +295,22 @@ var (
 			"Estimated bytes resident in the index's structures",
 			compbasemetrics.ALPHA),
 	})
+	// IndexResidentEntries and IndexResidentEntrySlots report the live
+	// per-key entry count and the allocated entry-slice capacity across
+	// resident keys. With IndexResidentKeys they give entries per key,
+	// slots per key, and slot occupancy.
+	IndexResidentEntries = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_resident_entries",
+		Help: metricsutil.HelpMsgWithStability(
+			"Pod entries resident in the index across all keys",
+			compbasemetrics.ALPHA),
+	})
+	IndexResidentEntrySlots = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_resident_entry_slots",
+		Help: metricsutil.HelpMsgWithStability(
+			"Allocated pod-entry slice slots resident in the index across all keys",
+			compbasemetrics.ALPHA),
+	})
 )
 
 // Collectors returns a slice of all registered Prometheus collectors.
@@ -310,6 +326,7 @@ func Collectors() []prometheus.Collector {
 		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
 		IndexEvictions, IndexTruncatedEntries, IndexClearDuration,
 		IndexResidentKeys, IndexResidentBytes,
+		IndexResidentEntries, IndexResidentEntrySlots,
 	}
 }
 
