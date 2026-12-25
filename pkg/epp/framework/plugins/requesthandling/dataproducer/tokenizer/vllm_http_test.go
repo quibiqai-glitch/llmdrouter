@@ -1077,6 +1077,112 @@ func TestNewRenderTransport_IdleTimeoutBelowVLLMKeepAlive(t *testing.T) {
 	assert.Less(t, transport.IdleConnTimeout, 5*time.Second)
 }
 
+// TestNewRenderTransport_TLSSessionCache covers both HTTPS shapes: a config
+// with explicit TLS fields and a plain https URL verified against the system
+// roots, which sets no TLS field. Each transport owns its cache, so a session
+// resumed under one plugin's CA or client certificate is never offered by
+// another plugin.
+func TestNewRenderTransport_TLSSessionCache(t *testing.T) {
+	for name, cfg := range map[string]*vllmConfig{
+		"system_roots":         {},
+		"insecure_skip_verify": {InsecureSkipVerify: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport, err := newRenderTransport(cfg)
+			require.NoError(t, err)
+			require.NotNil(t, transport.TLSClientConfig)
+			assert.NotNil(t, transport.TLSClientConfig.ClientSessionCache)
+			assert.Equal(t, cfg.InsecureSkipVerify, transport.TLSClientConfig.InsecureSkipVerify)
+		})
+	}
+
+	first, err := newRenderTransport(&vllmConfig{})
+	require.NoError(t, err)
+	second, err := newRenderTransport(&vllmConfig{})
+	require.NoError(t, err)
+	assert.True(t, first.TLSClientConfig.ClientSessionCache != second.TLSClientConfig.ClientSessionCache,
+		"each transport must own its session cache")
+}
+
+// TestRenderTransport_ResumesTLSSessionOnNewConnection forces a fresh TCP
+// connection per request, as happens after the idle pool expires or fills,
+// and requires the server to report a resumed TLS session. A nil
+// ClientSessionCache disables resumption in crypto/tls, so every connection
+// would pay a full handshake.
+func TestRenderTransport_ResumesTLSSessionOnNewConnection(t *testing.T) {
+	var resumed atomic.Int32
+	var handshakes atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handshakes.Add(1)
+		if r.TLS != nil && r.TLS.DidResume {
+			resumed.Add(1)
+		}
+		_ = json.NewEncoder(w).Encode([]renderResponse{{TokenIDs: []uint32{1}}})
+	}))
+	defer srv.Close()
+
+	transport, err := newRenderTransport(&vllmConfig{InsecureSkipVerify: true})
+	require.NoError(t, err)
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+
+	// TLS 1.3 session tickets arrive after the handshake, so the first new
+	// connection may race the ticket; a later one must resume.
+	for range 10 {
+		resp, err := client.Post(srv.URL+completionsRenderPath, "application/json", strings.NewReader(`{"prompt":"hello"}`))
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		transport.CloseIdleConnections()
+		if resumed.Load() > 0 {
+			break
+		}
+	}
+	assert.Positive(t, resumed.Load(), "no connection resumed its TLS session in %d handshakes", handshakes.Load())
+}
+
+// BenchmarkRenderTransportTLSHandshake prices one render request on a fresh
+// connection, with and without the session cache. The full_handshake case
+// clears the cache the transport was built with, which is the configuration
+// crypto/tls falls back to when ClientSessionCache is nil.
+func BenchmarkRenderTransportTLSHandshake(b *testing.B) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]renderResponse{{TokenIDs: []uint32{1, 2, 3}}})
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name      string
+		withCache bool
+	}{
+		{name: "full_handshake", withCache: false},
+		{name: "resumed_session", withCache: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			transport, err := newRenderTransport(&vllmConfig{InsecureSkipVerify: true})
+			require.NoError(b, err)
+			if !tc.withCache {
+				transport.TLSClientConfig.ClientSessionCache = nil
+			}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport}
+			payload := []byte(`{"prompt":"hello"}`)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				resp, err := client.Post(srv.URL+completionsRenderPath, "application/json", bytes.NewReader(payload))
+				require.NoError(b, err)
+				_, err = io.Copy(io.Discard, resp.Body)
+				require.NoError(b, err)
+				require.NoError(b, resp.Body.Close())
+				transport.CloseIdleConnections()
+			}
+		})
+	}
+}
+
 func TestVLLMHTTPRendererRejectsRedirect(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("unexpected request to redirect target")
