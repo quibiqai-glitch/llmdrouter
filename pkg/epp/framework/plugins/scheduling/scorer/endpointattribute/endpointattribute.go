@@ -40,6 +40,7 @@ const (
 // compile-time type assertion
 var (
 	_ fwksched.Scorer          = &EndpointAttributeScorer{}
+	_ fwksched.IndexedScorer   = &EndpointAttributeScorer{}
 	_ fwkplugin.ConsumerPlugin = &EndpointAttributeScorer{}
 )
 
@@ -235,4 +236,63 @@ func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoi
 		scores[endpoint] = normalized
 	}
 	return scores
+}
+
+// ScoreInto implements fwksched.IndexedScorer with the same normalization as
+// Score, writing one score per input position, including for missing and
+// non-finite attribute values.
+func (s *EndpointAttributeScorer) ScoreInto(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, out []float64) {
+	if s.fixedRange != nil {
+		for i, endpoint := range endpoints {
+			value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+			if !ok {
+				out[i] = 0.0
+				continue
+			}
+			normalized := (float64(value) - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
+			normalized = math.Max(0.0, math.Min(1.0, normalized))
+			if s.lowerIsBetter {
+				normalized = 1.0 - normalized
+			}
+			out[i] = normalized
+		}
+		return
+	}
+	minValue := math.Inf(1)
+	maxValue := math.Inf(-1)
+	for i, endpoint := range endpoints {
+		value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+		if !ok {
+			out[i] = math.NaN()
+			continue
+		}
+		out[i] = float64(value)
+		if out[i] < minValue {
+			minValue = out[i]
+		}
+		if out[i] > maxValue {
+			maxValue = out[i]
+		}
+	}
+	for i, endpoint := range endpoints {
+		if math.IsNaN(out[i]) {
+			// NaN is both the missing-value sentinel written above and a
+			// possible attribute value. Re-read only these positions: a
+			// missing attribute scores 0, while a present NaN goes through
+			// the same normalization as in Score.
+			if _, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey); !ok {
+				out[i] = 0.0
+				continue
+			}
+		}
+		if maxValue == minValue {
+			out[i] = 1.0
+			continue
+		}
+		normalized := (out[i] - minValue) / (maxValue - minValue)
+		if s.lowerIsBetter {
+			normalized = 1.0 - normalized
+		}
+		out[i] = normalized
+	}
 }

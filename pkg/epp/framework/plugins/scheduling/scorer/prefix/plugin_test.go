@@ -334,3 +334,23 @@ func TestPrefixPluginFactoryValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestPrefixPluginScoreInto(t *testing.T) {
+	producerName := "approx-prefix-cache-producer"
+	p, _ := New(context.Background(), PrefixCacheScorerPluginType, producerName)
+	key := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(producerName)
+	matched := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, fwkdl.NewMetrics(), nil)
+	matched.Put(key, attrprefix.NewPrefixCacheMatchInfo(5, 10, 1))
+	zeroBlocks := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, fwkdl.NewMetrics(), nil)
+	zeroBlocks.Put(key, attrprefix.NewPrefixCacheMatchInfo(0, 0, 1))
+	missing := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod3"}}, fwkdl.NewMetrics(), nil)
+	endpoints := []fwksched.Endpoint{matched, zeroBlocks, missing, matched}
+
+	out := []float64{9, 9, 9, 9} // stale scratch must be overwritten, never accumulated
+	p.ScoreInto(context.Background(), nil, endpoints, out)
+	assert.Equal(t, []float64{0.5, 0, 0, 0.5}, out)
+	scores := p.Score(context.Background(), nil, endpoints)
+	for i, endpoint := range endpoints {
+		assert.Equal(t, scores[endpoint], out[i], "index %d", i)
+	}
+}

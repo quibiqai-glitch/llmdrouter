@@ -20,10 +20,12 @@ package scheduling
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"math"
 	"strings"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
@@ -44,7 +46,10 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
 func TestSchedulePlugins(t *testing.T) {
@@ -1043,8 +1048,8 @@ func TestRunScorer_ScopesTheWrappedPluginDeclarations(t *testing.T) {
 	scorer := &declaringScorer{key: key, reads: map[string]bool{}}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
 	ctx := context.Background()
-	scores := runScorer(ctx, log.FromContext(ctx), nil, false, &datalayer.ScopeBuffer{},
-		NewWeightedScorer(scorer, 1), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint})
+	scores, _ := runScorer(ctx, log.FromContext(ctx), nil, false, &datalayer.ScopeBuffer{},
+		NewWeightedScorer(scorer, 1), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint}, nil)
 
 	assert.True(t, scorer.reads["ep-1"], "a weighted scorer must still reach the key it declares")
 	assert.Len(t, scores, 1)
@@ -1358,3 +1363,145 @@ func TestProfileFilterResults(t *testing.T) {
 		{Name: "guard", Removed: []fwkdl.ID{b}},
 	}, results)
 }
+
+type indexedScorer struct {
+	scoreCalls int
+	intoCalls  int
+}
+
+func (s *indexedScorer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "indexed", Name: "indexed"}
+}
+func (s *indexedScorer) Category() fwksched.ScorerCategory { return fwksched.Distribution }
+func (s *indexedScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	s.scoreCalls++
+	out := make(map[fwksched.Endpoint]float64, len(endpoints))
+	for _, e := range endpoints {
+		out[e] = 0.5
+	}
+	return out
+}
+func (s *indexedScorer) ScoreInto(_ context.Context, _ *fwksched.InferenceRequest, _ []fwksched.Endpoint, out []float64) {
+	s.intoCalls++
+	out[0], out[1] = 2, 0.25 // 2 must be clamped by enforceScoreRange
+}
+
+// The indexed path is taken only when no collector, tracing, or debug
+// logging needs the score map; each of those forces the map path.
+func TestRunScorerPluginsIndexedScorerFence(t *testing.T) {
+	endpoints := []fwksched.Endpoint{
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, &fwkdl.Metrics{}, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, &fwkdl.Metrics{}, nil),
+	}
+	run := func(ctx context.Context, logger logr.Logger, tracerName string, recording bool) (*indexedScorer, []fwksched.ScoredEndpoint) {
+		scorer := &indexedScorer{}
+		profile := NewSchedulerProfile().WithScorers(NewWeightedScorer(scorer, 2))
+		tracer := tracenoop.NewTracerProvider().Tracer(tracerName)
+		if recording {
+			tracer = sdktrace.NewTracerProvider().Tracer(tracerName)
+		}
+		_, storage := profile.runScorerPlugins(ctx, logger, tracer, &datalayer.ScopeBuffer{},
+			&fwksched.InferenceRequest{}, endpoints)
+		return scorer, storage
+	}
+	ctx := context.Background()
+	scorer, storage := run(ctx, log.FromContext(ctx), "fast", false)
+	assert.Equal(t, 1, scorer.intoCalls)
+	assert.Equal(t, 0, scorer.scoreCalls)
+	assert.Equal(t, 2.0, storage[0].Score) // clamp(2) * weight 2
+	assert.Equal(t, 0.5, storage[1].Score)
+
+	collectorCtx := decisionhistory.ContextWithCollector(ctx, decisionhistory.NewRecorder(1, 5).Begin("req", "model"))
+	for name, tc := range map[string]struct {
+		ctx       context.Context
+		logger    logr.Logger
+		recording bool
+	}{
+		"collector": {collectorCtx, log.FromContext(ctx), false},
+		"tracing":   {ctx, log.FromContext(ctx), true},
+		"debug":     {ctx, logr.New(&messageCaptureSink{}), false},
+	} {
+		scorer, storage := run(tc.ctx, tc.logger, name, tc.recording)
+		assert.Equal(t, 0, scorer.intoCalls, name)
+		assert.Equal(t, 1, scorer.scoreCalls, name)
+		assert.Equal(t, 1.0, storage[0].Score, name)
+	}
+}
+
+// Enabling the decision-history collector, tracing, or debug logging switches
+// an indexed scorer from ScoreInto to the map-returning Score. The weighted
+// scores must not change: a present NaN attribute with all other values equal
+// scores the full weight on both paths, and a missing attribute scores 0.
+func TestRunScorerPluginsEndpointAttributeFenceParity(t *testing.T) {
+	plugin, err := endpointattribute.EndpointAttributeScorerFactory(
+		"queue-depth",
+		json.NewDecoder(strings.NewReader(
+			`{"attributeKey": "custom.queue_depth", "algorithm": {"type": "linear_higher_is_better"}}`)),
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scorer, ok := plugin.(fwksched.Scorer)
+	if !ok {
+		t.Fatalf("endpoint-attribute plugin is %T, want fwksched.Scorer", plugin)
+	}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
+	profile := NewSchedulerProfile().WithScorers(NewWeightedScorer(scorer, 2))
+
+	nan, inf := math.NaN(), math.Inf(1)
+	tests := []struct {
+		name   string
+		values []*float64 // nil means the attribute is missing
+		want   []float64  // weighted scores, weight 2
+	}{
+		{"nan_with_equal_values", []*float64{&nan, ptrFloat64(3), ptrFloat64(3)}, []float64{2, 2, 2}},
+		{"nan_missing_and_equal_values", []*float64{&nan, nil, ptrFloat64(3), ptrFloat64(3)}, []float64{2, 0, 2, 2}},
+		{"nan_with_all_inf", []*float64{&nan, &inf, &inf}, []float64{2, 2, 2}},
+		{"nan_only", []*float64{&nan}, []float64{0}},
+		{"nan_with_distinct_values", []*float64{&nan, ptrFloat64(0), ptrFloat64(10)}, []float64{0, 0, 2}},
+		{"all_missing", []*float64{nil, nil}, []float64{0, 0}},
+	}
+	ctx := context.Background()
+	modes := []struct {
+		name      string
+		ctx       context.Context
+		logger    logr.Logger
+		recording bool
+	}{
+		{"indexed", ctx, log.FromContext(ctx), false},
+		{"collector", decisionhistory.ContextWithCollector(ctx, decisionhistory.NewRecorder(1, 5).Begin("req", "model")), log.FromContext(ctx), false},
+		{"tracing", ctx, log.FromContext(ctx), true},
+		{"debug", ctx, logr.New(&messageCaptureSink{}), false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			endpoints := make([]fwksched.Endpoint, len(test.values))
+			for i, value := range test.values {
+				attrs := fwkdl.NewAttributes()
+				if value != nil {
+					attrs.Put(attrmetrics.ScalarMetricDataKey("custom.queue_depth"), attrmetrics.ScalarMetricValue(*value))
+				}
+				endpoints[i] = fwksched.NewEndpoint(
+					&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod" + string(rune('0'+i))}},
+					&fwkdl.Metrics{}, attrs)
+			}
+			for _, mode := range modes {
+				tracer := tracenoop.NewTracerProvider().Tracer(mode.name)
+				if mode.recording {
+					tracer = sdktrace.NewTracerProvider().Tracer(mode.name)
+				}
+				_, storage := profile.runScorerPlugins(mode.ctx, mode.logger, tracer, &datalayer.ScopeBuffer{},
+					&fwksched.InferenceRequest{}, endpoints)
+				if len(storage) != len(test.want) {
+					t.Fatalf("%s: got %d scored endpoints, want %d", mode.name, len(storage), len(test.want))
+				}
+				for i, want := range test.want {
+					assert.Equal(t, want, storage[i].Score, "%s index %d", mode.name, i)
+				}
+			}
+		})
+	}
+}
+
+func ptrFloat64(v float64) *float64 { return &v }

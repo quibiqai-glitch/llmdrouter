@@ -55,7 +55,8 @@ type Plugin struct {
 
 // compile-time type assertions
 var (
-	_ fwksched.Scorer = &Plugin{}
+	_ fwksched.Scorer        = &Plugin{}
+	_ fwksched.IndexedScorer = &Plugin{}
 )
 
 const (
@@ -133,15 +134,33 @@ func (p *Plugin) Consumes() plugin.DataDependencies {
 
 // Score returns the scoring result for the given list of pods based on prefix cache match info.
 func (p *Plugin) Score(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
-	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
+	return p.score(ctx, request, endpoints, nil)
+}
+
+// ScoreInto implements fwksched.IndexedScorer with the same scoring as Score.
+func (p *Plugin) ScoreInto(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, out []float64) {
+	p.score(ctx, request, endpoints, out)
+}
+
+// score writes into out by input position when out is non-nil, and otherwise
+// returns a map keyed by endpoint. Exactly one of the two is used per call.
+func (p *Plugin) score(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, out []float64) map[fwksched.Endpoint]float64 {
+	var scores map[fwksched.Endpoint]float64
+	if out == nil {
+		scores = make(map[fwksched.Endpoint]float64, len(endpoints))
+	}
 	missingMatchInfo := 0
 	zeroTotalBlocks := 0
 	mmTracked := false
 	mmHit := false
 
-	for _, endpoint := range endpoints {
+	for i, endpoint := range endpoints {
 		// Default to score 0 if PrefixCacheMatchInfo is missing or invalid.
-		scores[endpoint] = 0.0
+		if out != nil {
+			out[i] = 0.0
+		} else {
+			scores[endpoint] = 0.0
+		}
 		info, ok := attrprefix.PeekAttribute(endpoint, p.prefixMatchDataKey)
 		if !ok {
 			missingMatchInfo++
@@ -177,7 +196,12 @@ func (p *Plugin) Score(ctx context.Context, request *fwksched.InferenceRequest, 
 			normalizedMatchLength := math.Min(1.0, float64(matchBlocks)*float64(blockSize)/float64(p.matchLengthScaleTokens))
 			matchLengthScore = normalizedMatchLength * normalizedMatchLength
 		}
-		scores[endpoint] += p.matchLengthWeight*matchLengthScore + (1.0-p.matchLengthWeight)*matchRatioScore
+		score := p.matchLengthWeight*matchLengthScore + (1.0-p.matchLengthWeight)*matchRatioScore
+		if out != nil {
+			out[i] = score
+		} else {
+			scores[endpoint] = score
+		}
 	}
 	if missingMatchInfo > 0 {
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("PrefixCacheMatchInfo not found for endpoints, assigning score 0",
