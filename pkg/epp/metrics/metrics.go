@@ -46,6 +46,10 @@ var (
 
 var registerMetrics sync.Once
 
+// llmdNestedTransferCollectors are scrape-time counters over the process-wide
+// nested transfer-field scan counters; they cannot be reset.
+var llmdNestedTransferCollectors = metricsutil.NestedTransferCollectors(LLMDRouterEndpointPickerSubsystem)
+
 var requestBodyBufferedBytesProvider atomic.Pointer[func() int64]
 
 // SetRequestBodyBufferedBytesProvider registers the scrape-time reader for
@@ -104,6 +108,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
 		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
+		for _, c := range llmdNestedTransferCollectors {
+			metrics.Registry.MustRegister(c)
+		}
 		metrics.Registry.MustRegister(llmdTrustedCallerAuthFailuresTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
