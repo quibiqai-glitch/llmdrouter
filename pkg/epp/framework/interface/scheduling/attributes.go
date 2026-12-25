@@ -67,13 +67,24 @@ func (r *InferenceRequest) WithAttributeScope(scope AttributeScope) *InferenceRe
 	if r == nil || scope == nil {
 		return r
 	}
+	var scoped InferenceRequest
+	r.CopyWithAttributeScope(&scoped, scope)
+	return &scoped
+}
+
+// CopyWithAttributeScope writes the shallow copy WithAttributeScope returns
+// into dst instead of allocating it. dst is overwritten in full, so a caller
+// reusing one dst across sequential invocations must not retain a previous
+// copy past the next call, and must not hand dst to a goroutine it may
+// abandon while reusing it. The store and header map are materialized on the
+// receiver first, for the reason WithAttributeScope documents.
+func (r *InferenceRequest) CopyWithAttributeScope(dst *InferenceRequest, scope AttributeScope) {
 	r.InitializeAttributeStore()
 	if r.Headers == nil {
 		r.Headers = map[string]string{}
 	}
-	scoped := *r
-	scoped.scope = scope
-	return &scoped
+	*dst = *r
+	dst.scope = scope
 }
 
 // PutAttribute stores value at key in the request's attribute store.

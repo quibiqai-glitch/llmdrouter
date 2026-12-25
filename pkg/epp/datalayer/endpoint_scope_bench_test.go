@@ -102,3 +102,25 @@ func BenchmarkUnscopeEndpoint(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkScopeBufferInvocation measures the warm per-plugin cost of
+// confining both the request and the endpoints, the shape the scheduler and
+// request-control paths run for every filter, scorer and producer.
+func BenchmarkScopeBufferInvocation(b *testing.B) {
+	for _, count := range []int{10, 100} {
+		b.Run(fmt.Sprintf("endpoints=%d", count), func(b *testing.B) {
+			endpoints, plugin := benchEndpoints(count), benchPlugin()
+			logger := testLogger()
+			request := &fwksched.InferenceRequest{RequestID: "req"}
+			var buf ScopeBuffer
+			_, sc, _ := buf.ScopeInvocation(logger, "test-extension-point", plugin, request, endpoints)
+			_ = buf.Unscope(sc)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, scoped, _ := buf.ScopeInvocation(logger, "test-extension-point", plugin, request, endpoints)
+				_ = buf.Unscope(scoped)
+			}
+		})
+	}
+}
