@@ -111,6 +111,15 @@ var (
 		},
 		[]string{"component", "route", "action"},
 	)
+
+	passthroughRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "passthrough_requests_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of requests that reached the passthrough handler for an unregistered client path, by protocol (http or grpc) and result: forwarded to the gateway through the reverse proxy, rejected by the path or method allowlist, or redirected to the decoded, cleaned path. Passthrough requests are not counted in request_total, so the passthrough share of client traffic is this counter divided by this counter plus request_total.", compbasemetrics.ALPHA),
+		},
+		[]string{"protocol", "result"},
+	)
 )
 
 // Pipeline step family. Recorded by the pipeline executor around every

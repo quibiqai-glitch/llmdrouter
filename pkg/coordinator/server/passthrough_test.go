@@ -19,6 +19,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -1131,9 +1134,10 @@ func TestPassthrough_DataParallelRank(t *testing.T) {
 			req.Header.Set(reqcommon.HeaderContentType, tc.contentType)
 			req.Header.Set(routing.DataParallelRankHeader, "3")
 			out := req.Clone(t.Context())
-			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", req.Method, req.URL.Path, tc.markUnsanitizedBody)
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-dp-rank", req.Method, req.URL.Path, tc.markUnsanitizedBody)
 			proxy.Rewrite(&httputil.ProxyRequest{In: req, Out: out})
 			require.Equal(t, tc.want, out.Header.Get(routing.DataParallelRankHeader))
+			require.Equal(t, "req-dp-rank", out.Header.Get(reqcommon.RequestIDHeaderKey))
 		})
 	}
 }
@@ -1502,5 +1506,166 @@ func TestPassthrough_ErrorsBelowAPIPathUseItsEnvelope(t *testing.T) {
 			require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 			require.JSONEq(t, tc.wantBody, rec.Body.String())
 		})
+	}
+}
+
+// truncatingReader yields one byte, then fails, as a truncated upstream body does.
+type truncatingReader struct{ done bool }
+
+func (r *truncatingReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, errors.New("truncated")
+	}
+	r.done = true
+	p[0] = 'x'
+	return 1, nil
+}
+
+// valueCaptureSink records Error calls with the values bound via WithValues,
+// so a test can prove which request a log line belongs to.
+type valueCaptureSink struct {
+	vals []any
+	errs *[]string
+}
+
+func (s *valueCaptureSink) Init(logr.RuntimeInfo)    {}
+func (s *valueCaptureSink) Enabled(int) bool         { return true }
+func (s *valueCaptureSink) Info(int, string, ...any) {}
+func (s *valueCaptureSink) Error(_ error, _ string, _ ...any) {
+	*s.errs = append(*s.errs, fmt.Sprint(s.vals...))
+}
+func (s *valueCaptureSink) WithValues(kv ...any) logr.LogSink {
+	return &valueCaptureSink{vals: append(append([]any{}, s.vals...), kv...), errs: s.errs}
+}
+func (s *valueCaptureSink) WithName(string) logr.LogSink { return s }
+
+// A pooled proxy entry reused for a second request must carry only the
+// second request's gateway, transport, request id, flush mode, and
+// unsanitized-body marking, and its ErrorLog must name the second request.
+func TestPassthrough_PooledProxyReuseResetsState(t *testing.T) {
+	var logErrs []string
+	serve := func(id string, mark, grpc bool) http.Header {
+		var got http.Header
+		transport := passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			got = r.Header.Clone()
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+				ContentLength: 100, Body: io.NopCloser(&truncatingReader{}), Request: r}, nil
+		})
+		gwURL, err := url.Parse("http://gw-" + id)
+		require.NoError(t, err)
+		logger := logr.New(&valueCaptureSink{errs: &logErrs}).WithValues("request-id", id)
+		entry := checkoutPassthroughProxy(logger, gwURL, transport, id, http.MethodGet, "/v1/models", mark, grpc)
+		if grpc {
+			require.Equal(t, time.Duration(0), entry.proxy.FlushInterval)
+		} else {
+			require.Equal(t, time.Duration(-1), entry.proxy.FlushInterval)
+		}
+		entry.proxy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		entry.release()
+		require.Empty(t, entry.state.requestID)
+		require.Nil(t, entry.state.gatewayURL)
+		require.Nil(t, entry.proxy.Transport)
+		return got
+	}
+	first := serve("id-a", true, true)
+	require.Equal(t, "id-a", first.Get(reqcommon.RequestIDHeaderKey))
+	require.Equal(t, "true", first.Get(reqcommon.UnsanitizedBodyHeaderKey))
+	second := serve("id-b", false, false)
+	require.Equal(t, "id-b", second.Get(reqcommon.RequestIDHeaderKey))
+	require.Empty(t, second.Get(reqcommon.UnsanitizedBodyHeaderKey))
+	require.NotEmpty(t, logErrs)
+	for _, e := range logErrs[:len(logErrs)/2] {
+		require.Contains(t, e, "id-a")
+	}
+	for _, e := range logErrs[len(logErrs)/2:] {
+		require.Contains(t, e, "id-b")
+		require.NotContains(t, e, "id-a")
+	}
+}
+
+// Every request that reaches the passthrough handler records exactly one
+// passthrough_requests_total sample, labelled by protocol and by what the
+// handler did with it, so the passthrough share of client traffic can be
+// read from metrics instead of inferred from the route table.
+func TestPassthrough_RecordsRequestCounterByProtocolAndResult(t *testing.T) {
+	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+	upstream, _ := newCapturingUpstream(t, http.StatusOK, "")
+	srv := newTestServerWithGateway(nil, upstream.URL)
+
+	// Forwarded HTTP: an allowlisted unregistered path.
+	rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	// Rejected HTTP: a path outside the allowlist.
+	rec = doPassthrough(t, srv, httptest.NewRequest(http.MethodPost, "/v1/unknown", strings.NewReader("{}")))
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	// Redirected HTTP: an encoded path separator.
+	rec = doPassthrough(t, srv, httptest.NewRequest(http.MethodPost, "/v1%2Fmodels", strings.NewReader("{}")))
+	require.Equal(t, http.StatusTemporaryRedirect, rec.Code)
+	// Rejected gRPC: a method outside the allowlist.
+	grpcReq := httptest.NewRequest(http.MethodPost, "/vllm.Control/Shutdown", strings.NewReader("\x00\x00\x00\x00\x00"))
+	grpcReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	rec = doPassthrough(t, srv, grpcReq)
+	require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
+
+	// Forwarded gRPC needs the cleartext HTTP/2 upstream the gateway uses.
+	h2cUpstream, receivedPath := newH2CPathRecorder(t)
+	gw := gateway.NewWithTransport(&http.Transport{}, h2cUpstream.URL)
+	grpcSrv, err := New(config.ServerConfig{}, pipeline.New(nil), gw)
+	require.NoError(t, err)
+	grpcReq = httptest.NewRequest(http.MethodPost, "/grpc.health.v1.Health/Check", strings.NewReader("\x00\x00\x00\x00\x00"))
+	grpcReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	doPassthrough(t, grpcSrv, grpcReq)
+	require.Equal(t, "/grpc.health.v1.Health/Check", receivedPath())
+
+	want := map[[2]string]float64{
+		{coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultForwarded}:  1,
+		{coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultRejected}:   1,
+		{coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultRedirected}: 1,
+		{coordmetrics.PassthroughProtocolGRPC, coordmetrics.PassthroughResultForwarded}:  1,
+		{coordmetrics.PassthroughProtocolGRPC, coordmetrics.PassthroughResultRejected}:   1,
+	}
+	got := map[[2]string]float64{}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "llm_d_coordinator_passthrough_requests_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var key [2]string
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case "protocol":
+					key[0] = label.GetValue()
+				case "result":
+					key[1] = label.GetValue()
+				default:
+					t.Fatalf("unexpected passthrough_requests_total label %q", label.GetName())
+				}
+			}
+			got[key] = metric.GetCounter().GetValue()
+		}
+	}
+	require.Equal(t, want, got)
+}
+
+func BenchmarkPassthroughProxySmallResponse(b *testing.B) {
+	transport := passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{"data":[]}`)), Request: r}, nil
+	})
+	gwURL, err := url.Parse("http://gw")
+	require.NoError(b, err)
+	h := &passthroughHandler{gatewayURL: gwURL, transport: transport, maxRequestBodySize: 1}
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set(reqcommon.RequestIDHeaderKey, "bench-req-1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(b, http.StatusOK, rec.Code)
+	b.ReportAllocs()
+	for b.Loop() {
+		rec.Body.Reset()
+		rec.Code = 0
+		h.ServeHTTP(rec, req)
 	}
 }

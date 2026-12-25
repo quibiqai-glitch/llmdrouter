@@ -27,6 +27,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
@@ -40,6 +41,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -116,6 +118,7 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if hasEncodedSeparator(r.URL.EscapedPath()) {
 		if !isGRPCRequest(r) {
 			target := url.URL{Path: cleanPassthroughPath(strings.ReplaceAll(r.URL.Path, `\`, "/")), RawQuery: r.URL.RawQuery}
+			coordmetrics.IncPassthroughRequests(coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultRedirected)
 			logger.V(logutil.DEFAULT).Info("redirected encoded path separator", "location", target.String())
 			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
 			return
@@ -139,28 +142,28 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isGRPC := isGRPCRequest(r)
 	if isGRPC {
 		if !h.grpcMethods.Allows(r.URL.EscapedPath()) {
+			coordmetrics.IncPassthroughRequests(coordmetrics.PassthroughProtocolGRPC, coordmetrics.PassthroughResultRejected)
 			logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
 			grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
 			return
 		}
 	} else if !h.httpPaths.Allows(r.URL.EscapedPath()) {
+		coordmetrics.IncPassthroughRequests(coordmetrics.PassthroughProtocolHTTP, coordmetrics.PassthroughResultRejected)
 		http.Error(w, "HTTP path is not allowed", http.StatusForbidden)
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
-	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.Method, r.URL.Path, h.markUnsanitizedBody)
+	protocol := coordmetrics.PassthroughProtocolHTTP
 	if isGRPC {
-		// Reset FlushInterval to 0 for gRPC so ReverseProxy does not flush the
-		// header block of a trailers-only response (ContentLength == 0) before
-		// END_STREAM. ReverseProxy still flushes immediately when ContentLength
-		// is -1, which covers gRPC streams. A gRPC response with a declared
-		// Content-Length is not flushed per write; gRPC servers do not send one
-		// on streams.
-		proxy.FlushInterval = 0
+		protocol = coordmetrics.PassthroughProtocolGRPC
 	}
-	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
+	coordmetrics.IncPassthroughRequests(protocol, coordmetrics.PassthroughResultForwarded)
+
+	entry := checkoutPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.Method, r.URL.Path, h.markUnsanitizedBody, isGRPC)
+	defer entry.releaseOnReturn()
+	entry.proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
 // cleanPassthroughPath merges repeated slashes and resolves dot segments, and
@@ -196,10 +199,77 @@ var forwardedHeaderKeys = []struct {
 	{canonical: "X-Forwarded-Proto", lower: "x-forwarded-proto"},
 }
 
-// passthroughBufferPool outlives the proxy, which is built for each request.
+// passthroughBufferPool is shared by every pooled passthrough proxy.
 var passthroughBufferPool = &frontendBufferPool{}
 
-// newPassthroughProxy builds the reverse proxy that streams to the gateway.
+// passthroughProxyState carries the per-request values the pooled proxy's
+// closures and ErrorLog writer read. The closures capture the state pointer
+// once, at entry construction; checkout overwrites every field and release
+// zeroes every field, so a reused entry cannot leak a prior request's
+// gateway, transport, request id, or log correlation into the next request.
+type passthroughProxyState struct {
+	logger              logr.Logger
+	gatewayURL          *url.URL
+	requestID           string
+	clientMethod        string
+	clientPath          string
+	markUnsanitizedBody bool
+}
+
+type passthroughProxyEntry struct {
+	proxy *httputil.ReverseProxy
+	state *passthroughProxyState
+}
+
+var passthroughProxyPool = sync.Pool{New: func() any { return newPassthroughProxyEntry() }}
+
+// checkoutPassthroughProxy returns an entry bound to one request. The entry
+// is exclusively held until release; ReverseProxy is never shared
+// concurrently. FlushInterval is 0 for gRPC so the header block of a
+// trailers-only response is not flushed before END_STREAM, and -1
+// (flush immediately) otherwise.
+func checkoutPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientMethod, clientPath string, markUnsanitizedBody, isGRPC bool) *passthroughProxyEntry {
+	return bindPassthroughProxy(passthroughProxyPool.Get().(*passthroughProxyEntry), logger, gatewayURL, transport, requestID, clientMethod, clientPath, markUnsanitizedBody, isGRPC)
+}
+
+func bindPassthroughProxy(entry *passthroughProxyEntry, logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientMethod, clientPath string, markUnsanitizedBody, isGRPC bool) *passthroughProxyEntry {
+	*entry.state = passthroughProxyState{logger: logger, gatewayURL: gatewayURL,
+		requestID: requestID, clientMethod: clientMethod, clientPath: clientPath, markUnsanitizedBody: markUnsanitizedBody}
+	entry.proxy.Transport = transport
+	entry.proxy.FlushInterval = -1
+	if isGRPC {
+		entry.proxy.FlushInterval = 0
+	}
+	return entry
+}
+
+// release zeroes the per-request state and returns the entry to the pool.
+func (e *passthroughProxyEntry) release() {
+	*e.state = passthroughProxyState{}
+	e.proxy.Transport = nil
+	e.proxy.FlushInterval = 0
+	passthroughProxyPool.Put(e)
+}
+
+// releaseOnReturn releases the entry, except after a panic, where the entry
+// is dropped instead: copy and flush goroutine state is unknown during
+// unwind, and losing one pooled entry is free.
+func (e *passthroughProxyEntry) releaseOnReturn() {
+	if r := recover(); r != nil {
+		*e.state = passthroughProxyState{}
+		e.proxy.Transport = nil
+		panic(r)
+	}
+	e.release()
+}
+
+// newPassthroughProxy builds an unpooled proxy for callers that hold it
+// beyond one request; the pooled path is checkoutPassthroughProxy.
+func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientMethod, clientPath string, markUnsanitizedBody bool) *httputil.ReverseProxy {
+	return bindPassthroughProxy(newPassthroughProxyEntry(), logger, gatewayURL, transport, requestID, clientMethod, clientPath, markUnsanitizedBody, false).proxy
+}
+
+// newPassthroughProxyEntry builds a pooled reverse proxy that streams to the gateway.
 // The rewrite routes the outbound URL to the gateway address, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
 // request id. Transport errors return 502, as does an empty 5xx to a
@@ -209,8 +279,9 @@ var passthroughBufferPool = &frontendBufferPool{}
 // is wired to the request-scoped logger. clientPath selects the error body
 // format because ModifyResponse and ErrorHandler see the outbound request,
 // whose path carries the gateway address path.
-func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientMethod, clientPath string, markUnsanitizedBody bool) *httputil.ReverseProxy {
-	return &httputil.ReverseProxy{
+func newPassthroughProxyEntry() *passthroughProxyEntry {
+	state := &passthroughProxyState{}
+	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			nominated := pipeline.ConnectionTokens(pr.In.Header)
 			if !nominated["x-forwarded-for"] {
@@ -235,13 +306,13 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			}
 
 			// SetURL also prepends the path of the gateway address.
-			pr.SetURL(gatewayURL)
+			pr.SetURL(state.gatewayURL)
 
 			pipeline.StripInternalHeaders(pr.Out.Header)
 			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
-			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
+			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, state.requestID)
 			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
-			if markUnsanitizedBody {
+			if state.markUnsanitizedBody {
 				if !isGRPCRequest(pr.In) {
 					pr.Out.Header.Del(routing.DataParallelRankHeader)
 				}
@@ -254,26 +325,25 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
 			// A HEAD response never has a body, so its 5xx is forwarded as is.
-			if _, ok := passthroughErrorAPI(clientPath); ok && clientMethod != http.MethodHead {
+			if _, ok := passthroughErrorAPI(state.clientPath); ok && state.clientMethod != http.MethodHead {
 				return gateway.CheckServerErrorBody(resp)
 			}
 			return nil
 		},
 		FlushInterval: -1,
-		Transport:     transport,
 		BufferPool:    passthroughBufferPool,
-		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
+		ErrorLog:      log.New(&passthroughErrorLogWriter{state: state}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			isGRPC := isGRPCRequest(req)
-			apiType, hasEnvelope := passthroughErrorAPI(clientPath)
+			apiType, hasEnvelope := passthroughErrorAPI(state.clientPath)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
-				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
+				state.logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
 				switch {
 				case isGRPC:
 					grpcframe.WriteError(w, codes.ResourceExhausted, "request body too large")
 				case hasEnvelope:
-					rejectInference(logger, w, apiType, http.StatusRequestEntityTooLarge, "request body too large")
+					rejectInference(state.logger, w, apiType, http.StatusRequestEntityTooLarge, "request body too large")
 				default:
 					w.WriteHeader(http.StatusRequestEntityTooLarge)
 				}
@@ -287,20 +357,21 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			// by stdlib design and would otherwise misclassify a hung backend as
 			// a client cancellation.
 			if ctxErr := req.Context().Err(); ctxErr != nil {
-				logger.V(logutil.VERBOSE).Info("passthrough proxy: client cancelled", "error", ctxErr)
+				state.logger.V(logutil.VERBOSE).Info("passthrough proxy: client cancelled", "error", ctxErr)
 			} else if !errors.Is(err, gateway.ErrEmptyServerError) {
-				logger.Error(err, "passthrough proxy error")
+				state.logger.Error(err, "passthrough proxy error")
 			}
 			switch {
 			case isGRPC:
-				grpcframe.WriteError(w, codes.Unavailable, reqcommon.InternalErrorMessage(requestID))
+				grpcframe.WriteError(w, codes.Unavailable, reqcommon.InternalErrorMessage(state.requestID))
 			case hasEnvelope:
-				rejectInference(logger, w, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+				rejectInference(state.logger, w, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(state.requestID))
 			default:
 				w.WriteHeader(http.StatusBadGateway)
 			}
 		},
 	}
+	return &passthroughProxyEntry{proxy: proxy, state: state}
 }
 
 // isGRPCRequest reports whether r carries a gRPC Content-Type, or a TE header
@@ -344,10 +415,10 @@ func passthroughErrorAPI(path string) (reqcommon.APIType, bool) {
 // logr. The stdlib proxy writes here when a read fails after the response has
 // started, which is the only signal that the client received a truncated body.
 type passthroughErrorLogWriter struct {
-	logger logr.Logger
+	state *passthroughProxyState
 }
 
 func (w *passthroughErrorLogWriter) Write(p []byte) (int, error) {
-	w.logger.Error(errors.New(strings.TrimSpace(string(p))), "passthrough proxy streaming error: client received a partial response")
+	w.state.logger.Error(errors.New(strings.TrimSpace(string(p))), "passthrough proxy streaming error: client received a partial response")
 	return len(p), nil
 }

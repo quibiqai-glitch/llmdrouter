@@ -114,6 +114,20 @@ const (
 	RouteUnknown         = "unknown"
 )
 
+// Label values for passthrough_requests_total. Protocol is the wire protocol
+// the client used; result is what the passthrough handler did with the
+// request: forwarded through the reverse proxy to the gateway, rejected by
+// the HTTP path or gRPC method allowlist, or redirected to the decoded,
+// cleaned path (HTTP requests with an encoded path separator only).
+const (
+	PassthroughProtocolHTTP = "http"
+	PassthroughProtocolGRPC = "grpc"
+
+	PassthroughResultForwarded  = "forwarded"
+	PassthroughResultRejected   = "rejected"
+	PassthroughResultRedirected = "redirected"
+)
+
 // MediaType label values for media_items. The coordinator currently
 // inventories image parts only; any other type is collapsed to other so the
 // label set stays bounded.
@@ -221,6 +235,7 @@ func allCollectors() []resettableCollector {
 		responseSize,
 		promptTokenMismatchTotal,
 		bodyFieldsSanitizedTotal,
+		passthroughRequestsTotal,
 		mirrorRequestsTotal,
 		mirrorResultsStoredTotal,
 		mirrorShadowDuration,
