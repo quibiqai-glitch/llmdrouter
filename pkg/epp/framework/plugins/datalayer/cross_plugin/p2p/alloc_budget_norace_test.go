@@ -19,7 +19,7 @@ limitations under the License.
 package p2p
 
 // Measured steady-state floors without race instrumentation: SetBatch
-// unchanged 611 allocs/op for 32 endpoints, heartbeat 23. See
+// unchanged 34 allocs/op for 32 endpoints, heartbeat 23. See
 // alloc_budget_race_test.go for the -race floors and ceilings.
 const (
 	setBatchAllocCeiling  = 38
