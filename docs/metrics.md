@@ -1678,10 +1678,17 @@ use the labels shown below.
 
 The memory backend's own series (`llm_d_epp_kv_cache_index_evictions_by_cause_total`,
 `llm_d_epp_kv_cache_index_truncated_entries_total`, `llm_d_epp_kv_cache_index_clear_duration_seconds`,
-`llm_d_epp_kv_cache_index_resident_keys`, and `llm_d_epp_kv_cache_index_resident_bytes`) are emitted
-by the backend directly and the KV-event pool registers their collectors unconditionally, so they
-report whether or not `enableMetrics` is set; the other index series stay absent until an operator
-opts in.
+`llm_d_epp_kv_cache_index_resident_keys`, and `llm_d_epp_kv_cache_index_resident_bytes`) and the token
+processor's extras-prevalence series (`llm_d_epp_kv_cache_blocks_hashed_total`,
+`llm_d_epp_kv_cache_blocks_with_extras_total`, `llm_d_epp_kv_cache_block_extras_entries_total`, and
+`llm_d_epp_kv_cache_blocks_salt_only_total`) are emitted directly and the KV-event pool registers
+their collectors unconditionally, so they report whether or not `enableMetrics` is set; the other
+index series stay absent until an operator opts in. The prevalence of blocks carrying extra
+features (multimodal hashes or a cache salt) is
+`rate(llm_d_epp_kv_cache_blocks_with_extras_total) / rate(llm_d_epp_kv_cache_blocks_hashed_total)`
+per `hash_algorithm` (`cbor-fnv` or `xxh64`);
+both count block-hash computations, so a block hashed again for another lookup counts again in
+each.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
@@ -1714,6 +1721,10 @@ opts in.
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
 | `llm_d_epp_kv_cache_index_resident_keys` | Gauge | - | Request keys resident in the index; refreshed at the end of each mutating call. |
 | `llm_d_epp_kv_cache_index_resident_bytes` | Gauge | - | Estimated bytes resident in the index's structures; refreshed at the end of each mutating call. |
+| `llm_d_epp_kv_cache_blocks_hashed_total` | Counter | `hash_algorithm` | Block hashes computed by the token processor. |
+| `llm_d_epp_kv_cache_blocks_with_extras_total` | Counter | `hash_algorithm` | Hashed blocks carrying multimodal hashes or a cache salt. |
+| `llm_d_epp_kv_cache_block_extras_entries_total` | Counter | `hash_algorithm` | Extra entries on hashed blocks: one per multimodal hash plus one for a non-empty cache salt. |
+| `llm_d_epp_kv_cache_blocks_salt_only_total` | Counter | `hash_algorithm` | Hashed blocks whose only extra feature is a cache salt. |
 
 A vLLM release can publish an event type that the router's vLLM adapter does not know. The adapter
 skips such an event and applies the other events in the same message to the index.

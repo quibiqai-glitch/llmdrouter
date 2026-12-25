@@ -27,6 +27,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/fxamacker/cbor/v2"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -324,13 +325,17 @@ func hashXXH64(h *xxhash.Digest, parent uint64, tokens []uint32, extras []MMHash
 // the intermediate [][]uint32. A nil tokens slice with numChunks > 0 hashes
 // an empty chunk, used for the bigram format separator. A nil extraFeatures
 // slice means every chunk has no features; a non-nil one must have at least
-// numChunks entries (callers validate the exact length).
+// numChunks entries (callers validate the exact length). When countExtras is
+// set the chunks are real blocks and feed the extras-prevalence counters;
+// the synthetic bigram separator passes false so it never counts as a block
+// carrying extras.
 func (db *chunkedTokenDatabase) prefixHashes(
 	parentHash uint64, tokens []uint32, numChunks, chunkLen, stride int,
-	extraFeatures []*BlockExtraFeatures, digest *xxhash.Digest,
+	extraFeatures []*BlockExtraFeatures, digest *xxhash.Digest, countExtras bool,
 ) []BlockHash {
 	prefix := parentHash
 	hashes := make([]BlockHash, numChunks)
+	var blocksWithExtras, extrasEntries, blocksSaltOnly int
 	for i := 0; i < numChunks; i++ {
 		var chunk []uint32
 		if tokens != nil {
@@ -343,6 +348,19 @@ func (db *chunkedTokenDatabase) prefixHashes(
 				if f.CacheSalt != "" {
 					extras = append(slices.Clip(extras), MMHash{Hash: f.CacheSalt})
 				}
+				if countExtras {
+					entries := len(f.MMHashes)
+					if f.CacheSalt != "" {
+						entries++
+						if len(f.MMHashes) == 0 {
+							blocksSaltOnly++
+						}
+					}
+					if entries > 0 {
+						blocksWithExtras++
+						extrasEntries += entries
+					}
+				}
 			}
 		}
 		switch {
@@ -354,6 +372,16 @@ func (db *chunkedTokenDatabase) prefixHashes(
 			prefix = hashCBORFNVBlockExtras(prefix, chunk, extras)
 		}
 		hashes[i] = BlockHash(prefix)
+	}
+	if countExtras {
+		// One batched record per call, not per block: the hashing loop
+		// stays free of shared-counter contention. The algorithm label
+		// keeps extras prevalence separable per hashing path.
+		algorithm := HashAlgorithmCBORFNV
+		if digest != nil {
+			algorithm = HashAlgorithmXXH64
+		}
+		metrics.RecordBlocksHashed(algorithm, numChunks, blocksWithExtras, extrasEntries, blocksSaltOnly)
 	}
 	return hashes
 }
@@ -419,7 +447,7 @@ func (db *chunkedTokenDatabase) chunksToKVBlockKeys(
 				{Hash: strconv.Itoa(bigramBlockSize)},
 			}}}
 			currentParentHash = uint64(db.prefixHashes(
-				currentParentHash, nil, 1, 0, 0, format, digest)[0])
+				currentParentHash, nil, 1, 0, 0, format, digest, false)[0])
 		}
 	}
 
@@ -428,5 +456,5 @@ func (db *chunkedTokenDatabase) chunksToKVBlockKeys(
 			len(extraFeatures), numChunks)
 	}
 
-	return db.prefixHashes(currentParentHash, tokens, numChunks, chunkLen, stride, extraFeatures, digest), nil
+	return db.prefixHashes(currentParentHash, tokens, numChunks, chunkLen, stride, extraFeatures, digest, true), nil
 }
