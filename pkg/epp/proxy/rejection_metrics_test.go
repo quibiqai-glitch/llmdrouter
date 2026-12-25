@@ -70,7 +70,7 @@ func TestRoundTrip_CountsCapacityRejections(t *testing.T) {
 		errcommon.RetryAfterHeaderKey:           "17",
 	}
 
-	run := func(t *testing.T, d *director, transport http.RoundTripper) *http.Response {
+	run := func(t *testing.T, d *director, transport http.RoundTripper) int {
 		t.Helper()
 		rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: transport})
 		resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody))
@@ -78,32 +78,32 @@ func TestRoundTrip_CountsCapacityRejections(t *testing.T) {
 		_, err = io.Copy(io.Discard, resp.Body)
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
-		return resp
+		return resp.StatusCode
 	}
 
 	// Engine error answered by fail(): counted once, by reason and band.
 	before := capacityRejections(t, "rejected-over-quota", "16-29")
-	resp := run(t, &director{pod: pod, err: errcommon.Error{
+	status := run(t, &director{pod: pod, err: errcommon.Error{
 		Code: errcommon.ResourceExhausted, Msg: "over quota", Headers: quotaHeaders,
 	}}, &countingTransport{})
-	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+	assert.Equal(t, http.StatusTooManyRequests, status)
 	assert.Equal(t, before+1, capacityRejections(t, "rejected-over-quota", "16-29"))
 
 	// A non-429 local answer with the same headers is not a capacity
 	// rejection and must not count.
-	resp = run(t, &director{pod: pod, err: errcommon.Error{
+	status = run(t, &director{pod: pod, err: errcommon.Error{
 		Code: errcommon.ServiceUnavailable, Msg: "unavailable", Headers: quotaHeaders,
 	}}, &countingTransport{})
-	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	assert.Equal(t, http.StatusServiceUnavailable, status)
 	assert.Equal(t, before+1, capacityRejections(t, "rejected-over-quota", "16-29"))
 
 	// A 429 local reply (the DecisionLocalReply path) counts too.
 	before = capacityRejections(t, "rejected-size-limit", "6-15")
-	resp = run(t, &director{pod: pod, answer: http.StatusTooManyRequests, answerHeaders: map[string]string{
+	status = run(t, &director{pod: pod, answer: http.StatusTooManyRequests, answerHeaders: map[string]string{
 		errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSizeLimit),
 		errcommon.RetryAfterHeaderKey:           "7",
 	}}, &countingTransport{})
-	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+	assert.Equal(t, http.StatusTooManyRequests, status)
 	assert.Equal(t, before+1, capacityRejections(t, "rejected-size-limit", "6-15"))
 
 	// An upstream 429 relayed to the client is not EPP-originated.
@@ -124,7 +124,7 @@ func TestRoundTrip_CountsCapacityRejections(t *testing.T) {
 			Request:       req,
 		}, nil
 	})
-	resp = run(t, &director{pod: pod}, upstream)
-	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+	status = run(t, &director{pod: pod}, upstream)
+	assert.Equal(t, http.StatusTooManyRequests, status)
 	assert.Equal(t, before, capacityRejections(t, "rejected-over-quota", "16-29"))
 }
