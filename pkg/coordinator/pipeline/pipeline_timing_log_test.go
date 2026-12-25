@@ -61,3 +61,53 @@ func TestExecute_StepTimingsLogNamesEachDuration(t *testing.T) {
 	require.Contains(t, timings, `"render"=`, "render duration must be keyed by its step name")
 	require.Contains(t, timings, `"decode"=`, "decode duration must be keyed by its step name")
 }
+
+// Below the default verbosity the timing summary must not be emitted, and
+// execution must still succeed.
+func TestExecute_StepTimingsLogSkippedBelowDefaultVerbosity(t *testing.T) {
+	var logged []string
+	logger := funcr.New(func(_, args string) {
+		logged = append(logged, args)
+	}, funcr.Options{Verbosity: logutil.DEFAULT - 1})
+	ctx := log.IntoContext(context.Background(), logger)
+
+	steps := []Step{&mockStep{name: "decode", fn: func(_ context.Context, _ *RequestContext) error {
+		time.Sleep(time.Millisecond)
+		return nil
+	}}}
+	require.NoError(t, New(steps).Execute(ctx, &RequestContext{}))
+	for _, rec := range logged {
+		require.NotContains(t, rec, "pipeline step timings")
+	}
+}
+
+// Long pipelines log every step.
+func TestExecute_StepTimingsLogLongPipeline(t *testing.T) {
+	var logged []string
+	logger := funcr.New(func(_, args string) {
+		logged = append(logged, args)
+	}, funcr.Options{Verbosity: logutil.DEFAULT})
+	ctx := log.IntoContext(context.Background(), logger)
+
+	names := []string{"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"}
+	steps := make([]Step, len(names))
+	for i, name := range names {
+		steps[i] = &mockStep{name: name, fn: func(_ context.Context, _ *RequestContext) error {
+			time.Sleep(time.Millisecond)
+			return nil
+		}}
+	}
+	require.NoError(t, New(steps).Execute(ctx, &RequestContext{ParseDuration: time.Millisecond}))
+
+	var timings string
+	for _, rec := range logged {
+		if strings.Contains(rec, "pipeline step timings") {
+			timings = rec
+		}
+	}
+	require.NotEmpty(t, timings, "expected a pipeline step timings record, got %v", logged)
+	require.Contains(t, timings, `"parse"=`)
+	for _, name := range names {
+		require.Contains(t, timings, `"`+name+`"=`, "%s duration must be keyed by its step name", name)
+	}
+}

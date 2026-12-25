@@ -227,22 +227,30 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	}
 	defer reqCtx.RunDeferred()
 
-	timings := make([]stepTiming, len(p.steps))
+	// Per-step timings feed only the summary log line, so they are
+	// collected only when that line will be emitted. Step duration
+	// metrics are recorded in runStep either way.
+	var timings []stepTiming
+	if logger.V(logutil.DEFAULT).Enabled() {
+		timings = make([]stepTiming, len(p.steps))
+	}
 	started := map[string]bool{}
 	executed := map[string]bool{}
 	cancelledIn := ""
 	doneBy := ""
 	defer func() {
-		stats := make([]any, 0, (len(timings)+1)*2)
-		if reqCtx.ParseDuration > 0 {
-			stats = append(stats, "parse", reqCtx.ParseDuration.String())
-		}
-		for _, t := range timings {
-			if t.name != "" && t.duration > 0 {
-				stats = append(stats, t.name, t.duration.String())
+		if v := logger.V(logutil.DEFAULT); v.Enabled() && timings != nil {
+			stats := make([]any, 0, (len(timings)+1)*2)
+			if reqCtx.ParseDuration > 0 {
+				stats = append(stats, "parse", reqCtx.ParseDuration.String())
 			}
+			for _, t := range timings {
+				if t.name != "" && t.duration > 0 {
+					stats = append(stats, t.name, t.duration.String())
+				}
+			}
+			v.Info("pipeline step timings", stats...)
 		}
-		logger.V(logutil.DEFAULT).Info("pipeline step timings", stats...)
 
 		// Classify path from steps that ran, success or failure, so a
 		// request that reached decode and failed there still contributes
@@ -352,7 +360,9 @@ func (p *Pipeline) runStep(
 		coordmetrics.RecordStepDuration(ctx, name, d)
 		coordmetrics.DecStepRunning(name)
 		reqCtx.StepDuration += d
-		timings[idx] = stepTiming{name: name, duration: d}
+		if timings != nil {
+			timings[idx] = stepTiming{name: name, duration: d}
+		}
 		if r := recover(); r != nil {
 			coordmetrics.IncStepErrorTotal(name, coordmetrics.ErrorCodeInternal)
 			// The panic value can hold anything the step was working on, so
