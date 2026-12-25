@@ -4,13 +4,16 @@ on:
   push:
     branches:
       - main
+      - agent/l1-base-upstream
       - 'release-*'
   pull_request:
     branches:
       - main
+      - agent/l1-base-upstream
   pull_request_target:
     branches:
       - main
+      - agent/l1-base-upstream
     types: [ opened, synchronize, reopened ]
   merge_group:
     types: [checks_requested]

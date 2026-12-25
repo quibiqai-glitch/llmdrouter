@@ -3,6 +3,7 @@ on:
   pull_request:
     branches:
       - main
+      - agent/l1-base-upstream
 permissions:
   contents: read
 concurrency:

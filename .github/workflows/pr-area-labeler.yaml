@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened]
     branches:
       - main
+      - agent/l1-base-upstream
 
 # Cancels superseded runs on the same PR. Safe because the job only adds
 # labels (sync-labels: false, no remove-then-add), unlike pr-kind-label.yaml.

@@ -7,10 +7,12 @@ on:
   push:
     branches:
       - main
+      - agent/l1-base-upstream
       - 'release-*'
   pull_request:
     branches:
       - main
+      - agent/l1-base-upstream
   merge_group:
     types: [checks_requested]
 

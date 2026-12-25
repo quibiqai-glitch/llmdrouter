@@ -2,11 +2,11 @@ name: Markdown Link Checker
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, agent/l1-base-upstream ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, agent/l1-base-upstream ]
   pull_request_target:
-    branches: [ main ]
+    branches: [ main, agent/l1-base-upstream ]
     types: [ opened, synchronize, reopened ]
   workflow_dispatch:
   merge_group:

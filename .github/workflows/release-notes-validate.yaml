@@ -4,10 +4,12 @@ on:
   pull_request:
     branches:
       - main
+      - agent/l1-base-upstream
     types: [opened, edited, synchronize, reopened]
   pull_request_target:
     branches:
       - main
+      - agent/l1-base-upstream
     types: [opened, edited, synchronize, reopened]
 
 jobs:

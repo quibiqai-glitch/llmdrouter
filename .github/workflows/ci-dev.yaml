@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - agent/l1-base-upstream
       - 'release-*'
   workflow_dispatch:
 

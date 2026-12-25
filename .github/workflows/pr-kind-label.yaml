@@ -5,6 +5,7 @@ on:
     types: [opened, edited, reopened]
     branches:
       - main
+      - agent/l1-base-upstream
 
 # Serializes runs on the same PR so a remove then add label sequence always
 # completes as a unit. Otherwise, cancelling a mid-flight run can leave labels wiped.
