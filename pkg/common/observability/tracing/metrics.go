@@ -24,69 +24,38 @@ import (
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 )
 
-// tracerCallsTotal counts Tracer calls by instrumentation scope and whether
-// OTEL_TRACES_ENABLED_SCOPES excluded that scope. The tracing-on share of
-// tracer resolutions is
-// sum(llm_d_tracer_calls_total{excluded="false"}) /
-// sum(llm_d_tracer_calls_total), per scope or in aggregate. Every binary
-// that resolves tracers serves the controller-runtime registry, so the
-// counter is scrape-visible in the EPP, coordinator, and sidecar alike.
+// tracerCallsTotal counts Tracer calls by whether OTEL_TRACES_ENABLED_SCOPES
+// excluded the scope. The tracing-on share of tracer resolutions is
+// sum(llm_d_tracer_calls_total{excluded="false"}) / sum(llm_d_tracer_calls_total).
+// There is no scope label: scope names are constants in caller packages
+// that import this package, so listing them here would duplicate them.
 var tracerCallsTotal = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Name: "llm_d_tracer_calls_total",
 		Help: metricsutil.HelpMsgWithStability(
-			"Total number of tracer resolutions, by instrumentation scope and whether the scope is excluded by OTEL_TRACES_ENABLED_SCOPES.",
+			"Total number of tracer resolutions, by whether the scope is excluded by OTEL_TRACES_ENABLED_SCOPES.",
 			compbasemetrics.ALPHA),
 	},
-	[]string{"scope", "excluded"},
+	[]string{"excluded"},
 )
 
-// knownTracerScopes are the instrumentation scopes production callers pass
-// to Tracer, plus the default. A scope outside this set is counted under
-// "other" so a caller-supplied string can never create a new series:
-// cardinality is bounded at (len(knownTracerScopes)+1) x 2 series.
-var knownTracerScopes = []string{
-	instrumentationName,
-	"llm-d-router/pkg/coordinator/pipeline",
-	"llm-d-router/pkg/epp/framework/plugins/requesthandling",
-	"llm-d-router/pkg/epp/framework/plugins/scheduling",
-	"llm-d-router/pkg/epp/handlers",
-	"llm-d-router/pkg/epp/requestcontrol",
-	"llm-d-router/pkg/epp/scheduling",
-	"llm-d-router/pkg/kvcache",
-	"llm-d-router/pkg/kvcache/kvblock",
-	"llm-d-router/pkg/kvevents",
-	"llm-d-router/pkg/sidecar/proxy",
+// tracerCallCounters holds the pre-resolved children, indexed by excluded
+// (0 = enabled, 1 = excluded), so recording a call is one atomic increment
+// with no label resolution or allocation on the per-request path.
+var tracerCallCounters = [2]prometheus.Counter{
+	tracerCallsTotal.WithLabelValues("false"),
+	tracerCallsTotal.WithLabelValues("true"),
 }
-
-// tracerCallCounters holds the pre-resolved counter children, indexed by
-// scope then excluded (0 = enabled, 1 = excluded), so recording a call is a
-// map lookup and an atomic increment with no label resolution or allocation
-// on the per-request path.
-var tracerCallCounters = func() map[string][2]prometheus.Counter {
-	counters := make(map[string][2]prometheus.Counter, len(knownTracerScopes)+1)
-	for _, scope := range append(knownTracerScopes, "other") {
-		counters[scope] = [2]prometheus.Counter{
-			tracerCallsTotal.WithLabelValues(scope, "false"),
-			tracerCallsTotal.WithLabelValues(scope, "true"),
-		}
-	}
-	return counters
-}()
 
 func init() {
 	metrics.Registry.MustRegister(tracerCallsTotal)
 }
 
-// recordTracerCall counts one Tracer resolution for name.
-func recordTracerCall(name string, excluded bool) {
-	children, ok := tracerCallCounters[name]
-	if !ok {
-		children = tracerCallCounters["other"]
-	}
+// recordTracerCall counts one Tracer resolution.
+func recordTracerCall(excluded bool) {
 	if excluded {
-		children[1].Inc()
+		tracerCallCounters[1].Inc()
 		return
 	}
-	children[0].Inc()
+	tracerCallCounters[0].Inc()
 }

@@ -931,9 +931,8 @@ func TestTracerEnabledScopes(t *testing.T) {
 	})
 }
 
-// Tracer caches per scope, but a provider installed after the first lookup
-// must take over: spans started after the swap record on the new provider,
-// not the one the cache was built from.
+// A provider installed after the first lookup must take over: spans started
+// after the swap record on the new provider.
 func TestTracerCacheFollowsProviderSwap(t *testing.T) {
 	// Mutates process globals; never call t.Parallel here.
 	origTP := otel.GetTracerProvider()
@@ -967,5 +966,27 @@ func TestTracerCacheFollowsProviderSwap(t *testing.T) {
 	}
 	if len(first.Ended()) != 1 {
 		t.Fatalf("first recorder has %d spans after swap, want still 1", len(first.Ended()))
+	}
+}
+
+type uncomparableProvider struct {
+	trace.TracerProvider
+	extra any
+}
+
+// A provider whose value is not comparable must not be cached or compared:
+// the second lookup panics if it is.
+func TestTracerUncomparableProvider(t *testing.T) {
+	origTP := otel.GetTracerProvider()
+	t.Cleanup(func() { enabledScopes.Store(nil); otel.SetTracerProvider(origTP) })
+	enabledScopes.Store(nil)
+	otel.SetTracerProvider(uncomparableProvider{
+		TracerProvider: sdktrace.NewTracerProvider(), extra: []int{1},
+	})
+	if Tracer("llm-d-router/cache-test") == nil || Tracer("llm-d-router/cache-test") == nil {
+		t.Fatal("Tracer returned nil for an uncomparable provider")
+	}
+	if snap := tracerCache.Load(); snap != nil && snap.provider == otel.GetTracerProvider() {
+		t.Fatal("uncomparable provider was cached")
 	}
 }

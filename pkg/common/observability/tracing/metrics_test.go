@@ -23,58 +23,29 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// tracerCallValue reads one llm_d_tracer_calls_total series. The counter is
-// process-global and other tests resolve tracers, so assertions compare
-// deltas around the calls under test.
-func tracerCallValue(scope, excluded string) float64 {
-	return testutil.ToFloat64(tracerCallsTotal.WithLabelValues(scope, excluded))
-}
-
 func TestTracerCallsCounter(t *testing.T) {
 	// Mutates the enabledScopes global; never call t.Parallel here.
 	t.Cleanup(func() { enabledScopes.Store(nil) })
-
 	const known = "llm-d-router/pkg/epp/scheduling"
 	enabledScopes.Store(parseEnabledScopes(known))
-
-	before := map[[2]string]float64{}
-	for _, series := range [][2]string{
-		{known, "false"}, {known, "true"},
-		{instrumentationName, "false"}, {instrumentationName, "true"},
-		{"other", "false"}, {"other", "true"},
-	} {
-		before[series] = tracerCallValue(series[0], series[1])
-	}
+	beforeEnabled := testutil.ToFloat64(tracerCallsTotal.WithLabelValues("false"))
+	beforeExcluded := testutil.ToFloat64(tracerCallsTotal.WithLabelValues("true"))
 
 	Tracer(known)               // listed scope: enabled
 	Tracer(known)               // cache hit still counts as a resolution
 	Tracer()                    // default scope is unlisted: excluded
-	Tracer("example.com/other") // unknown scope, unlisted: other/excluded
-
+	Tracer("example.com/other") // unknown scope, unlisted: excluded
 	enabledScopes.Store(nil)
-	Tracer("example.com/other") // unknown scope, all enabled: other/enabled
+	Tracer("example.com/other") // unknown scope, all enabled: enabled
 
-	want := map[[2]string]float64{
-		{known, "false"}:               2,
-		{known, "true"}:                0,
-		{instrumentationName, "false"}: 0,
-		{instrumentationName, "true"}:  1,
-		{"other", "false"}:             1,
-		{"other", "true"}:              1,
+	if got := testutil.ToFloat64(tracerCallsTotal.WithLabelValues("false")) - beforeEnabled; got != 3 {
+		t.Errorf("llm_d_tracer_calls_total{excluded=\"false\"} delta = %v, want 3", got)
 	}
-	for series, delta := range want {
-		if got := tracerCallValue(series[0], series[1]) - before[series]; got != delta {
-			t.Errorf("llm_d_tracer_calls_total{scope=%q,excluded=%q} delta = %v, want %v",
-				series[0], series[1], got, delta)
-		}
+	if got := testutil.ToFloat64(tracerCallsTotal.WithLabelValues("true")) - beforeExcluded; got != 2 {
+		t.Errorf("llm_d_tracer_calls_total{excluded=\"true\"} delta = %v, want 2", got)
 	}
-}
-
-// Series are pre-resolved for the known scopes plus "other", so the counter
-// exports a bounded, fixed set of series from process start.
-func TestTracerCallsCounterCardinality(t *testing.T) {
-	if got, want := testutil.CollectAndCount(tracerCallsTotal), 2*(len(knownTracerScopes)+1); got != want {
-		t.Errorf("llm_d_tracer_calls_total series = %d, want %d", got, want)
+	if got := testutil.CollectAndCount(tracerCallsTotal); got != 2 {
+		t.Errorf("llm_d_tracer_calls_total series = %d, want 2", got)
 	}
 }
 
@@ -83,12 +54,9 @@ var benchTracer trace.Tracer
 func BenchmarkTracer(b *testing.B) {
 	b.Cleanup(func() { enabledScopes.Store(nil) })
 	enabledScopes.Store(parseEnabledScopes("llm-d-router/pkg/epp/scheduling"))
-	for _, tc := range []struct {
-		name  string
-		scope string
-	}{
-		{"enabled_known_scope", "llm-d-router/pkg/epp/scheduling"},
-		{"excluded_known_scope", "llm-d-router/pkg/kvcache"},
+	for _, tc := range []struct{ name, scope string }{
+		{"enabled_scope", "llm-d-router/pkg/epp/scheduling"},
+		{"excluded_scope", "llm-d-router/pkg/kvcache"},
 		{"unknown_scope", "example.com/other"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {

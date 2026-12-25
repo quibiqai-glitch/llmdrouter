@@ -21,7 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -455,39 +457,63 @@ func Tracer(scope ...string) trace.Tracer {
 		name = scope[0]
 	}
 	if !scopeEnabled(name) {
-		recordTracerCall(name, true)
+		recordTracerCall(true)
 		return excludedTracer{}
 	}
-	recordTracerCall(name, false)
-	// Callers resolve a tracer per request (and per pipeline step), so
-	// cache by scope: otel.Tracer rebuilds the instrumentation config and
-	// attribute set on every call. The entry is keyed to the global
-	// provider it was built from, so a provider installed later (startup
-	// InitTracing, tests) is picked up on the next call.
+	recordTracerCall(false)
+	// Callers resolve a tracer per request (and per pipeline step), so cache
+	// by scope: otel.Tracer rebuilds the instrumentation config and
+	// attribute set on every call.
 	provider := otel.GetTracerProvider()
-	if cached, ok := tracerCache.Load(name); ok {
-		if entry := cached.(*cachedTracer); entry.provider == provider {
-			return entry.tracer
+	if snap := tracerCache.Load(); snap != nil && snap.provider == provider {
+		if tracer, ok := snap.byScope[name]; ok {
+			return tracer
 		}
 	}
-	tracer := otel.Tracer(
+	return cacheTracer(provider, name, otel.Tracer(
 		name,
 		trace.WithInstrumentationVersion(version.BuildRef),
 		trace.WithInstrumentationAttributes(
 			attribute.String("commit-sha", version.CommitSHA),
 		),
-	)
-	tracerCache.Store(name, &cachedTracer{provider: provider, tracer: tracer})
+	))
+}
+
+// tracerSnapshot is one provider and its tracers by scope. It is immutable;
+// a provider installed later replaces the whole snapshot on the next lookup.
+type tracerSnapshot struct {
+	provider trace.TracerProvider
+	byScope  map[string]trace.Tracer
+}
+
+var (
+	tracerCache   atomic.Pointer[tracerSnapshot]
+	tracerCacheMu sync.Mutex // guards snapshot replacement on cache misses
+)
+
+// cacheTracer records tracer for name and returns the tracer to use, which
+// is the already-cached one when a concurrent miss won. Only comparable
+// providers are cached: comparing an uncomparable provider value panics, so
+// such a provider gets a fresh tracer per call, as in pkg/epp/engine
+// sessionTracer. That invariant keeps the comparison in Tracer panic-free.
+func cacheTracer(provider trace.TracerProvider, name string, tracer trace.Tracer) trace.Tracer {
+	if provider == nil || !reflect.ValueOf(provider).Comparable() ||
+		otel.GetTracerProvider() != provider {
+		return tracer
+	}
+	tracerCacheMu.Lock()
+	defer tracerCacheMu.Unlock()
+	byScope := map[string]trace.Tracer{}
+	if snap := tracerCache.Load(); snap != nil && snap.provider == provider {
+		if cached, ok := snap.byScope[name]; ok {
+			return cached
+		}
+		maps.Copy(byScope, snap.byScope)
+	}
+	byScope[name] = tracer
+	tracerCache.Store(&tracerSnapshot{provider: provider, byScope: byScope})
 	return tracer
 }
-
-type cachedTracer struct {
-	provider trace.TracerProvider
-	tracer   trace.Tracer
-}
-
-// tracerCache maps instrumentation scope name to its cachedTracer.
-var tracerCache sync.Map
 
 // excludedTracer is the tracer for a scope OTEL_TRACES_ENABLED_SCOPES leaves out.
 // Its spans are no-op spans, but under a recording parent they report the parent's

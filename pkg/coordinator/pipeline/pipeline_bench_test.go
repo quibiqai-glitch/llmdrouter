@@ -31,17 +31,11 @@ import (
 var benchExecuteErr error
 
 // BenchmarkPipelineExecute measures executor per-request overhead with no-op
-// steps and a preset RevisionDecisionID, so the numbers reflect executor
-// bookkeeping rather than step work or UUID generation. The discard logger
-// disables the step-timings summary; the enabled logger formats it at the
-// default verbosity and discards the output.
+// steps and a preset RevisionDecisionID. The discard logger disables the
+// step-timings summary; the enabled logger formats and discards it.
 func BenchmarkPipelineExecute(b *testing.B) {
 	ok := func(_ context.Context, _ *RequestContext) error { return nil }
-	steps := []Step{
-		&mockStep{name: "render", fn: ok},
-		&mockStep{name: "prefill", fn: ok},
-		&mockStep{name: "decode", fn: ok},
-	}
+	steps := []Step{&mockStep{name: "render", fn: ok}, &mockStep{name: "prefill", fn: ok}, &mockStep{name: "decode", fn: ok}}
 	loggers := []struct {
 		name   string
 		logger logr.Logger
@@ -55,11 +49,7 @@ func BenchmarkPipelineExecute(b *testing.B) {
 			p := New(steps)
 			b.ReportAllocs()
 			for b.Loop() {
-				benchExecuteErr = p.Execute(ctx, &RequestContext{
-					Model:              "m",
-					RevisionDecisionID: "bench",
-					ParseDuration:      time.Millisecond,
-				})
+				benchExecuteErr = p.Execute(ctx, &RequestContext{Model: "m", RevisionDecisionID: "bench", ParseDuration: time.Millisecond})
 			}
 		})
 	}
