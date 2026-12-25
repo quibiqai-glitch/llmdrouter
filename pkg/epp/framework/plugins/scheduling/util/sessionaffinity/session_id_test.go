@@ -18,6 +18,8 @@ package sessionaffinity
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"math"
 	"strings"
@@ -734,6 +736,72 @@ func TestResolveSessionID(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveSessionID_BoundsLongIdentifiers(t *testing.T) {
+	const attr = "agent-identity"
+	attrKey := plugin.NewDataKey(attr, "")
+	headerSources := []SessionIDSource{{Header: "x-session-id"}}
+	fromHeader := func(value string) string {
+		req := &scheduling.InferenceRequest{Headers: map[string]string{"x-session-id": value}}
+		return ResolveSessionID(context.Background(), req, headerSources)
+	}
+	hashOf := func(value string) string {
+		sum := sha256.Sum256([]byte(value))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	atBound := strings.Repeat("a", maxSessionIDLength)
+	overBound := strings.Repeat("a", maxSessionIDLength+1)
+
+	t.Run("identifier_at_bound_is_unchanged", func(t *testing.T) {
+		if got := fromHeader(atBound); got != atBound {
+			t.Errorf("ResolveSessionID(%d bytes) = %q, want unchanged", len(atBound), got)
+		}
+	})
+
+	t.Run("identifier_over_bound_is_hashed_deterministically", func(t *testing.T) {
+		got := fromHeader(overBound)
+		if got != hashOf(overBound) {
+			t.Errorf("ResolveSessionID(%d bytes) = %q, want %q", len(overBound), got, hashOf(overBound))
+		}
+		if len(got) > maxSessionIDLength {
+			t.Errorf("hashed identifier is %d bytes, want at most %d", len(got), maxSessionIDLength)
+		}
+		if again := fromHeader(overBound); again != got {
+			t.Errorf("second resolve = %q, want deterministic %q", again, got)
+		}
+	})
+
+	t.Run("distinct_long_identifiers_stay_distinct", func(t *testing.T) {
+		other := strings.Repeat("a", maxSessionIDLength) + "b"
+		if fromHeader(overBound) == fromHeader(other) {
+			t.Errorf("long identifiers differing in the last byte resolved to the same value")
+		}
+	})
+
+	t.Run("attribute_and_header_sources_hash_identically", func(t *testing.T) {
+		req := &scheduling.InferenceRequest{Headers: map[string]string{}}
+		req.PutAttribute(attrKey, overBound)
+		got := ResolveSessionID(context.Background(), req, []SessionIDSource{{Attribute: attr}})
+		if got != fromHeader(overBound) {
+			t.Errorf("attribute resolve = %q, want header resolve %q", got, fromHeader(overBound))
+		}
+	})
+
+	t.Run("whitespace_is_trimmed_before_bounding", func(t *testing.T) {
+		if got := fromHeader("  " + overBound + "  "); got != hashOf(overBound) {
+			t.Errorf("padded long identifier = %q, want %q", got, hashOf(overBound))
+		}
+	})
+
+	t.Run("literal_hashed_form_does_not_collide_with_hashed_identifier", func(t *testing.T) {
+		literal := hashOf(overBound)
+		if got := fromHeader(literal); got == literal {
+			t.Errorf("literal %q resolved to itself, colliding with the hashed long identifier", literal)
+		} else if got != hashOf(literal) {
+			t.Errorf("literal hashed form = %q, want %q", got, hashOf(literal))
+		}
+	})
 }
 
 func TestSessionIDConfig_ApplyDefaults(t *testing.T) {

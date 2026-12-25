@@ -18,6 +18,8 @@ package sessionaffinity
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
@@ -242,8 +244,19 @@ func (s *SessionIDHeader) resolveSessionID(ctx context.Context, request *schedul
 	return ResolveSessionID(ctx, request, s.sources)
 }
 
+const (
+	// maxSessionIDLength is the longest session identifier used as is. A
+	// longer client-supplied value is replaced by its hash, so an identifier
+	// retained as a binding key costs bounded memory.
+	maxSessionIDLength = 128
+	// hashedSessionIDPrefix marks a hashed identifier.
+	hashedSessionIDPrefix = "sha256:"
+)
+
 // ResolveSessionID returns the trimmed session identifier from the first of
-// sources that yields a non-empty value, or "" when none do.
+// sources that yields a non-empty value, or "" when none do. An identifier
+// longer than maxSessionIDLength is returned as its SHA-256 hash; see
+// boundedSessionID.
 func ResolveSessionID(ctx context.Context, request *scheduling.InferenceRequest, sources []SessionIDSource) string {
 	if request == nil {
 		return ""
@@ -251,17 +264,30 @@ func ResolveSessionID(ctx context.Context, request *scheduling.InferenceRequest,
 	for _, source := range sources {
 		if source.Header != "" {
 			if id := strings.TrimSpace(request.Headers[NormalizeHeader(source.Header)]); id != "" {
-				return id
+				return boundedSessionID(id)
 			}
 			continue
 		}
 		if id, ok := attributeString(ctx, request, source); ok {
 			if id = strings.TrimSpace(id); id != "" {
-				return id
+				return boundedSessionID(id)
 			}
 		}
 	}
 	return ""
+}
+
+// boundedSessionID returns id, or its hash when id is longer than
+// maxSessionIDLength. The mapping is deterministic, so every request of a
+// session resolves to the same value from any source. An id already carrying
+// the hashed prefix is hashed as well: returned as is, it would collide with
+// the hashed form of the longer identifier it names.
+func boundedSessionID(id string) string {
+	if len(id) <= maxSessionIDLength && !strings.HasPrefix(id, hashedSessionIDPrefix) {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return hashedSessionIDPrefix + hex.EncodeToString(sum[:])
 }
 
 // attributeString reads a request attribute as a string. The source names the
