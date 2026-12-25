@@ -14,10 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Render matrix for the p2p NetworkPolicy in the three charts.
-Usage: HELM=/path/to/helm python3 hack/verify-networkpolicy.py (needs PyYAML).
-Each case checks the exact policy count, any-source and proxy-scoped ports,
-and the peer rule."""
+"""Render matrix for the p2p NetworkPolicy in the three charts: exact policy
+count, any-source and proxy-scoped ports, and the peer rule per case.
+Usage: HELM=/path/to/helm python3 hack/verify-networkpolicy.py (needs PyYAML)."""
 
 import os
 import shutil
@@ -30,17 +29,12 @@ import yaml
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 HELM = os.environ.get("HELM", os.path.join(ROOT, "bin", "helm"))
 BASE = ["--set", "router.modelServers.matchLabels.app=x"]
-P2P = ["--set", "router.epp.crossReplica.enabled=true",
-       "--set", "router.epp.crossReplica.type=p2p"]
+P2P = ["--set", "router.epp.crossReplica.enabled=true", "--set", "router.epp.crossReplica.type=p2p"]
 NP = "router.epp.crossReplica.p2p.networkPolicy"
-EXTRA = '[{"from":[{"podSelector":{"matchLabels":{"app":"caller"}}}],'
-EXTRA += '"ports":[{"protocol":"TCP","port":8080}]}]'
-PER_ROLE = ["--set", "router.inferencePool.create=false",
-            "--set", "router.proxy.mode=service",
-            "--set", "router.proxy.failOpen=false",
-            "--set", "router.coordinator.enabled=true",
-            "--set", "router.callerAuth.secretName=caller-auth",
-            "--set", "router.coordinator.eppTopology=perRole",
+EXTRA = '[{"from":[{"podSelector":{"matchLabels":{"app":"caller"}}}],"ports":[{"protocol":"TCP","port":8080}]}]'
+PER_ROLE = ["--set", "router.inferencePool.create=false", "--set", "router.proxy.mode=service",
+            "--set", "router.proxy.failOpen=false", "--set", "router.coordinator.enabled=true",
+            "--set", "router.callerAuth.secretName=caller-auth", "--set", "router.coordinator.eppTopology=perRole",
             "--set", "router.coordinator.roles.encode.enabled=true"]
 
 # (name, chart, args, policies, any-source ports, proxy-scoped ports)
