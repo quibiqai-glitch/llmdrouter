@@ -239,3 +239,123 @@ func TestLRUStoreConcurrentReadersAndWriter(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, 64, s.Len())
 }
+
+// evictBudget never drops a keep-run node: an all-keep store reports
+// keepExhausted, clears no bit, and runs no callback, at any budget.
+// Capacity eviction dropping the keep tail is unchanged.
+func TestLRUStoreEvictBudgetKeepExhausted(t *testing.T) {
+	drops := 0
+	s, err := newLRUStore(3, func(*PodCache) { drops++ })
+	require.NoError(t, err)
+	keep := s.Batch()
+	for k := BlockHash(1); k <= 3; k++ {
+		s.Add(k, &PodCache{}, keep)
+	}
+	markKeys(s, []BlockHash{1, 2, 3})
+	for _, maxClear := range []int{0, 1, maxSecondChances + 1} {
+		clears, state := s.evictBudget(keep, maxClear)
+		assert.Equal(t, keepExhausted, state, "maxClear %d", maxClear)
+		assert.Zero(t, clears, "maxClear %d", maxClear)
+	}
+	assert.Equal(t, []BlockHash{1, 2, 3}, s.Keys())
+	assert.Zero(t, drops)
+	for _, k := range []BlockHash{1, 2, 3} {
+		assert.True(t, visited(s, k), "key %d bit untouched", k)
+	}
+	empty, err := newLRUStore(1, nil)
+	require.NoError(t, err)
+	_, state := empty.evictBudget(empty.Batch(), 8)
+	assert.Equal(t, keepExhausted, state)
+}
+
+// The budget is checked before a node is examined: spending it on a
+// visited key stops the call even when the next key is unvisited, the
+// cleared bit stays cleared, and the next call resumes at that key and
+// evicts it with no further clears.
+func TestLRUStoreEvictBudgetClearExhaustedResumes(t *testing.T) {
+	drops := 0
+	s, err := newLRUStore(3, func(*PodCache) { drops++ })
+	require.NoError(t, err)
+	for k := BlockHash(1); k <= 3; k++ {
+		s.Add(k, &PodCache{}, s.Batch())
+	}
+	markKeys(s, []BlockHash{1})
+	clears, state := s.evictBudget(s.Batch(), 1)
+	assert.Equal(t, clearExhausted, state)
+	assert.Equal(t, 1, clears)
+	assert.Equal(t, []BlockHash{1, 2, 3}, s.Keys(), "nothing dropped")
+	assert.False(t, visited(s, 1), "cleared bit stays cleared")
+	assert.Zero(t, drops)
+
+	clears, state = s.evictBudget(s.Batch(), 1)
+	assert.Equal(t, evicted, state)
+	assert.Zero(t, clears, "resume examines the unvisited key first")
+	assert.Equal(t, []BlockHash{1, 3}, s.Keys())
+	assert.Equal(t, 1, drops, "onEvict runs once for the dropped key")
+
+	clears, state = s.evictBudget(s.Batch(), 0)
+	assert.Equal(t, clearExhausted, state)
+	assert.Zero(t, clears)
+	assert.Equal(t, []BlockHash{1, 3}, s.Keys())
+}
+
+// A fully visited store spends exactly maxSecondChances clears and
+// drops nothing at that budget; one more clear of budget drops the
+// node past the bound regardless of its bit. This is the arithmetic a
+// caller's drain floor rests on: floor(8192/1025) = 7 evictions per
+// 8192-clear budget in the worst case.
+func TestLRUStoreEvictBudgetSecondChanceBoundary(t *testing.T) {
+	size := maxSecondChances + 2
+	s := fullStore(t, size)
+	all := s.Keys()
+	markKeys(s, all)
+	clears, state := s.evictBudget(s.Batch(), maxSecondChances)
+	assert.Equal(t, clearExhausted, state)
+	assert.Equal(t, maxSecondChances, clears)
+	assert.Len(t, s.Keys(), size, "nothing dropped at the bound")
+
+	s = fullStore(t, size)
+	markKeys(s, all)
+	clears, state = s.evictBudget(s.Batch(), maxSecondChances+1)
+	assert.Equal(t, evicted, state)
+	assert.Equal(t, maxSecondChances, clears)
+	assert.NotContains(t, s.Keys(), all[maxSecondChances])
+	assert.Contains(t, s.Keys(), all[0])
+	assert.True(t, visited(s, all[maxSecondChances+1]), "scan stops before this bit")
+}
+
+// The scan wraps past the keep run to the tail instead of dropping a
+// keep node, and reports the clears it spent.
+func TestLRUStoreEvictBudgetWrapsPastKeepRun(t *testing.T) {
+	s := fullStore(t, 4)
+	markKeys(s, []BlockHash{1, 2, 4})
+	keep := s.Batch()
+	s.Add(5, &PodCache{}, keep) // capacity path clears 1 and 2, evicts 3
+	clears, state := s.evictBudget(keep, 8)
+	assert.Equal(t, evicted, state)
+	assert.Equal(t, 1, clears, "key 4 cleared, key 5 skipped, key 1 evicted")
+	assert.Equal(t, []BlockHash{2, 4, 5}, s.Keys())
+}
+
+// BenchmarkEvictBudgetClearScan prices one worst-case clear scan: a
+// fully visited store spending its whole budget without a drop.
+func BenchmarkEvictBudgetClearScan(b *testing.B) {
+	s, err := newLRUStore(maxSecondChances+2, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range maxSecondChances + 2 {
+		s.Add(BlockHash(i+1), &PodCache{}, s.Batch())
+	}
+	keys := s.Keys()
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		markKeys(s, keys)
+		s.hand = nil
+		b.StartTimer()
+		if _, state := s.evictBudget(s.Batch(), maxSecondChances); state != clearExhausted {
+			b.Fatalf("state %v, want clearExhausted", state)
+		}
+	}
+}
