@@ -850,7 +850,61 @@ true
 {{- end }}
 {{- end -}}
 
+{{/*
+Pinned-image gate (router.requirePinnedImages). Parameters: image (the image
+values block) and path (its values path, named in the error). A digest passes
+only as sha256 with 64 lowercase hex characters or sha512 with 128; other
+algorithms, algorithm suffixes and other lengths fail, because the render
+helper accepts any algo:value string and would pass a typo to image pull.
+Without a digest the tag must look like a version (v1.2.3, optionally with a
+prerelease or build suffix). Mutable names such as main, latest, edge, nightly, v1 or
+1.2 fail the version pattern, so there is no denylist to maintain.
+*/}}
+{{- define "llm-d-router.validations.pinnedImage" -}}
+{{- $image := .image | default dict -}}
+{{- $digest := toString ($image.digest | default "") -}}
+{{- $tag := toString ($image.tag | default "") -}}
+{{- if $digest -}}
+{{- if not (regexMatch "^(sha256:[a-f0-9]{64}|sha512:[a-f0-9]{128})$" $digest) -}}
+{{- fail (printf ".Values.%s.digest must be sha256: followed by 64 lowercase hex characters, or sha512: followed by 128 lowercase hex characters, got %q" .path $digest) -}}
+{{- end -}}
+{{- else if not (regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$" $tag) -}}
+{{- fail (printf ".Values.%s is not pinned (tag %q) and router.requirePinnedImages is true: set .Values.%s.digest to a digest such as sha256:<64 hex characters> (preferred; a version tag can still be moved in the registry), or set .Values.%s.tag to a version tag such as v1.2.3" .path $tag .path .path) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Checks every image this chart deploys whose default tag is mutable: the
+linked router image in the linked chart, the EPP image otherwise, and the
+coordinator image when the coordinator is enabled. Images that already
+default to version tags (tokenizer, latency predictor, proxy) are not gated.
+Parameters: root (the chart root) and linked (whether the calling chart is
+the linked chart). The caller states which chart it is; values such as
+router.chartKind or an injected router.linked.image block must not decide
+which deployed image is checked, or setting them would skip the check for
+the image the chart actually deploys.
+*/}}
+{{- define "llm-d-router.validations.pinnedImages" -}}
+{{- $root := .root -}}
+{{- $router := $root.Values.router | default dict -}}
+{{- $gate := $router.requirePinnedImages -}}
+{{- if and (not (kindIs "invalid" $gate)) (not (kindIs "bool" $gate)) -}}
+{{- fail (printf ".Values.router.requirePinnedImages must be a boolean, got %q" (toString $gate)) -}}
+{{- end -}}
+{{- if and (kindIs "bool" $gate) $gate -}}
+{{- if .linked -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" (dig "linked" "image" dict $router) "path" "router.linked.image") -}}
+{{- else -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" (dig "epp" "image" dict $router) "path" "router.epp.image") -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" $root) "true" -}}
+{{- include "llm-d-router.validations.pinnedImage" (dict "image" (dig "coordinator" "image" dict $router) "path" "router.coordinator.image") -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "llm-d-router.validations.epp" -}}
+{{- include "llm-d-router.validations.pinnedImages" (dict "root" . "linked" false) }}
 {{- include "llm-d-router.validations.deprecations" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}
 {{- include "llm-d-router.validations.epp.inferenceObjectives" . }}
