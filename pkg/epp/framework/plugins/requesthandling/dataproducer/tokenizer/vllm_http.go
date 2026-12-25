@@ -323,8 +323,8 @@ func (c *vllmConfig) hasTLS() bool {
 }
 
 func renderTLSConfig(cfg *vllmConfig) (*tls.Config, error) {
-	tc := &tls.Config{ //#nosec
-		InsecureSkipVerify: cfg.InsecureSkipVerify,
+	tc := &tls.Config{
+		InsecureSkipVerify: cfg.InsecureSkipVerify, //#nosec G402 -- operator-supplied insecureSkipVerify config, same as before
 		ClientSessionCache: tls.NewLRUClientSessionCache(renderTLSSessionCacheEntries),
 	}
 
