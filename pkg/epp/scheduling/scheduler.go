@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -77,11 +78,13 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	tracer := tracing.Tracer(TracerScope)
 	loggerVerbose := logger.V(logutil.VERBOSE)
 	verboseEnabled := loggerVerbose.Enabled()
-	handlerName := s.profileHandler.TypedName()
 
+	// The defers are registered before the profile handler is touched so a
+	// panic in TypedName or in decision-history setup is recovered and
+	// recorded like a panic from any other extension point. collector stays
+	// nil until Begin returns; the metrics defer guards on it.
 	scheduleStart := time.Now()
-	collector := s.decisionHistory.Begin(request.RequestID, request.TargetModel)
-	ctx = decisionhistory.ContextWithCollector(ctx, collector)
+	var collector *decisionhistory.Collector
 	var failureReason string
 	defer func() {
 		metrics.RecordSchedulerE2ELatency(ctx, time.Since(scheduleStart))
@@ -104,6 +107,29 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 			s.decisionHistory.Commit(collector, time.Now(), target, failureReason)
 		}
 	}()
+	// Registered after the metrics defer so it runs first during unwinding:
+	// err and failureReason are set before the attempt is recorded. Plugin
+	// extension points (Filter, Scorer, Picker, profile handler) have no
+	// error return, so without recovery one panicking plugin takes down the
+	// process and every in-flight request with it. The panic becomes a
+	// typed internal error for this request only, mirroring the data-layer
+	// extractor recovery.
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(fmt.Errorf("%v", r), "scheduling plugin panicked",
+				"requestID", request.RequestID, "stack", string(debug.Stack()))
+			result = nil
+			failureReason = metrics.SchedulerFailureReasonPluginPanic
+			err = errcommon.Error{
+				Code: errcommon.Internal,
+				Msg:  fmt.Sprintf("scheduling plugin panicked: %v", r),
+			}
+		}
+	}()
+
+	handlerName := s.profileHandler.TypedName()
+	collector = s.decisionHistory.Begin(request.RequestID, request.TargetModel)
+	ctx = decisionhistory.ContextWithCollector(ctx, collector)
 
 	profileRunResults := map[string]*fwksched.ProfileRunResult{}
 	// Keyed like profileRunResults so a profile that fails in one iteration and
