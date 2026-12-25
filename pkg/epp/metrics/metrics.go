@@ -109,6 +109,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdRequestSizes)
 		metrics.Registry.MustRegister(llmdRequestBodyBufferedBytes)
 		metrics.Registry.MustRegister(llmdRequestBodyBudgetRejections)
+		metrics.Registry.MustRegister(llmdCapacityRejectionsTotal)
 		metrics.Registry.MustRegister(llmdResponseSizes)
 		metrics.Registry.MustRegister(llmdInputTokens)
 		metrics.Registry.MustRegister(llmdOutputTokens)

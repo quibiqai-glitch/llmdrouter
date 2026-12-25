@@ -153,6 +153,7 @@ lifecycle handled by the router.
 | `llm_d_epp_request_size_bytes` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Request body size. |
 | `llm_d_epp_request_body_buffered_bytes` | Gauge | None | Buffered request body bytes currently held by the EPP. |
 | `llm_d_epp_request_body_budget_rejections_total` | Counter | None | Requests rejected with HTTP 429 because the shared request-body memory budget was full. |
+| `llm_d_epp_capacity_rejections_total` | Counter | `reason`, `retry_after_band` | Capacity rejections (HTTP 429) answered by the EPP itself, including evictions. `reason` is the dropped reason sent to the client (`none` when the rejection site sets none, `other` when unrecognised). `retry_after_band` is the emitted `Retry-After` delay in seconds, banded as `none`, `invalid`, `1`, `2-5`, `6-15`, `16-29`, `30`, `31-60`, `61-300`, `301-3600` or `3601+`. Upstream 429s relayed to the client are not counted. |
 | `llm_d_epp_response_size_bytes` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Response body size. |
 | `llm_d_epp_request_input_tokens` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Input token count. |
 | `llm_d_epp_request_output_tokens` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Output token count. |

@@ -25,6 +25,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // localReplyToImmediateResponse renders an engine.LocalReply as the ext-proc
@@ -33,6 +34,9 @@ func localReplyToImmediateResponse(reply *engine.LocalReply) *extProcPb.Processi
 	statusCode := reply.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusOK
+	}
+	if statusCode == http.StatusTooManyRequests {
+		eppmetrics.RecordCapacityRejection(reply.Headers)
 	}
 	var grpcStatus *extProcPb.GrpcStatus
 	if reply.GRPCCode != codes.OK {
