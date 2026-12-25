@@ -750,8 +750,8 @@ func TestResolveSessionID_BoundsLongIdentifiers(t *testing.T) {
 		sum := sha256.Sum256([]byte(value))
 		return "sha256:" + hex.EncodeToString(sum[:])
 	}
-	atBound := strings.Repeat("a", maxSessionIDLength)
-	overBound := strings.Repeat("a", maxSessionIDLength+1)
+	atBound := strings.Repeat("a", 128)
+	overBound := strings.Repeat("a", 129)
 
 	t.Run("identifier_at_bound_is_unchanged", func(t *testing.T) {
 		if got := fromHeader(atBound); got != atBound {
@@ -773,7 +773,7 @@ func TestResolveSessionID_BoundsLongIdentifiers(t *testing.T) {
 	})
 
 	t.Run("distinct_long_identifiers_stay_distinct", func(t *testing.T) {
-		other := strings.Repeat("a", maxSessionIDLength) + "b"
+		other := strings.Repeat("a", 128) + "b"
 		if fromHeader(overBound) == fromHeader(other) {
 			t.Errorf("long identifiers differing in the last byte resolved to the same value")
 		}
