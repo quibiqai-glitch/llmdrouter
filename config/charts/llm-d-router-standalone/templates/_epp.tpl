@@ -18,4 +18,21 @@ or one time for each role of a coordinator in the perRole topology.
 {{ include "llm-d-epp.service-monitor" . }}
 {{ include "llm-d-router.rbac" . }}
 {{ include "llm-d-router.inferencepool-resource" . }}
+{{- $proxy := include "llm-d-router.proxy" . | fromYaml -}}
+{{- $anyPorts := list -}}
+{{- if and $proxy.enabled (eq (include "llm-d-router.proxyMode" .) "sidecar") -}}
+{{- range $proxy.ports }}{{ $anyPorts = append $anyPorts (int .containerPort) }}{{ end -}}
+{{- end -}}
+{{- $anyPorts = append $anyPorts (include "llm-d-router.epp.metricsPort" . | int) -}}
+{{- $scopedPorts := list (include "llm-d-router.epp.extProcPort" . | int) (.Values.router.epp.grpcHealthPort | default 9003 | int) -}}
+{{- if eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "true" -}}
+{{- $anyPorts = concat $anyPorts $scopedPorts }}{{ $scopedPorts = list -}}
+{{- end -}}
+{{- /* In the perRole topology the proxy is one release-level Deployment, while this context is
+       named <release>-<role>; strip the role suffix to name the proxy pods. */ -}}
+{{- $scopedFrom := include "llm-d-router.proxySelectorLabels" . | fromYaml -}}
+{{- with (.Values.router.coordinator | default dict).eppRole -}}
+{{- $_ := set $scopedFrom "llm-d-router-proxy" (printf "%s-proxy" (trimSuffix (printf "-%s" .) $.Release.Name)) -}}
+{{- end -}}
+{{ include "llm-d-router.crossReplica.networkPolicy" (dict "root" . "anySourcePorts" $anyPorts "scopedPorts" $scopedPorts "scopedFromLabels" $scopedFrom) -}}
 {{- end -}}
