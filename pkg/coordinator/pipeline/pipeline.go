@@ -37,6 +37,11 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 )
 
+// internalSpanOpts is shared by the pipeline and step spans, which always
+// start as internal spans. Passing the slice avoids building a variadic
+// option slice at each Start call. Callers must not mutate it.
+var internalSpanOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+
 // ErrPipelineDone is returned by a step to signal successful early exit.
 // The pipeline treats this as success and stops executing further steps.
 var ErrPipelineDone = errors.New("pipeline done")
@@ -203,8 +208,7 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	logger := log.FromContext(ctx)
 
 	ctx, span := tracing.Tracer(TracerScope).Start(ctx, pipelineSpanName,
-		trace.WithSpanKind(trace.SpanKindInternal),
-	)
+		internalSpanOpts...)
 	defer func() {
 		if r := recover(); r != nil {
 			span.SetStatus(codes.Error, "step panicked")
@@ -343,8 +347,7 @@ func (p *Pipeline) runStep(
 ) error {
 	name := step.Name()
 	ctx, span := tracing.Tracer(TracerScope).Start(ctx, name,
-		trace.WithSpanKind(trace.SpanKindInternal),
-	)
+		internalSpanOpts...)
 	coordmetrics.IncStepRunning(name)
 	start := time.Now()
 	defer func() {
