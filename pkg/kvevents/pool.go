@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"hash/fnv"
 	"math"
 	"net"
 	"net/netip"
@@ -610,16 +609,26 @@ func (p *Pool) dispatch(task *RawMessage) {
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
 	}
-	// Use an FNV-1a hash to deterministically select a queue.
-	h := fnv.New32a()
-	_, err := h.Write([]byte(key))
-	if err != nil {
-		return
-	}
-
-	queueIndex := int64(h.Sum32()) % int64(p.concurrency)
-	p.queues[queueIndex].Add(task)
+	p.queues[queueIndexForKey(key, p.concurrency)].Add(task)
 	p.addQueueDepth(1)
+}
+
+// queueIndexForKey returns the queue for key. The hash is FNV-1a 32, computed
+// over the string bytes directly so dispatch allocates neither a hash state
+// nor a byte copy of the key. The result matches hash/fnv's New32a sum, so
+// queue assignment for a given key and concurrency is unchanged.
+// concurrency must be positive; NewPool validates it.
+func queueIndexForKey(key string, concurrency int) int {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := range len(key) {
+		h ^= uint32(key[i])
+		h *= prime32
+	}
+	return int(h % uint32(concurrency)) //nolint:gosec // concurrency is validated positive and the remainder is below it
 }
 
 // worker is the main processing loop for a single worker goroutine.
