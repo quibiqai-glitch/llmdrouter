@@ -163,6 +163,8 @@ lifecycle handled by the router.
 | `llm_d_epp_request_streaming_tpot_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Time per output token for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_streaming_itl_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Inter-token latency for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_body_fields_sanitized_total` | Counter | `component`, `route`, `action` | External text requests where EPP stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. |
+| `llm_d_epp_nested_transfer_raw_groups_total` | Counter | Nested transfer-field groups scanned in raw JSON form. One increment per group per find/strip scan, so a find-then-strip request counts twice. |
+| `llm_d_epp_nested_transfer_raw_fast_path_total` | Counter | Raw nested groups proven free of transfer leaves without decoding. Divide by `llm_d_epp_nested_transfer_raw_groups_total` for the share that skipped decoding. |
 | `llm_d_epp_trusted_caller_auth_failures_total` | Counter | `check`, `reason` | Failed trusted caller authentication checks. `check` is `body_fields` for `x-llm-d-trusted-caller-auth` verification of router-owned body fields, or `routing_headers` for `x-llm-d-trusted-routing-auth` verification of protected routing headers. `reason` is `missing`, `malformed`, `expired`, or `invalid`. |
 
 Requests answered locally by a responder, such as `GET /v1/models`, are not counted in

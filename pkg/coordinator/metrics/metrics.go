@@ -25,6 +25,8 @@ import (
 	"fmt"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 )
 
 // LLMDRouterCoordinatorSubsystem is the Prometheus subsystem for coordinator
@@ -229,6 +231,8 @@ func allCollectors() []resettableCollector {
 	}
 }
 
+var nestedTransferCollectors = metricsutil.NestedTransferCollectors(LLMDRouterCoordinatorSubsystem)
+
 // Register wires every coordinator metric onto reg. A collector already
 // present on reg is treated as success, so calling Register more than once
 // (e.g. across tests using a fresh prometheus.NewRegistry() each time) is
@@ -237,7 +241,13 @@ func Register(reg prometheus.Registerer) error {
 	if reg == nil {
 		return errors.New("coordinator metrics registerer is required")
 	}
+	// Nested-transfer counters cannot be reset: outside allCollectors/Reset,
+	// built once so re-registering stays a no-op, as above.
+	collectors := make([]prometheus.Collector, 0, len(allCollectors())+len(nestedTransferCollectors))
 	for _, c := range allCollectors() {
+		collectors = append(collectors, c)
+	}
+	for _, c := range append(collectors, nestedTransferCollectors...) {
 		if err := reg.Register(c); err != nil {
 			var already prometheus.AlreadyRegisteredError
 			if errors.As(err, &already) && already.ExistingCollector == c {
