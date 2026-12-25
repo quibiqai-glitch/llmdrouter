@@ -40,9 +40,13 @@ const podIdentifierLabel = "pod_identifier"
 const engineTypeLabel = "engine_type"
 
 const (
-	cacheKindLabel = "cache_kind"
-	reasonLabel    = "reason"
-	tagLabel       = "tag"
+	// hashAlgorithmLabel splits block-hash counters by hashing algorithm.
+	// Its values are bounded by token-processor config validation to
+	// "cbor-fnv" (the default) and "xxh64".
+	hashAlgorithmLabel = "hash_algorithm"
+	cacheKindLabel     = "cache_kind"
+	reasonLabel        = "reason"
+	tagLabel           = "tag"
 )
 
 // maxUnknownTagLabelValues caps the distinct tag label values. Tags are read
@@ -295,6 +299,38 @@ var (
 			"Estimated bytes resident in the index's structures",
 			compbasemetrics.ALPHA),
 	})
+	// BlocksHashed and BlocksWithExtras measure how often hashed blocks
+	// carry extra features (multimodal hashes or a cache salt): per
+	// hash_algorithm, their ratio is the extras prevalence for that
+	// algorithm. Both count block-hash computations, so a block hashed
+	// again for another lookup counts again in each.
+	BlocksHashed = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_blocks_hashed_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Block hashes computed by the token processor",
+			compbasemetrics.ALPHA),
+	}, []string{hashAlgorithmLabel})
+	BlocksWithExtras = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_blocks_with_extras_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Hashed blocks carrying multimodal hashes or a cache salt",
+			compbasemetrics.ALPHA),
+	}, []string{hashAlgorithmLabel})
+	// BlockExtrasEntries sums the extra entries on hashed blocks: one per
+	// multimodal hash plus one for a non-empty cache salt.
+	BlockExtrasEntries = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_block_extras_entries_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Extra entries on hashed blocks (multimodal hashes plus cache salts)",
+			compbasemetrics.ALPHA),
+	}, []string{hashAlgorithmLabel})
+	// BlocksSaltOnly counts hashed blocks whose only extra is a cache salt.
+	BlocksSaltOnly = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_blocks_salt_only_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Hashed blocks whose only extra feature is a cache salt",
+			compbasemetrics.ALPHA),
+	}, []string{hashAlgorithmLabel})
 )
 
 // Collectors returns a slice of all registered Prometheus collectors.
@@ -310,6 +346,25 @@ func Collectors() []prometheus.Collector {
 		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
 		IndexEvictions, IndexTruncatedEntries, IndexClearDuration,
 		IndexResidentKeys, IndexResidentBytes,
+		BlocksHashed, BlocksWithExtras, BlockExtrasEntries, BlocksSaltOnly,
+	}
+}
+
+// RecordBlocksHashed adds one token-processor call's batched block counts
+// under its hash algorithm ("cbor-fnv" or "xxh64", the only values config
+// validation admits). Callers tally per call and record once, so the
+// hashing loop itself never touches shared counters.
+func RecordBlocksHashed(algorithm string, hashed, withExtras, extrasEntries, saltOnly int) {
+	if hashed <= 0 {
+		return
+	}
+	BlocksHashed.WithLabelValues(algorithm).Add(float64(hashed))
+	if withExtras > 0 {
+		BlocksWithExtras.WithLabelValues(algorithm).Add(float64(withExtras))
+		BlockExtrasEntries.WithLabelValues(algorithm).Add(float64(extrasEntries))
+	}
+	if saltOnly > 0 {
+		BlocksSaltOnly.WithLabelValues(algorithm).Add(float64(saltOnly))
 	}
 }
 

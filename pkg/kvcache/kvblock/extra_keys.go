@@ -85,6 +85,11 @@ func IsScopedSGLangMMCacheSalt(salt string) bool {
 // MMHash represents a single multimodal content hash entry.
 // This matches vLLM's per-block extra_keys format where each entry is
 // the mm_feature.identifier string for an overlapping multimodal item.
+//
+// The fields and any CBOR tags are part of the block-hash key format: the
+// canonical encoding of []MMHash is fed to the block hash (see
+// hashCBORFNVBlockExtras). Changing them changes index keys and requires
+// updating that feeder and its golden test values and flushing indexes.
 type MMHash struct {
 	Hash string
 }
