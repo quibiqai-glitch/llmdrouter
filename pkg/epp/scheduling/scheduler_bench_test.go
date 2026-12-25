@@ -24,8 +24,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -43,6 +45,17 @@ import (
 	schedprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
 )
+
+// silenceBenchLogger installs a discard controller-runtime logger before
+// any Schedule call. Without it, the one-time "log.SetLogger(...) was
+// never called" warning fires mid-benchmark and steps allocs/op between
+// samples (observed 68->62 and 43->41), so exact-alloc A/A cannot pass.
+// SetLogger only fulfils the delegation once; in a bench-only run
+// (-run='^$') this call is first. Precedent:
+// pkg/epp/flowcontrol/benchmark/helpers_test.go init().
+func silenceBenchLogger() {
+	ctrllog.SetLogger(logr.Discard())
+}
 
 // BenchmarkSchedule measures the per-request cost of the scheduler hot path
 // (Scheduler.Schedule → ProfileHandler.Pick → SchedulerProfile.Run →
@@ -62,6 +75,7 @@ import (
 //	    ./pkg/epp/scheduling/ | tee bench.out
 //	benchstat bench.out
 func BenchmarkSchedule(b *testing.B) {
+	silenceBenchLogger()
 	ctx := context.Background()
 
 	kvCacheUtilizationScorer := kvcacheutilization.NewKVCacheUtilizationScorer()
@@ -163,6 +177,7 @@ func makeBenchmarkEndpoints(n int) []fwksched.Endpoint {
 // scorers and no prefix match data, so it dilutes the per-scorer score-map
 // cost this benchmark isolates.
 func BenchmarkScheduleIndexedScorers(b *testing.B) {
+	silenceBenchLogger()
 	ctx := context.Background()
 
 	attributePlugin, err := endpointattribute.EndpointAttributeScorerFactory(
