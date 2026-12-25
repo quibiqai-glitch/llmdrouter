@@ -49,9 +49,9 @@ const (
 	inMemoryBytesPerEngine = 140
 )
 
-// inMemoryBytesPerSlot is the per-slot cost of a PodCache entry: EntryRef
-// itself, sized from the type so the estimate cannot drift from it.
-var inMemoryBytesPerSlot = int64(unsafe.Sizeof(EntryRef{})) //#nosec G103 -- sizing a resident struct, no pointer arithmetic
+// inMemoryBytesPerSlot is the per-slot cost of a PodCache entry: the packed
+// resident record, sized from the type so the estimate cannot drift from it.
+var inMemoryBytesPerSlot = int64(unsafe.Sizeof(packedEntry{})) //#nosec G103 -- sizing a resident struct, no pointer arithmetic
 
 // The eviction-cause children are resolved once: WithLabelValues runs a label
 // lookup per call, and the capacity path runs it while the store's write lock

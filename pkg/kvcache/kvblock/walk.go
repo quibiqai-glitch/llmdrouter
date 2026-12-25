@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // EntryRef is one indexed entry with the ordinals the index assigned to its
@@ -37,7 +38,7 @@ type EntryRef struct {
 }
 
 // KeyWalker is an optional Index capability: visit requestKeys in input
-// order without materializing per-key entry slices.
+// order without materializing a result map per key.
 //
 // The walk contract:
 //
@@ -97,6 +98,7 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	visit func(pos int, found bool, entries []EntryRef) bool,
 ) error {
 	var buf [walkBatchMax]peeked
+	var scratch []EntryRef
 	batch := walkBatchMin
 	for start := 0; start < len(requestKeys); {
 		end := min(start+batch, len(requestKeys))
@@ -112,7 +114,7 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 				continue
 			}
 			p.node.markVisited()
-			if !p.pc.visitEntries(pos, visit) {
+			if !p.pc.visitEntries(pos, visit, m.pods.namesSnapshot(), m.tiers.namesSnapshot(), &scratch) {
 				return ctx.Err()
 			}
 		}
@@ -122,10 +124,57 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	return ctx.Err()
 }
 
-func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []EntryRef) bool) bool {
+// packedEntry is the resident form of an EntryRef: pod and tier as interned
+// ordinals, the speculative/has-group flags, and the group index narrowed to
+// int32. It is 12 bytes and pointer-free, against EntryRef's 56 bytes with
+// two string headers, so resident per-key slices carry no string headers
+// duplicating the ordinals and the GC does not scan them. EntryRef values
+// are reconstructed from the interners' name tables on read.
+type packedEntry struct {
+	podOrd   uint32
+	tierOrd  uint16
+	flags    uint16
+	groupIdx int32
+}
+
+const (
+	packedFlagSpeculative uint16 = 1 << iota
+	packedFlagHasGroup
+)
+
+func (p packedEntry) speculative() bool { return p.flags&packedFlagSpeculative != 0 }
+
+// entryRef reconstructs the EntryRef p was packed from. podNames and
+// tierNames must be snapshots taken after p's ordinals were interned;
+// internRecords publishes a name before any entry carrying its ordinal is
+// stored, so a snapshot loaded after the entry is visible covers it.
+func (p packedEntry) entryRef(podNames, tierNames []string) EntryRef {
+	return EntryRef{
+		PodEntry: PodEntry{
+			PodIdentifier: podNames[p.podOrd],
+			DeviceTier:    tierNames[p.tierOrd],
+			Speculative:   p.speculative(),
+			HasGroup:      p.flags&packedFlagHasGroup != 0,
+			GroupIdx:      GroupID(p.groupIdx),
+		},
+		PodOrdinal:  p.podOrd,
+		TierOrdinal: uint32(p.tierOrd),
+	}
+}
+
+// visitEntries materialises the cache's packed entries into scratch (reused
+// across the positions of one walk, so a walk allocates at most one backing
+// array, grown to the widest key it visits) and lends the result to visit
+// under the cache lock, as the walk contract requires.
+func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []EntryRef) bool, podNames, tierNames []string, scratch *[]EntryRef) bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	return visit(pos, true, pc.entries)
+	entries := (*scratch)[:0]
+	for _, p := range pc.entries {
+		entries = append(entries, p.entryRef(podNames, tierNames))
+	}
+	*scratch = entries
+	return visit(pos, true, entries)
 }
 
 // interner assigns dense uint32 ordinals to strings, stable for its lifetime
@@ -135,6 +184,13 @@ type interner struct {
 	mu    sync.Mutex
 	ids   map[string]uint32
 	limit int
+	// names is the reverse table: names[id] is the string interned as id.
+	// It only grows, under mu, and published holds the latest header for
+	// lock-free readers reconstructing entries. A published header's
+	// elements are never rewritten: appends write at or beyond its length
+	// or into a fresh backing array.
+	names     []string
+	published atomic.Pointer[[]string]
 }
 
 func newInterner(limit int) *interner {
@@ -167,5 +223,25 @@ func (in *interner) internLocked(s string) uint32 {
 	}
 	id := uint32(len(in.ids)) //#nosec G115 -- fitsLocked caps len(in.ids) at the interner limit, at most 1<<20
 	in.ids[s] = id
+	in.names = append(in.names, s)
+	names := in.names
+	in.published.Store(&names)
 	return id
+}
+
+// lookup returns the ordinal for s without interning it, for eviction paths
+// that must not consume an ordinal for a name the index never held.
+func (in *interner) lookup(s string) (uint32, bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	id, ok := in.ids[s]
+	return id, ok
+}
+
+// namesSnapshot returns the reverse table as of the last interned name.
+func (in *interner) namesSnapshot() []string {
+	if names := in.published.Load(); names != nil {
+		return *names
+	}
+	return nil
 }
