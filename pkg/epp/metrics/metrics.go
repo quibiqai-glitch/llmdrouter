@@ -179,6 +179,8 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(LlmdCrossReplicaLastPublishTimestamp)
 		metrics.Registry.MustRegister(LlmdCrossReplicaPublishCycleDuration)
 		metrics.Registry.MustRegister(llmdToolCallingFieldStatusTotal)
+		metrics.Registry.MustRegister(llmdToolCallingResponsePayloadsTotal)
+		metrics.Registry.MustRegister(llmdToolCallingResponseWalkBytesTotal)
 		metrics.Registry.MustRegister(configReloadTotal)
 		metrics.Registry.MustRegister(configActiveGeneration)
 		metrics.Registry.MustRegister(configLastReloadSuccess)
@@ -280,6 +282,8 @@ func Reset() {
 	LlmdCrossReplicaLastPublishTimestamp.Reset()
 	LlmdCrossReplicaPublishCycleDuration.Reset()
 	llmdToolCallingFieldStatusTotal.Reset()
+	llmdToolCallingResponsePayloadsTotal.Reset()
+	llmdToolCallingResponseWalkBytesTotal.Reset()
 }
 
 // RecordRequestCounter records the number of requests.
@@ -1241,5 +1245,27 @@ func RecordToolCallingFieldStatuses(component, direction string, statuses []tool
 			string(fieldStatus.Field),
 			string(fieldStatus.Status),
 		).Inc()
+	}
+}
+
+// RecordToolCallingResponsePayloads counts the response payloads one detector
+// inspected for a request and the subset that required a token walk, so the
+// walked share of inspected payloads is measurable per surface and direction.
+// Zero counts record nothing, keeping the series absent until inspection runs.
+func RecordToolCallingResponsePayloads(surface, direction string, stats toolcalling.ResponseInspectionStats) {
+	if stats.Payloads > 0 {
+		llmdToolCallingResponsePayloadsTotal.WithLabelValues(
+			surface, direction, toolcalling.PayloadKindInspected,
+		).Add(float64(stats.Payloads))
+	}
+	if stats.Walks > 0 {
+		llmdToolCallingResponsePayloadsTotal.WithLabelValues(
+			surface, direction, toolcalling.PayloadKindWalked,
+		).Add(float64(stats.Walks))
+	}
+	if stats.WalkBytes > 0 {
+		llmdToolCallingResponseWalkBytesTotal.WithLabelValues(
+			surface, direction,
+		).Add(float64(stats.WalkBytes))
 	}
 }

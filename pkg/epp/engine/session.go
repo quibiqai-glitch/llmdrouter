@@ -1862,6 +1862,12 @@ func (s *Session) recordToolCallingResponse() {
 		UpstreamDetectionIncomplete:  !s.responseComplete || s.toolCallingUpstreamDetector.DetectionIncomplete(),
 		ForwardedDetectionIncomplete: !s.toolCallingForwardedComplete || s.toolCallingForwardedDetector.DetectionIncomplete(),
 	}).SpanAttributes()...)
+	metrics.RecordToolCallingResponsePayloads(
+		s.toolCallingSurface.String(), toolcalling.DirectionUpstream,
+		s.toolCallingUpstreamDetector.Stats())
+	metrics.RecordToolCallingResponsePayloads(
+		s.toolCallingSurface.String(), toolcalling.DirectionForwarded,
+		s.toolCallingForwardedDetector.Stats())
 }
 
 func (s *Session) clearToolCallingResponseDetectors() {

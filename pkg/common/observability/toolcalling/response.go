@@ -58,8 +58,20 @@ func (summary ResponseSummary) SpanAttributes() []attribute.KeyValue {
 
 // ResponseDetector observes one response body. It buffers JSON until completion.
 // For SSE it buffers only the current line and event data, clearing completed events.
+// ResponseInspectionStats counts the JSON payloads a detector inspected and
+// the subset that required a token walk. Payloads is the denominator and
+// Walks the numerator for how often response inspection reaches the walk;
+// WalkBytes is the total size of walked payloads. Counts carry no payload
+// content.
+type ResponseInspectionStats struct {
+	Payloads  int64
+	Walks     int64
+	WalkBytes int64
+}
+
 type ResponseDetector struct {
 	surface             reqcommon.APIType
+	stats               ResponseInspectionStats
 	eventStream         bool
 	toolCallPresent     bool
 	detectionIncomplete bool
@@ -119,6 +131,15 @@ func (detector *ResponseDetector) Observe(chunk []byte, endOfStream bool) bool {
 		detector.Close()
 	}
 	return detector.toolCallPresent
+}
+
+// Stats returns the inspection counts accumulated by this detector. A nil
+// detector reports zero counts.
+func (detector *ResponseDetector) Stats() ResponseInspectionStats {
+	if detector == nil {
+		return ResponseInspectionStats{}
+	}
+	return detector.stats
 }
 
 // DetectionIncomplete reports whether a payload could not be fully inspected.
@@ -271,6 +292,7 @@ var responseWalkOptions = jsonv2.JoinOptions(
 )
 
 func (detector *ResponseDetector) observeJSON(body []byte) {
+	detector.stats.Payloads++
 	if !json.Valid(body) {
 		detector.detectionIncomplete = true
 		return
@@ -286,6 +308,8 @@ func (detector *ResponseDetector) observeJSON(body []byte) {
 	if !hasToolMarker && !bytes.Contains(body, []byte(`\u`)) {
 		return
 	}
+	detector.stats.Walks++
+	detector.stats.WalkBytes += int64(len(body))
 
 	decoder := jsontext.NewDecoder(bytes.NewReader(body), responseWalkOptions)
 	found, err := scanResponseJSONValue(decoder, responseJSONRoot, detector.surface)

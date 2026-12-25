@@ -614,3 +614,43 @@ func TestResponseSummaryOmitsAttributesForNonToolCallingRequest(t *testing.T) {
 	attributes := (ResponseSummary{}).SpanAttributes()
 	require.Empty(t, attributes)
 }
+
+func TestResponseDetectorStats(t *testing.T) {
+	detector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.Equal(t, ResponseInspectionStats{}, detector.Stats())
+
+	// No marker and no escape: inspected, not walked.
+	plain := []byte(`{"choices":[{"message":{"content":"hello"}}]}`)
+	require.False(t, detector.Observe(plain, true))
+	walked := []byte(`{"choices":[{"message":{"tool_calls":[{"index":0}]}}]}`)
+	walkDetector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.True(t, walkDetector.Observe(walked, true))
+
+	invalidDetector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.False(t, invalidDetector.Observe([]byte(`{"choices":`), true))
+	require.True(t, invalidDetector.DetectionIncomplete())
+
+	require.Equal(t, ResponseInspectionStats{Payloads: 1}, detector.Stats())
+	require.Equal(t, ResponseInspectionStats{
+		Payloads: 1, Walks: 1, WalkBytes: int64(len(walked)),
+	}, walkDetector.Stats())
+	require.Equal(t, ResponseInspectionStats{Payloads: 1}, invalidDetector.Stats())
+
+	var nilDetector *ResponseDetector
+	require.Equal(t, ResponseInspectionStats{}, nilDetector.Stats())
+}
+
+func TestResponseDetectorStatsSSEEvents(t *testing.T) {
+	detector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, true)
+	require.NoError(t, err)
+	plain := `{"choices":[{"delta":{"content":"hi"}}]}`
+	walked := `{"choices":[{"delta":{"content":"tool_calls"}}]}`
+	stream := "data: " + plain + "\n\ndata: " + walked + "\n\ndata: [DONE]\n\n"
+	require.False(t, detector.Observe([]byte(stream), true))
+	require.Equal(t, ResponseInspectionStats{
+		Payloads: 2, Walks: 1, WalkBytes: int64(len(walked)),
+	}, detector.Stats())
+}
