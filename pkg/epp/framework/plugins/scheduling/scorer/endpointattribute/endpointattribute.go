@@ -239,10 +239,8 @@ func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoi
 }
 
 // ScoreInto implements fwksched.IndexedScorer with the same normalization as
-// Score, writing one score per input position. One degenerate case differs
-// from Score: in adaptive mode a present NaN value alongside values that are
-// all equal (max == min) scores 0 here and 1.0 from Score, because out uses
-// NaN as the missing-value sentinel and cannot tell the two apart.
+// Score, writing one score per input position, including for missing and
+// non-finite attribute values.
 func (s *EndpointAttributeScorer) ScoreInto(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, out []float64) {
 	if s.fixedRange != nil {
 		for i, endpoint := range endpoints {
@@ -276,18 +274,25 @@ func (s *EndpointAttributeScorer) ScoreInto(_ context.Context, _ *fwksched.Infer
 			maxValue = out[i]
 		}
 	}
-	for i := range out {
-		switch {
-		case math.IsNaN(out[i]):
-			out[i] = 0.0
-		case maxValue == minValue:
-			out[i] = 1.0
-		default:
-			normalized := (out[i] - minValue) / (maxValue - minValue)
-			if s.lowerIsBetter {
-				normalized = 1.0 - normalized
+	for i, endpoint := range endpoints {
+		if math.IsNaN(out[i]) {
+			// NaN is both the missing-value sentinel written above and a
+			// possible attribute value. Re-read only these positions: a
+			// missing attribute scores 0, while a present NaN goes through
+			// the same normalization as in Score.
+			if _, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey); !ok {
+				out[i] = 0.0
+				continue
 			}
-			out[i] = normalized
 		}
+		if maxValue == minValue {
+			out[i] = 1.0
+			continue
+		}
+		normalized := (out[i] - minValue) / (maxValue - minValue)
+		if s.lowerIsBetter {
+			normalized = 1.0 - normalized
+		}
+		out[i] = normalized
 	}
 }
