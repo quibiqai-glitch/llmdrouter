@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -102,6 +103,25 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 				target = primaryEndpointID(result)
 			}
 			s.decisionHistory.Commit(collector, time.Now(), target, failureReason)
+		}
+	}()
+	// Registered after the metrics defer so it runs first during unwinding:
+	// err and failureReason are set before the attempt is recorded. Plugin
+	// extension points (Filter, Scorer, Picker, profile handler) have no
+	// error return, so without recovery one panicking plugin takes down the
+	// process and every in-flight request with it. The panic becomes a
+	// typed internal error for this request only, mirroring the data-layer
+	// extractor recovery.
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(fmt.Errorf("%v", r), "scheduling plugin panicked",
+				"requestID", request.RequestID, "stack", string(debug.Stack()))
+			result = nil
+			failureReason = metrics.SchedulerFailureReasonPluginPanic
+			err = errcommon.Error{
+				Code: errcommon.Internal,
+				Msg:  fmt.Sprintf("scheduling plugin panicked: %v", r),
+			}
 		}
 	}()
 

@@ -185,14 +185,10 @@ func TestScheduleEndsProfileSpanWhenFilterPanics(t *testing.T) {
 	))
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	recovered := func() (value any) {
-		defer func() { value = recover() }()
-		_, _ = scheduler.Schedule(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
-		return nil
-	}()
+	_, err := scheduler.Schedule(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
 	root.End()
-	if recovered != "filter panic" {
-		t.Fatalf("recovered panic = %v, want filter panic", recovered)
+	if err == nil {
+		t.Fatal("Schedule returned nil error after filter panic, want recovered panic as error")
 	}
 
 	profileSpans := findSpans(recorder.Ended(), "run_scheduler_profile")

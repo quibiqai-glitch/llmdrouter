@@ -486,6 +486,7 @@ Each scheduler invocation records an attempt and latency, including failures.
 | `all_filtered` | The filters of at least one scheduler profile removed every candidate, and the profile handler failed the attempt. `llm_d_epp_scheduler_filter_eliminated_total` shows which filter removed them. |
 | `no_profile_selected` | The profile handler selected no scheduler profile to run, for example a `header-profile-handler` request whose header names no configured profile. |
 | `profile_handler_error` | The profile handler failed the attempt with every profile run succeeding, or wrote a request attribute it does not declare. |
+| `plugin_panic` | A scheduling plugin panicked during the attempt. The panic is recovered, logged with its stack, and returned to the caller as an internal error for that request. |
 
 Requests rejected before scheduling, when no endpoint matches the request or screeners remove every
 candidate, are not scheduling attempts and are not counted by these metrics.

@@ -115,6 +115,6 @@ groups:
         stability: development
         requirement_level: required
         brief: Reason scheduling failed.
-        examples: [all_filtered, no_profile_selected, profile_handler_error]
+        examples: [all_filtered, no_profile_selected, profile_handler_error, plugin_panic]
         annotations:
           prometheus.label_position: 0
