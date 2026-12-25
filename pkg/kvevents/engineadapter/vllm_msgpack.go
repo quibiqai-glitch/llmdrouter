@@ -27,6 +27,7 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 	"github.com/vmihailenco/msgpack/v5/msgpcode"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -53,6 +54,7 @@ func (e *unknownTypedEventTagError) Error() string {
 
 type eventWireSchema struct {
 	name                 string
+	engine               metrics.KVEventEngine
 	minimumBatchFields   int
 	minimumStoredFields  int
 	minimumRemovedFields int
@@ -181,15 +183,27 @@ func decodeArrayTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kveve
 		return nil, err
 	}
 
+	// The tag is the first array element. Count the event once its fields
+	// are fully consumed, including an unknown tag that is skipped whole;
+	// an event that fails mid-decode is not counted.
 	switch tag {
 	case eventTagBlockStored:
-		return decodeArrayBlockStored(dec, fieldCount, schema)
+		event, err := decodeArrayBlockStored(dec, fieldCount, schema)
+		if err == nil {
+			metrics.RecordKVEventWireEncoding(schema.engine, metrics.KVEventEncodingArray, metrics.KVEventTypePosFirst, fieldCount)
+		}
+		return event, err
 	case eventTagBlockRemoved:
-		return decodeArrayBlockRemoved(dec, fieldCount, schema)
+		event, err := decodeArrayBlockRemoved(dec, fieldCount, schema)
+		if err == nil {
+			metrics.RecordKVEventWireEncoding(schema.engine, metrics.KVEventEncodingArray, metrics.KVEventTypePosFirst, fieldCount)
+		}
+		return event, err
 	case eventTagAllBlocksCleared:
 		if err := skipFields(dec, fieldCount-1); err != nil {
 			return nil, err
 		}
+		metrics.RecordKVEventWireEncoding(schema.engine, metrics.KVEventEncodingArray, metrics.KVEventTypePosFirst, fieldCount)
 		return &kvevents.AllBlocksClearedEvent{}, nil
 	default:
 		if !schema.skipUnknownTags {
@@ -198,6 +212,7 @@ func decodeArrayTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kveve
 		if err := skipFields(dec, fieldCount-1); err != nil {
 			return nil, err
 		}
+		metrics.RecordKVEventWireEncoding(schema.engine, metrics.KVEventEncodingArray, metrics.KVEventTypePosFirst, fieldCount)
 		return nil, &unknownTypedEventTagError{tag: tag}
 	}
 }
@@ -474,7 +489,8 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 	// Buffer fields before the tag because the tag defines their schema.
 	var deferred []rawTypedMapField
 	var keyBuf [maxMapKeyBytes]byte
-	for range fieldCount {
+	typePos := metrics.KVEventTypePosNone
+	for fieldIndex := range fieldCount {
 		borrowed, raw, owned, err := decodeMapKey(dec, &keyBuf)
 		if err != nil {
 			return nil, fmt.Errorf("map-encoded event field name: %w", err)
@@ -486,6 +502,11 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 
 		switch {
 		case key.is("type"):
+			if fieldIndex == 0 {
+				typePos = metrics.KVEventTypePosFirst
+			} else {
+				typePos = metrics.KVEventTypePosDeferred
+			}
 			if fields.hasTag {
 				return nil, fmt.Errorf("map-encoded event has more than one %q tag", "type")
 			}
@@ -518,6 +539,10 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 			return nil, fmt.Errorf("map-encoded event field %q: %w", key.String(), err)
 		}
 	}
+
+	// Count once every field is consumed, including a missing or unknown
+	// tag; an event that fails mid-decode is not counted.
+	metrics.RecordKVEventWireEncoding(schema.engine, metrics.KVEventEncodingMap, typePos, fieldCount)
 
 	if !fields.hasTag {
 		return nil, fmt.Errorf("map-encoded event is missing the %q tag", "type")

@@ -24,6 +24,7 @@ import (
 	"github.com/vmihailenco/msgpack/v5/msgpcode"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -35,6 +36,7 @@ const (
 
 var sglangWireSchema = eventWireSchema{
 	name:                 "SGLang",
+	engine:               metrics.KVEventEngineSGLang,
 	minimumBatchFields:   3,
 	minimumStoredFields:  7,
 	minimumRemovedFields: 3,

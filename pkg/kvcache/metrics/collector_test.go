@@ -62,6 +62,7 @@ func TestCollectorsIncludesAllMetrics(t *testing.T) {
 		{"KVEventStoresSkipped", KVEventStoresSkipped},
 		{"KVEventRemovalsSkipped", KVEventRemovalsSkipped},
 		{"KVEventUnknownTagsSkipped", KVEventUnknownTagsSkipped},
+		{"KVEventWireEncoding", KVEventWireEncoding},
 		{"SubscriberActive", SubscriberActive},
 		{"SubscriberReconnections", SubscriberReconnections},
 		{"MessagesReceived", MessagesReceived},
@@ -88,7 +89,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	// subsystem with the kv_cache_events prefix.
 	reg := prometheus.NewRegistry()
 	kvevents := []prometheus.Collector{
-		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
+		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped, KVEventWireEncoding,
 		SubscriberActive, SubscriberReconnections, MessagesReceived,
 		ZMQErrors, LiveOnlySubscribers, SnapshotLoadDuration, PoolQueueDepth, PoolCapacity,
 		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
@@ -134,6 +135,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 		"llm_d_epp_kv_cache_events_stores_skipped_total",
 		"llm_d_epp_kv_cache_events_removals_skipped_total",
 		"llm_d_epp_kv_cache_events_unknown_tags_skipped_total",
+		"llm_d_epp_kv_cache_events_wire_encoding_total",
 		"llm_d_epp_kv_cache_events_pool_queue_depth",
 		"llm_d_epp_kv_cache_events_pool_capacity",
 		"llm_d_epp_kv_cache_events_sequence_gaps_total",
@@ -354,5 +356,38 @@ func TestStartMetricsLoggingStopsWhenContextEnds(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := beats.Load(); got != stopped {
 		t.Fatalf("metrics beats kept coming after the context ended: %d, then %d", stopped, got)
+	}
+}
+
+func TestRecordKVEventWireEncodingKeysBuckets(t *testing.T) {
+	count := func(keys string) float64 {
+		return testutil.ToFloat64(KVEventWireEncoding.WithLabelValues("vllm", "map", "first", keys))
+	}
+	for _, tc := range []struct {
+		fieldCount int
+		keys       string
+	}{
+		{1, "1"}, {2, "2-5"}, {5, "2-5"}, {6, "6-11"}, {11, "6-11"}, {12, "12+"}, {40, "12+"},
+	} {
+		before := count(tc.keys)
+		RecordKVEventWireEncoding(KVEventEngineVLLM, KVEventEncodingMap, KVEventTypePosFirst, tc.fieldCount)
+		if got := count(tc.keys) - before; got != 1 {
+			t.Errorf("fieldCount %d: keys=%s rose by %v, want 1", tc.fieldCount, tc.keys, got)
+		}
+	}
+	// Out-of-range label indexes are ignored, not a panic.
+	RecordKVEventWireEncoding(KVEventEngine(99), KVEventEncodingMap, KVEventTypePosFirst, 1)
+	RecordKVEventWireEncoding(KVEventEngineVLLM, KVEventEncoding(-1), KVEventTypePosFirst, 1)
+	RecordKVEventWireEncoding(KVEventEngineVLLM, KVEventEncodingMap, KVEventTypePos(99), 1)
+}
+
+// Recording is on the decode path, so it must not allocate: the children
+// are resolved once instead of looked up by label values per event.
+func TestRecordKVEventWireEncodingDoesNotAllocate(t *testing.T) {
+	allocs := testing.AllocsPerRun(100, func() {
+		RecordKVEventWireEncoding(KVEventEngineSGLang, KVEventEncodingMap, KVEventTypePosDeferred, 12)
+	})
+	if allocs != 0 {
+		t.Errorf("RecordKVEventWireEncoding allocated %v times per run, want 0", allocs)
 	}
 }

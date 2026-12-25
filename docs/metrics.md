@@ -1697,6 +1697,7 @@ opts in.
 | `llm_d_epp_kv_cache_events_stores_skipped_total` | Counter | `cache_kind`, `reason` | KV store events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_removals_skipped_total` | Counter | `cache_kind`, `reason` | KV removal events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_unknown_tags_skipped_total` | Counter | `tag` | KV events skipped because the engine adapter does not know their tag. |
+| `llm_d_epp_kv_cache_events_wire_encoding_total` | Counter | `engine`, `encoding`, `type_pos`, `keys` | KV events decoded, by wire shape. `engine` is `vllm` or `sglang`; `encoding` is `array` or `map`; `type_pos` is `first` when the type tag is the first field, `deferred` when other fields arrive before it, and `none` when a map event has no type tag; `keys` buckets the field count including the tag as `1`, `2-5`, `6-11`, or `12+`. An event is counted once its fields are fully consumed, including an unknown tag that is skipped whole and a map event with no type tag; an event that fails mid-decode is not counted. All label values are bounded, so the metric has a fixed 48 series. |
 | `llm_d_epp_kv_cache_events_active_subscribers` | Gauge | - | ZMQ subscribers currently managed. |
 | `llm_d_epp_kv_cache_events_subscriber_reconnections_total` | Counter | `pod_identifier` | ZMQ subscriber reconnection attempts. |
 | `llm_d_epp_kv_cache_events_messages_received_total` | Counter | `pod_identifier` | Messages received from ZMQ subscribers. |

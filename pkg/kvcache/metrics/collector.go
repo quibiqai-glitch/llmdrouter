@@ -43,6 +43,10 @@ const (
 	cacheKindLabel = "cache_kind"
 	reasonLabel    = "reason"
 	tagLabel       = "tag"
+	engineLabel    = "engine"
+	encodingLabel  = "encoding"
+	typePosLabel   = "type_pos"
+	keysLabel      = "keys"
 )
 
 // maxUnknownTagLabelValues caps the distinct tag label values. Tags are read
@@ -151,6 +155,16 @@ var (
 			"Total number of KV-cache events skipped because the engine adapter does not know their tag",
 			compbasemetrics.ALPHA),
 	}, []string{tagLabel})
+	// KVEventWireEncoding counts decoded events by wire shape: the engine
+	// adapter, the array or map encoding, where the type tag sat, and how
+	// many fields the event carried. Every label value is from the bounded
+	// sets in RecordKVEventWireEncoding, so the series count is fixed.
+	KVEventWireEncoding = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_wire_encoding_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Total number of KV-cache events decoded, by engine, wire encoding, type tag position, and field count",
+			compbasemetrics.ALPHA),
+	}, []string{engineLabel, encodingLabel, typePosLabel, keysLabel})
 
 	// SubscriberActive tracks the number of ZMQ subscribers currently managed by
 	// the SubscriberManager. A subscriber is counted from creation until it is
@@ -303,7 +317,7 @@ func Collectors() []prometheus.Collector {
 		Admissions, Evictions,
 		LookupRequests, LookupHits, LookupLatency, MaxPodHitCount,
 		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded, DedupFilterEntries,
-		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
+		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped, KVEventWireEncoding,
 		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,
 		PoolQueueDepth, PoolCapacity,
@@ -324,6 +338,82 @@ func RecordUnknownTagSkipped(tag string) string {
 	}
 	KVEventUnknownTagsSkipped.WithLabelValues(label).Inc()
 	return label
+}
+
+// KVEventEngine is the engine label of KVEventWireEncoding. The values are
+// indexes into kvEventWireEncodingEngines, not label strings, so recording
+// an event does not allocate.
+type KVEventEngine int
+
+const (
+	KVEventEngineVLLM KVEventEngine = iota
+	KVEventEngineSGLang
+)
+
+// KVEventEncoding is the encoding label of KVEventWireEncoding.
+type KVEventEncoding int
+
+const (
+	KVEventEncodingArray KVEventEncoding = iota
+	KVEventEncodingMap
+)
+
+// KVEventTypePos is the type_pos label of KVEventWireEncoding: whether the
+// type tag was the first field, arrived after other fields, or was absent.
+type KVEventTypePos int
+
+const (
+	KVEventTypePosFirst KVEventTypePos = iota
+	KVEventTypePosDeferred
+	KVEventTypePosNone
+)
+
+var (
+	kvEventWireEncodingEngines   = [...]string{"vllm", "sglang"}
+	kvEventWireEncodingEncodings = [...]string{"array", "map"}
+	kvEventWireEncodingTypePos   = [...]string{"first", "deferred", "none"}
+	kvEventWireEncodingKeys      = [...]string{"1", "2-5", "6-11", "12+"}
+)
+
+// kvEventWireEncodingCounters holds every KVEventWireEncoding child,
+// resolved once. The label sets are bounded (2 engines, 2 encodings, 3
+// type positions, 4 field-count buckets), so the counter is a fixed 48
+// series and recording is one array index and an Inc, with no label lookup
+// or allocation on the decode path.
+var kvEventWireEncodingCounters = func() (counters [len(kvEventWireEncodingEngines)][len(kvEventWireEncodingEncodings)][len(kvEventWireEncodingTypePos)][len(kvEventWireEncodingKeys)]prometheus.Counter) {
+	for engine, engineValue := range kvEventWireEncodingEngines {
+		for encoding, encodingValue := range kvEventWireEncodingEncodings {
+			for typePos, typePosValue := range kvEventWireEncodingTypePos {
+				for keys, keysValue := range kvEventWireEncodingKeys {
+					counters[engine][encoding][typePos][keys] = KVEventWireEncoding.WithLabelValues(
+						engineValue, encodingValue, typePosValue, keysValue)
+				}
+			}
+		}
+	}
+	return counters
+}()
+
+// RecordKVEventWireEncoding counts one decoded event under its wire shape.
+// fieldCount is the number of fields the event carried, including the type
+// tag; it is bucketed into the keys label. Out-of-range label indexes are
+// ignored rather than panicking on the decode path.
+func RecordKVEventWireEncoding(engine KVEventEngine, encoding KVEventEncoding, typePos KVEventTypePos, fieldCount int) {
+	if engine < 0 || int(engine) >= len(kvEventWireEncodingEngines) ||
+		encoding < 0 || int(encoding) >= len(kvEventWireEncodingEncodings) ||
+		typePos < 0 || int(typePos) >= len(kvEventWireEncodingTypePos) {
+		return
+	}
+	keys := 0
+	switch {
+	case fieldCount >= 12:
+		keys = 3
+	case fieldCount >= 6:
+		keys = 2
+	case fieldCount >= 2:
+		keys = 1
+	}
+	kvEventWireEncodingCounters[engine][encoding][typePos][keys].Inc()
 }
 
 var subscriberMetricRefs = struct {
