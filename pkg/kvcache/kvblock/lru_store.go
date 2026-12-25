@@ -248,7 +248,7 @@ func (s *lruStore) evict(keep uint64) {
 	s.drop(n)
 }
 
-// evictState is how one evictBudget call ended. The three states are
+// evictState is how one evictBudgetLocked call ended. The three states are
 // distinct outcomes, not degrees of one outcome: a caller enforcing a
 // byte budget attributes debt left by keepExhausted to the batch it
 // admitted and debt left by clearExhausted to its own work cap.
@@ -266,7 +266,7 @@ const (
 	clearExhausted
 )
 
-// evictBudget drops at most one node whose seq is below keep, scanning
+// evictBudgetLocked drops at most one node whose seq is below keep, scanning
 // from the hand toward the head and wrapping to the tail at the keep
 // run, as evict does. It differs from evict in two ways: it never drops
 // a keep-run node, and it stops after maxClear visited-bit clears
@@ -282,11 +282,12 @@ const (
 // passes the remaining budget on each call; a fixed small per-call
 // budget would not carry that guarantee. The dropped value is not
 // returned: drop runs onEvict, which owns the accounting, and a caller
-// draining the value again would count it twice. onEvict runs with
-// the write lock held, as in evict, and must not call store methods.
-func (s *lruStore) evictBudget(keep uint64, maxClear int) (clears int, state evictState) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// draining the value again would count it twice. The caller holds the
+// write lock, as for insert, evict, and drop, so a budget loop inside
+// Add can call it without re-acquiring the non-reentrant lock and the
+// keep run stays atomic with the insertion. onEvict runs with that
+// lock held, as in evict, and must not call store methods.
+func (s *lruStore) evictBudgetLocked(keep uint64, maxClear int) (clears int, state evictState) {
 	if s.tail == nil || s.tail.seq >= keep {
 		return 0, keepExhausted
 	}

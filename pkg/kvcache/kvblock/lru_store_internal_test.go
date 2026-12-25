@@ -240,7 +240,42 @@ func TestLRUStoreConcurrentReadersAndWriter(t *testing.T) {
 	assert.Equal(t, 64, s.Len())
 }
 
-// evictBudget never drops a keep-run node: an all-keep store reports
+// evictBudgetForTest calls evictBudgetLocked under the write lock, as a
+// budget loop inside Add would.
+func evictBudgetForTest(s *lruStore, keep uint64, maxClear int) (int, evictState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.evictBudgetLocked(keep, maxClear)
+}
+
+// evictBudgetLocked must be callable with the write lock already held,
+// like insert and evict: a self-locking version deadlocks here, and
+// onEvict must observe that same lock held.
+func TestLRUStoreEvictBudgetLockedUnderWriteLock(t *testing.T) {
+	lockHeldInCallback := false
+	var s *lruStore
+	var err error
+	s, err = newLRUStore(3, func(*PodCache) {
+		if s.mu.TryLock() {
+			s.mu.Unlock()
+		} else {
+			lockHeldInCallback = true
+		}
+	})
+	require.NoError(t, err)
+	for k := BlockHash(1); k <= 3; k++ {
+		s.Add(k, &PodCache{}, s.Batch())
+	}
+	s.mu.Lock()
+	clears, state := s.evictBudgetLocked(s.seq, 8)
+	s.mu.Unlock()
+	assert.Equal(t, evicted, state)
+	assert.Zero(t, clears)
+	assert.True(t, lockHeldInCallback, "onEvict runs with the write lock held")
+	assert.Equal(t, []BlockHash{2, 3}, s.Keys())
+}
+
+// evictBudgetLocked never drops a keep-run node: an all-keep store reports
 // keepExhausted, clears no bit, and runs no callback, at any budget.
 // Capacity eviction dropping the keep tail is unchanged.
 func TestLRUStoreEvictBudgetKeepExhausted(t *testing.T) {
@@ -253,7 +288,7 @@ func TestLRUStoreEvictBudgetKeepExhausted(t *testing.T) {
 	}
 	markKeys(s, []BlockHash{1, 2, 3})
 	for _, maxClear := range []int{0, 1, maxSecondChances + 1} {
-		clears, state := s.evictBudget(keep, maxClear)
+		clears, state := evictBudgetForTest(s, keep, maxClear)
 		assert.Equal(t, keepExhausted, state, "maxClear %d", maxClear)
 		assert.Zero(t, clears, "maxClear %d", maxClear)
 	}
@@ -264,7 +299,7 @@ func TestLRUStoreEvictBudgetKeepExhausted(t *testing.T) {
 	}
 	empty, err := newLRUStore(1, nil)
 	require.NoError(t, err)
-	_, state := empty.evictBudget(empty.Batch(), 8)
+	_, state := evictBudgetForTest(empty, empty.Batch(), 8)
 	assert.Equal(t, keepExhausted, state)
 }
 
@@ -280,20 +315,20 @@ func TestLRUStoreEvictBudgetClearExhaustedResumes(t *testing.T) {
 		s.Add(k, &PodCache{}, s.Batch())
 	}
 	markKeys(s, []BlockHash{1})
-	clears, state := s.evictBudget(s.Batch(), 1)
+	clears, state := evictBudgetForTest(s, s.Batch(), 1)
 	assert.Equal(t, clearExhausted, state)
 	assert.Equal(t, 1, clears)
 	assert.Equal(t, []BlockHash{1, 2, 3}, s.Keys(), "nothing dropped")
 	assert.False(t, visited(s, 1), "cleared bit stays cleared")
 	assert.Zero(t, drops)
 
-	clears, state = s.evictBudget(s.Batch(), 1)
+	clears, state = evictBudgetForTest(s, s.Batch(), 1)
 	assert.Equal(t, evicted, state)
 	assert.Zero(t, clears, "resume examines the unvisited key first")
 	assert.Equal(t, []BlockHash{1, 3}, s.Keys())
 	assert.Equal(t, 1, drops, "onEvict runs once for the dropped key")
 
-	clears, state = s.evictBudget(s.Batch(), 0)
+	clears, state = evictBudgetForTest(s, s.Batch(), 0)
 	assert.Equal(t, clearExhausted, state)
 	assert.Zero(t, clears)
 	assert.Equal(t, []BlockHash{1, 3}, s.Keys())
@@ -309,14 +344,14 @@ func TestLRUStoreEvictBudgetSecondChanceBoundary(t *testing.T) {
 	s := fullStore(t, size)
 	all := s.Keys()
 	markKeys(s, all)
-	clears, state := s.evictBudget(s.Batch(), maxSecondChances)
+	clears, state := evictBudgetForTest(s, s.Batch(), maxSecondChances)
 	assert.Equal(t, clearExhausted, state)
 	assert.Equal(t, maxSecondChances, clears)
 	assert.Len(t, s.Keys(), size, "nothing dropped at the bound")
 
 	s = fullStore(t, size)
 	markKeys(s, all)
-	clears, state = s.evictBudget(s.Batch(), maxSecondChances+1)
+	clears, state = evictBudgetForTest(s, s.Batch(), maxSecondChances+1)
 	assert.Equal(t, evicted, state)
 	assert.Equal(t, maxSecondChances, clears)
 	assert.NotContains(t, s.Keys(), all[maxSecondChances])
@@ -331,7 +366,7 @@ func TestLRUStoreEvictBudgetWrapsPastKeepRun(t *testing.T) {
 	markKeys(s, []BlockHash{1, 2, 4})
 	keep := s.Batch()
 	s.Add(5, &PodCache{}, keep) // capacity path clears 1 and 2, evicts 3
-	clears, state := s.evictBudget(keep, 8)
+	clears, state := evictBudgetForTest(s, keep, 8)
 	assert.Equal(t, evicted, state)
 	assert.Equal(t, 1, clears, "key 4 cleared, key 5 skipped, key 1 evicted")
 	assert.Equal(t, []BlockHash{2, 4, 5}, s.Keys())
@@ -348,13 +383,17 @@ func BenchmarkEvictBudgetClearScan(b *testing.B) {
 		s.Add(BlockHash(i+1), &PodCache{}, s.Batch())
 	}
 	keys := s.Keys()
+	keep := s.Batch()
 	b.ReportAllocs()
 	for b.Loop() {
 		b.StopTimer()
 		markKeys(s, keys)
+		s.mu.Lock()
 		s.hand = nil
 		b.StartTimer()
-		if _, state := s.evictBudget(s.Batch(), maxSecondChances); state != clearExhausted {
+		_, state := s.evictBudgetLocked(keep, maxSecondChances)
+		s.mu.Unlock()
+		if state != clearExhausted {
 			b.Fatalf("state %v, want clearExhausted", state)
 		}
 	}
