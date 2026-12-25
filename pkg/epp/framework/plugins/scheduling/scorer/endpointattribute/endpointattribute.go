@@ -40,6 +40,7 @@ const (
 // compile-time type assertion
 var (
 	_ fwksched.Scorer          = &EndpointAttributeScorer{}
+	_ fwksched.IndexedScorer   = &EndpointAttributeScorer{}
 	_ fwkplugin.ConsumerPlugin = &EndpointAttributeScorer{}
 )
 
@@ -235,4 +236,58 @@ func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoi
 		scores[endpoint] = normalized
 	}
 	return scores
+}
+
+// ScoreInto implements fwksched.IndexedScorer with the same normalization as
+// Score, writing one score per input position. One degenerate case differs
+// from Score: in adaptive mode a present NaN value alongside values that are
+// all equal (max == min) scores 0 here and 1.0 from Score, because out uses
+// NaN as the missing-value sentinel and cannot tell the two apart.
+func (s *EndpointAttributeScorer) ScoreInto(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, out []float64) {
+	if s.fixedRange != nil {
+		for i, endpoint := range endpoints {
+			value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+			if !ok {
+				out[i] = 0.0
+				continue
+			}
+			normalized := (float64(value) - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
+			normalized = math.Max(0.0, math.Min(1.0, normalized))
+			if s.lowerIsBetter {
+				normalized = 1.0 - normalized
+			}
+			out[i] = normalized
+		}
+		return
+	}
+	minValue := math.Inf(1)
+	maxValue := math.Inf(-1)
+	for i, endpoint := range endpoints {
+		value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+		if !ok {
+			out[i] = math.NaN()
+			continue
+		}
+		out[i] = float64(value)
+		if out[i] < minValue {
+			minValue = out[i]
+		}
+		if out[i] > maxValue {
+			maxValue = out[i]
+		}
+	}
+	for i := range out {
+		switch {
+		case math.IsNaN(out[i]):
+			out[i] = 0.0
+		case maxValue == minValue:
+			out[i] = 1.0
+		default:
+			normalized := (out[i] - minValue) / (maxValue - minValue)
+			if s.lowerIsBetter {
+				normalized = 1.0 - normalized
+			}
+			out[i] = normalized
+		}
+	}
 }

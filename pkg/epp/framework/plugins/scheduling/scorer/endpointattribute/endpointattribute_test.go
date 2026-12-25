@@ -19,6 +19,7 @@ package endpointattribute
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -333,3 +334,57 @@ func TestEndpointAttributeScorerScoreFixedRange(t *testing.T) {
 		})
 	}
 }
+
+func TestEndpointAttributeScorerScoreInto(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	tests := []struct {
+		name      string
+		algorithm string
+		fixed     bool
+		values    []*float64 // nil means the attribute is missing
+		want      []float64
+	}{
+		{"adaptive_higher", AlgorithmLinearHigherIsBetter, false, []*float64{floatPtr(0), floatPtr(5), floatPtr(10), nil}, []float64{0, 0.5, 1, 0}},
+		{"adaptive_lower_inverts", AlgorithmLinearLowerIsBetter, false, []*float64{floatPtr(0), floatPtr(5), floatPtr(10)}, []float64{1, 0.5, 0}},
+		{"adaptive_all_equal_lower_not_inverted", AlgorithmLinearLowerIsBetter, false, []*float64{floatPtr(3), floatPtr(3), nil}, []float64{1, 1, 0}},
+		{"adaptive_nan_with_equal_values_scores_zero", AlgorithmLinearHigherIsBetter, false, []*float64{floatPtr(nan), floatPtr(3), floatPtr(3)}, []float64{0, 1, 1}},
+		{"adaptive_nan_with_all_inf_scores_zero", AlgorithmLinearHigherIsBetter, false, []*float64{floatPtr(nan), floatPtr(inf), floatPtr(inf)}, []float64{0, 1, 1}},
+		{"adaptive_positive_inf_with_finite", AlgorithmLinearHigherIsBetter, false, []*float64{floatPtr(inf), floatPtr(0), floatPtr(10)}, []float64{nan, 0, 0}},
+		{"adaptive_negative_inf_with_finite", AlgorithmLinearHigherIsBetter, false, []*float64{floatPtr(-inf), floatPtr(0), floatPtr(10)}, []float64{nan, nan, nan}},
+		{"adaptive_all_missing", AlgorithmLinearLowerIsBetter, false, []*float64{nil, nil}, []float64{0, 0}},
+		{"fixed_lower_clamps_and_missing_not_inverted", AlgorithmLinearLowerIsBetter, true, []*float64{floatPtr(-1), floatPtr(0.25), floatPtr(2), nil}, []float64{1, 0.75, 0, 0}},
+		{"fixed_nan_stays_nan", AlgorithmLinearHigherIsBetter, true, []*float64{floatPtr(nan), floatPtr(0.5)}, []float64{nan, 0.5}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			params := parameters{AttributeKey: testAttributeKey, Algorithm: algorithmParameters{Type: test.algorithm}}
+			if test.fixed {
+				params.Algorithm.Normalization.FixedRange = &fixedRangeParameters{Min: 0, Max: 1}
+			}
+			scorer, err := NewEndpointAttributeScorer("test-scorer", params)
+			require.NoError(t, err)
+			endpoints := make([]fwksched.Endpoint, len(test.values))
+			for i, value := range test.values {
+				if value == nil {
+					endpoints[i] = newEndpointWithoutValue()
+				} else {
+					endpoints[i] = newEndpointWithValue(*value)
+				}
+			}
+			out := make([]float64, len(endpoints))
+			for i := range out {
+				out[i] = 9 // stale scratch must be overwritten at every index
+			}
+			scorer.ScoreInto(context.Background(), &fwksched.InferenceRequest{}, endpoints, out)
+			for i, want := range test.want {
+				if math.IsNaN(want) {
+					assert.True(t, math.IsNaN(out[i]), "index %d: got %v, want NaN", i, out[i])
+				} else {
+					assert.Equal(t, want, out[i], "index %d", i)
+				}
+			}
+		})
+	}
+}
+
+func floatPtr(v float64) *float64 { return &v }
