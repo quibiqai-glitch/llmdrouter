@@ -66,6 +66,9 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 
 		stats := idx.Stats()
 		require.Equal(t, 2, stats.ResidentKeys)
+		require.Equal(t, int64(4), stats.ResidentEntries)
+		require.Equal(t, int64(4), stats.ResidentEntrySlots)
+		require.Equal(t, 2, stats.InternedPods)
 		require.Equal(t, 4, int(idx.entries.Load()))
 		require.Equal(t, int64(4), idx.entrySlots.Load())
 		require.Equal(t, 1, stats.EngineMappings)
@@ -119,6 +122,8 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 		require.NoError(t, idx.Clear(ctx, podB.PodIdentifier))
 		stats = idx.Stats()
 		require.Equal(t, 0, stats.ResidentKeys)
+		require.Equal(t, int64(0), stats.ResidentEntries)
+		require.Equal(t, 2, stats.InternedPods)
 		require.Equal(t, 0, int(idx.entries.Load()))
 		require.Equal(t, int64(0), idx.entrySlots.Load())
 		require.Equal(t, 1, stats.EngineMappings)
@@ -148,6 +153,8 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 		stats := idx.Stats()
 		require.Equal(t, float64(1), testutil.ToFloat64(metrics.IndexResidentKeys))
 		require.Equal(t, float64(stats.ResidentBytes), testutil.ToFloat64(metrics.IndexResidentBytes))
+		require.Equal(t, float64(2), testutil.ToFloat64(metrics.IndexResidentEntries))
+		require.Equal(t, float64(2), testutil.ToFloat64(metrics.IndexResidentEntrySlots))
 	})
 }
 

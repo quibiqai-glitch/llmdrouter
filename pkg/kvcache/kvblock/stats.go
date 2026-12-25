@@ -33,6 +33,17 @@ type MemoryIndexStats struct {
 	// TruncatedEntries is the cumulative count of pods dropped by the
 	// per-key pod cap.
 	TruncatedEntries int64
+	// ResidentEntries is the live pod-entry count across resident keys.
+	// ResidentEntries/ResidentKeys is the mean entries per key.
+	ResidentEntries int64
+	// ResidentEntrySlots is the allocated entry-slice capacity across
+	// resident keys; slices grow by doubling and do not shrink on removal,
+	// so slots bound the resident entry heap.
+	ResidentEntrySlots int64
+	// InternedPods is the distinct pod identifiers interned over the
+	// index's lifetime. Interned names are not reclaimed, so this bounds
+	// the live distinct-pod count from above; it is not that count.
+	InternedPods int
 }
 
 // Per-structure residency estimates for the in-memory backend: one lruStore
@@ -49,9 +60,9 @@ const (
 	inMemoryBytesPerEngine = 140
 )
 
-// inMemoryBytesPerSlot is the per-slot cost of a PodCache entry: EntryRef
-// itself, sized from the type so the estimate cannot drift from it.
-var inMemoryBytesPerSlot = int64(unsafe.Sizeof(EntryRef{})) //#nosec G103 -- sizing a resident struct, no pointer arithmetic
+// inMemoryBytesPerSlot is the per-slot cost of a PodCache entry: the packed
+// resident record, sized from the type so the estimate cannot drift from it.
+var inMemoryBytesPerSlot = int64(unsafe.Sizeof(packedEntry{})) //#nosec G103 -- sizing a resident struct, no pointer arithmetic
 
 // The eviction-cause children are resolved once: WithLabelValues runs a label
 // lookup per call, and the capacity path runs it while the store's write lock
@@ -65,10 +76,13 @@ var (
 // Stats returns a snapshot of the index's residency.
 func (m *InMemoryIndex) Stats() MemoryIndexStats {
 	return MemoryIndexStats{
-		ResidentKeys:     m.data.Len(),
-		ResidentBytes:    m.residentBytes(),
-		EngineMappings:   m.engineToRequestKeys.Len(),
-		TruncatedEntries: m.truncated.Load(),
+		ResidentKeys:       m.data.Len(),
+		ResidentBytes:      m.residentBytes(),
+		EngineMappings:     m.engineToRequestKeys.Len(),
+		TruncatedEntries:   m.truncated.Load(),
+		ResidentEntries:    m.entries.Load(),
+		ResidentEntrySlots: m.entrySlots.Load(),
+		InternedPods:       len(m.pods.namesSnapshot()),
 	}
 }
 
@@ -90,6 +104,8 @@ func (m *InMemoryIndex) reportResidency() {
 	}
 	metrics.IndexResidentKeys.Set(float64(m.data.Len()))
 	metrics.IndexResidentBytes.Set(float64(m.residentBytes()))
+	metrics.IndexResidentEntries.Set(float64(m.entries.Load()))
+	metrics.IndexResidentEntrySlots.Set(float64(m.entrySlots.Load()))
 }
 
 // LeaveResidencyGauges stops the index from refreshing the residency gauges.

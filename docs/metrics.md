@@ -1678,7 +1678,8 @@ use the labels shown below.
 
 The memory backend's own series (`llm_d_epp_kv_cache_index_evictions_by_cause_total`,
 `llm_d_epp_kv_cache_index_truncated_entries_total`, `llm_d_epp_kv_cache_index_clear_duration_seconds`,
-`llm_d_epp_kv_cache_index_resident_keys`, and `llm_d_epp_kv_cache_index_resident_bytes`) are emitted
+`llm_d_epp_kv_cache_index_resident_keys`, `llm_d_epp_kv_cache_index_resident_bytes`,
+`llm_d_epp_kv_cache_index_resident_entries`, and `llm_d_epp_kv_cache_index_resident_entry_slots`) are emitted
 by the backend directly and the KV-event pool registers their collectors unconditionally, so they
 report whether or not `enableMetrics` is set; the other index series stay absent until an operator
 opts in.
@@ -1714,6 +1715,8 @@ opts in.
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
 | `llm_d_epp_kv_cache_index_resident_keys` | Gauge | - | Request keys resident in the index; refreshed at the end of each mutating call. |
 | `llm_d_epp_kv_cache_index_resident_bytes` | Gauge | - | Estimated bytes resident in the index's structures; refreshed at the end of each mutating call. |
+| `llm_d_epp_kv_cache_index_resident_entries` | Gauge | - | Pod entries resident in the index across all keys; with resident keys, the mean entries per key. Refreshed at the end of each mutating call. |
+| `llm_d_epp_kv_cache_index_resident_entry_slots` | Gauge | - | Allocated pod-entry slice slots across resident keys; with resident entries, slot occupancy. Refreshed at the end of each mutating call. |
 
 A vLLM release can publish an event type that the router's vLLM adapter does not know. The adapter
 skips such an event and applies the other events in the same message to the index.
