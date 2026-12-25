@@ -92,6 +92,24 @@ func TestSessionClose_EmitsOneUsageAuditRecord(t *testing.T) {
 			want: []string{`"outcome"="evicted"`, `"partial"=true`, `"usageSource"="salvaged"`},
 		},
 		{
+			name: "completed_wins_over_evicted",
+			arrange: func(s *Session) {
+				s.responseComplete = true
+				s.evicted = true
+			},
+			want: []string{`"outcome"="completed"`, `"partial"=false`},
+		},
+		{
+			name:    "disconnect_wins_over_error",
+			arrange: func(s *Session) { s.responseStatusCode = "500" },
+			ctx: func() context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx
+			},
+			want: []string{`"outcome"="client_disconnect"`, `"partial"=true`},
+		},
+		{
 			name:    "not_observed_still_recorded",
 			arrange: func(s *Session) { s.responseProcessingSkipped = true },
 			want:    []string{`"outcome"="not_observed"`, `"usageSource"="missing"`},
@@ -179,5 +197,61 @@ func TestSessionClose_UsageAuditWiringThroughResponseBody(t *testing.T) {
 		assert.Contains(t, records[0], `"usageSource"="salvaged"`)
 		assert.Contains(t, records[0], `"promptTokens"=42`)
 		assert.Contains(t, records[0], `"completionTokens"=7`)
+	})
+
+	t.Run("empty_usage_object_is_missing_not_reported_zero", func(t *testing.T) {
+		t.Parallel()
+		for _, usage := range []string{`{}`, `{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}`, `{"prompt_tokens_details":{}}`, `{"prompt_tokens_details":{"cached_tokens":0}}`} {
+			sess, lines := newWiredSession(t)
+			sess.Response.Headers = map[string]string{}
+			body := `{"id":"cmpl-empty","object":"text_completion","model":"model-a","choices":[{"index":0,"text":"x","finish_reason":"stop"}],"usage":` + usage + `}`
+			sess.OnResponseBodyChunk(context.Background(), []byte(body), true)
+			sess.Close(context.Background())
+			records := auditRecords(*lines)
+			require.Len(t, records, 1, "exactly one audit record per session")
+			assert.Contains(t, records[0], `"usageSource"="missing"`, "usage %s", usage)
+			assert.Contains(t, records[0], `"promptTokens"=0`)
+		}
+	})
+
+	t.Run("zero_prompt_with_completion_is_reported", func(t *testing.T) {
+		t.Parallel()
+		sess, lines := newWiredSession(t)
+		sess.Response.Headers = map[string]string{}
+		body := `{"id":"cmpl-zp","object":"text_completion","model":"model-a","choices":[{"index":0,"text":"x","finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":5,"total_tokens":5}}`
+		sess.OnResponseBodyChunk(context.Background(), []byte(body), true)
+		sess.Close(context.Background())
+		records := auditRecords(*lines)
+		require.Len(t, records, 1)
+		assert.Contains(t, records[0], `"usageSource"="reported"`)
+		assert.Contains(t, records[0], `"completionTokens"=5`)
+	})
+
+	t.Run("cached_tokens_only_is_reported", func(t *testing.T) {
+		t.Parallel()
+		sess, lines := newWiredSession(t)
+		sess.Response.Headers = map[string]string{}
+		body := `{"id":"cmpl-cache","object":"text_completion","model":"model-a","choices":[{"index":0,"text":"x","finish_reason":"stop"}],"usage":{"prompt_tokens_details":{"cached_tokens":9}}}`
+		sess.OnResponseBodyChunk(context.Background(), []byte(body), true)
+		sess.Close(context.Background())
+		records := auditRecords(*lines)
+		require.Len(t, records, 1)
+		assert.Contains(t, records[0], `"usageSource"="reported"`)
+	})
+
+	t.Run("empty_salvaged_usage_is_missing_not_salvaged_zero", func(t *testing.T) {
+		t.Parallel()
+		sess, lines := newWiredSession(t)
+		sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+		stream := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes) +
+			`"}}],"usage":{}}`
+		for i := 0; i < len(stream); i += 65536 {
+			end := min(i+65536, len(stream))
+			sess.handleResponseBody(context.Background(), []byte(stream[i:end]), end == len(stream))
+		}
+		sess.Close(context.Background())
+		records := auditRecords(*lines)
+		require.Len(t, records, 1, "exactly one audit record per session")
+		assert.Contains(t, records[0], `"usageSource"="missing"`)
 	})
 }

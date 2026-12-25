@@ -1523,7 +1523,9 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		s.StreamedEvents += parsedResp.StreamedEvents
 	}
 	if parsedResp != nil && parsedResp.Usage != nil {
-		s.usageReported = true
+		if usageHasCounts(*parsedResp.Usage) {
+			s.usageReported = true
+		}
 		mergeUsage(&s.Usage, *parsedResp.Usage)
 		if parsedResp.DisjointInputTokens != nil {
 			mergeDisjointInput(&s.Usage, &s.disjointInput, *parsedResp.DisjointInputTokens)
@@ -1531,7 +1533,9 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 	// Merge salvaged usage after the parser so a dropped line after a parsed line wins.
 	if s.salvagedUsage != nil {
-		s.usageSalvaged = true
+		if usageHasCounts(*s.salvagedUsage) {
+			s.usageSalvaged = true
+		}
 		mergeUsage(&s.Usage, *s.salvagedUsage)
 		s.salvagedUsage = nil
 	}

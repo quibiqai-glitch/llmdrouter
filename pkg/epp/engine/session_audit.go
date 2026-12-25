@@ -20,6 +20,7 @@ import (
 	"context"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
 
 // usageSource is the provenance of the token counts merged into a session.
@@ -34,6 +35,18 @@ const (
 	usageSourceSalvaged usageSource = "salvaged"
 	usageSourceMissing  usageSource = "missing"
 )
+
+// usageHasCounts reports whether a merged usage block carried any count. An
+// empty usage object ({}) decodes to a non-nil zero Usage; treating it as
+// reported would audit an authoritative-looking zero for a session whose
+// consumption is unknown, closing the reconciliation gap with a false number.
+// It is therefore missing, like a session that merged nothing. A block with
+// any nonzero count, including a cached-token count in prompt-token details,
+// is reported even when another count is zero. Empty details carry no count.
+func usageHasCounts(u fwkrequest.Usage) bool {
+	return u.PromptTokens != 0 || u.CompletionTokens != 0 || u.TotalTokens != 0 ||
+		(u.PromptTokenDetails != nil && u.PromptTokenDetails.CachedTokens != 0)
+}
 
 func (s *Session) usageSource() usageSource {
 	switch {

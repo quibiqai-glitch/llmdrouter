@@ -221,10 +221,11 @@ request ID, model and target model, API surface, fairness ID, outcome
 (`completed`, `evicted`, `not_observed`, `client_disconnect`, `error` or
 `incomplete`), a `partial` flag for sessions that did not complete, the
 merged prompt, completion and total token counts, and `usageSource`:
-`reported` when the parser merged a usage block, `salvaged` when any merged
-usage came from a dropped oversized stream line, and `missing` when no usage
-was merged. No usage is estimated. A cancelled stream that never received a
-usage block therefore records `usageSource=missing` with zero counts; the
+`reported` when the parser merged a usage block carrying a count, `salvaged`
+when any merged usage came from a dropped oversized stream line, and
+`missing` when no usage was merged. An empty usage object (`{}`) carries no
+count and records `missing`, not a reported zero. No usage is estimated.
+A cancelled stream that never received a usage block therefore records `usageSource=missing` with zero counts; the
 record states that usage is absent, it does not recover the tokens.
 
 The record is the per-request source for reconciling consumption, including
