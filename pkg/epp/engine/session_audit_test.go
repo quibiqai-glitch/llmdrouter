@@ -34,7 +34,7 @@ import (
 func auditSession(t *testing.T) (*Session, *[]string) {
 	t.Helper()
 	var lines []string
-	sess := &Session{deps: &SessionDeps{}}
+	sess := &Session{deps: &SessionDeps{}, ctx: context.Background()}
 	sess.logger = funcr.New(func(_, args string) {
 		lines = append(lines, args)
 	}, funcr.Options{Verbosity: 5})
