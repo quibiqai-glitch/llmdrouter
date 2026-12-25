@@ -28,8 +28,6 @@ limitations under the License.
 package datalayer
 
 import (
-	"fmt"
-
 	"github.com/go-logr/logr"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -37,27 +35,36 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-func (s *invocationScope) AllowPut(key fwkplugin.DataKey) bool {
-	if _, ok := s.allowedPut[key]; ok {
-		return true
+// invocationScope is the AttributeScope stamped on a scoped request copy.
+// The generation travels by value on the copy (see
+// fwksched.InferenceRequest), so a copy retained past its invocation fails
+// closed once a ScopeBuffer moves on, the same way a retained
+// ScopedEndpoint copy does, and stamping it allocates nothing. A stale
+// access records no violation: the violations it would land in belong to a
+// later invocation.
+func (s *invocationScope) AllowPut(key fwkplugin.DataKey, generation uint64) bool {
+	allowed, active := s.checkPut(key, generation)
+	if allowed || !active {
+		return allowed
 	}
-	s.reject(metrics.DataScopeAccessWrite, fmt.Errorf(
-		"plugin %q wrote undeclared request attribute %q; add it to Produces()", s.typedName.String(), key))
+	s.reject(metrics.DataScopeAccessWrite, key,
+		"wrote undeclared request attribute %q; add it to Produces()")
 	return false
 }
 
-func (s *invocationScope) AllowGet(key fwkplugin.DataKey) bool {
-	if _, ok := s.allowedGet[key]; ok {
-		return true
+func (s *invocationScope) AllowGet(key fwkplugin.DataKey, generation uint64) bool {
+	allowed, active := s.checkGet(key, generation)
+	if allowed || !active {
+		return allowed
 	}
-	s.reject(metrics.DataScopeAccessRead, fmt.Errorf(
-		"plugin %q read undeclared request attribute %q; add it to Consumes()", s.typedName.String(), key))
+	s.reject(metrics.DataScopeAccessRead, key,
+		"read undeclared request attribute %q; add it to Consumes()")
 	return false
 }
 
-func (s *invocationScope) Declares(key fwkplugin.DataKey) bool {
-	_, ok := s.allowedGet[key]
-	return ok
+func (s *invocationScope) Declares(key fwkplugin.DataKey, generation uint64) bool {
+	allowed, _ := s.checkGet(key, generation)
+	return allowed
 }
 
 // ScopeRequest confines a plugin's request-attribute access for one invocation
@@ -69,7 +76,7 @@ func ScopeRequest(logger logr.Logger, extensionPoint string, plugin fwkplugin.Pl
 		return nil, &Violations{}
 	}
 	scope := newInvocationScope(logger, extensionPoint, plugin)
-	return request.WithAttributeScope(scope), &scope.violations
+	return request.WithAttributeScope(scope, 0), &scope.violations
 }
 
 // ScopeInvocation confines both stores a plugin reaches during one invocation
@@ -80,7 +87,7 @@ func ScopeInvocation(logger logr.Logger, extensionPoint string, plugin fwkplugin
 	scope := newInvocationScope(logger, extensionPoint, plugin)
 	var scopedReq *fwksched.InferenceRequest
 	if request != nil {
-		scopedReq = request.WithAttributeScope(scope)
+		scopedReq = request.WithAttributeScope(scope, 0)
 	}
 	return scopedReq, wrapEndpoints(scope, endpoints), &scope.violations
 }

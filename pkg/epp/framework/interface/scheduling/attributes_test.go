@@ -161,7 +161,7 @@ func TestRequestAttributes_DynamicHonorsScope(t *testing.T) {
 	called := false
 	r.PutAttribute(testKey("k"), &DynamicRequestAttribute{Get: func() any { called = true; return "v" }})
 
-	scoped := r.WithAttributeScope(denyAllScope{})
+	scoped := r.WithAttributeScope(denyAllScope{}, 0)
 	_, ok := scoped.GetAttribute(testKey("k"))
 	assert.False(t, ok)
 	assert.False(t, called, "a read the scope rejects must not invoke the getter")
@@ -169,6 +169,6 @@ func TestRequestAttributes_DynamicHonorsScope(t *testing.T) {
 
 type denyAllScope struct{}
 
-func (denyAllScope) AllowPut(fwkplugin.DataKey) bool { return false }
-func (denyAllScope) AllowGet(fwkplugin.DataKey) bool { return false }
-func (denyAllScope) Declares(fwkplugin.DataKey) bool { return false }
+func (denyAllScope) AllowPut(fwkplugin.DataKey, uint64) bool { return false }
+func (denyAllScope) AllowGet(fwkplugin.DataKey, uint64) bool { return false }
+func (denyAllScope) Declares(fwkplugin.DataKey, uint64) bool { return false }
