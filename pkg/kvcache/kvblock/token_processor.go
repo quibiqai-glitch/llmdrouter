@@ -212,10 +212,23 @@ const (
 	fnv64Prime  = 1099511628211
 )
 
-// hashCBORFNVBlock returns hash(parent, tokens, nil). It feeds the canonical
-// CBOR encoding of [parent, tokens, null] to FNV-64a byte by byte instead of
-// marshaling it.
+// hashCBORFNVBlock returns hash(parent, tokens, nil).
 func hashCBORFNVBlock(parent uint64, tokens []uint32) uint64 {
+	return hashCBORFNVBlockExtras(parent, tokens, nil)
+}
+
+// hashCBORFNVBlockExtras returns hash(parent, tokens, extras). It feeds the
+// canonical CBOR encoding of [parent, tokens, extras] to FNV-64a byte by byte
+// instead of marshaling it, so hashing a block allocates nothing.
+//
+// The extras encoding must stay byte-identical to the canonical marshal of
+// []MMHash: a nil slice is null, an empty non-nil slice is an empty array,
+// and each entry is a one-entry map {"Hash": <hash>} because MMHash has no
+// CBOR tags. Hash strings are fed as raw bytes with a byte-length head,
+// matching the encoder, which does not validate UTF-8. Changing the MMHash
+// fields or tags changes these index keys and requires updating this feeder,
+// the golden values in the tests, and flushing existing indexes together.
+func hashCBORFNVBlockExtras(parent uint64, tokens []uint32, extras []MMHash) uint64 {
 	h := fnvByte(fnv64Offset, 0x83) // array of 3
 	h = fnvCBORHead(h, 0, parent)
 	if tokens == nil {
@@ -226,7 +239,26 @@ func hashCBORFNVBlock(parent uint64, tokens []uint32) uint64 {
 			h = fnvCBORHead(h, 0, uint64(t))
 		}
 	}
-	return fnvByte(h, 0xf6) // null
+	if extras == nil {
+		return fnvByte(h, 0xf6) // null
+	}
+	h = fnvCBORHead(h, 4, uint64(len(extras)))
+	for _, mm := range extras {
+		h = fnvByte(h, 0xa1) // map of 1
+		h = fnvCBORText(h, "Hash")
+		h = fnvCBORText(h, mm.Hash)
+	}
+	return h
+}
+
+// fnvCBORText hashes a CBOR text string: a major-type-3 head carrying the
+// byte length, then the raw bytes.
+func fnvCBORText(h uint64, s string) uint64 {
+	h = fnvCBORHead(h, 3, uint64(len(s)))
+	for i := 0; i < len(s); i++ {
+		h = fnvByte(h, s[i])
+	}
+	return h
 }
 
 func fnvByte(h uint64, b byte) uint64 {
@@ -319,7 +351,7 @@ func (db *chunkedTokenDatabase) prefixHashes(
 		case extras == nil:
 			prefix = hashCBORFNVBlock(prefix, chunk)
 		default:
-			prefix = db.hash(prefix, chunk, extras)
+			prefix = hashCBORFNVBlockExtras(prefix, chunk, extras)
 		}
 		hashes[i] = BlockHash(prefix)
 	}
