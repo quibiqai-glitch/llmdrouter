@@ -11,3 +11,8 @@
 {{ include "llm-d-epp.service" . }}
 {{ include "llm-d-epp.service-monitor" . }}
 {{ include "llm-d-epp.pod-disruption-budget" . }}
+{{- $anyPorts := list (include "llm-d-router.epp.extProcPort" . | int) (.Values.router.epp.grpcHealthPort | default 9003 | int) (include "llm-d-router.epp.metricsPort" . | int) }}
+{{- if eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "false" }}
+{{- $anyPorts = list }}
+{{- end }}
+{{ include "llm-d-router.crossReplica.networkPolicy" (dict "root" . "anySourcePorts" $anyPorts) }}

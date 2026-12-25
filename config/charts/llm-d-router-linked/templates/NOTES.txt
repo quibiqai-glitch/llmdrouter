@@ -1,1 +1,2 @@
 The router serves inference requests on the Service {{ include "llm-d-router.name" . }}, port {{ include "llm-d-router-linked.port" . }}.
+{{ include "llm-d-router.crossReplica.notes" . }}
