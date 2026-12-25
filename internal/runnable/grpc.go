@@ -19,6 +19,7 @@ package runnable
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -43,9 +44,9 @@ func (sd GRPCShutdown) validate() error {
 	case sd.Bound < 0:
 		return fmt.Errorf("grpc shutdown bound must not be negative: %v", sd.Bound)
 	case sd.Bound == 0 && !sd.Unbounded:
-		return fmt.Errorf("grpc shutdown requires a positive bound or Unbounded")
+		return errors.New("grpc shutdown requires a positive bound or Unbounded")
 	case sd.Bound > 0 && sd.Unbounded:
-		return fmt.Errorf("grpc shutdown bound and Unbounded are mutually exclusive")
+		return errors.New("grpc shutdown bound and Unbounded are mutually exclusive")
 	}
 	return nil
 }
