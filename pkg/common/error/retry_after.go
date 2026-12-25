@@ -33,13 +33,22 @@ import (
 //
 // Whole-second hints are identical for every client rejected in the same
 // burst, so honouring clients retry in lockstep and re-create the burst.
-// To decorrelate them, a uniform jitter of up to a quarter of the rounded
-// hint (at least one second of spread) is added. Jitter is only ever
-// added: the emitted value is never below the rounded projection, and
-// never above it by more than the spread.
+// To decorrelate them, a uniform jitter is added: a quarter of the rounded
+// hint, with a one-second floor so small hints still spread (a 1s hint
+// emits 1 or 2) and a maxRetryAfterJitterSeconds ceiling so long hints do
+// not overshoot their reset instant by a proportional amount (a daily
+// budget hint gains at most 30s, not hours). Jitter is only ever added:
+// the emitted value is never below the rounded projection, and never above
+// it by more than the spread.
 func RetryAfterSeconds(hint time.Duration) int64 {
 	return retryAfterSeconds(hint, rand.Float64())
 }
+
+// maxRetryAfterJitterSeconds caps the jitter spread. Beyond a two-minute
+// hint a proportional spread adds delay without decorrelating further:
+// thirty seconds of spread already separates a burst across 31 distinct
+// retry instants.
+const maxRetryAfterJitterSeconds = 30
 
 // retryAfterSeconds is RetryAfterSeconds with the jitter fraction in
 // [0, 1) supplied by the caller, so tests can pin the endpoints.
@@ -48,7 +57,7 @@ func retryAfterSeconds(hint time.Duration, fraction float64) int64 {
 		return 0
 	}
 	base := int64(math.Ceil(hint.Seconds()))
-	spread := max(int64(1), base/4)
+	spread := min(max(int64(1), base/4), int64(maxRetryAfterJitterSeconds))
 	if fraction < 0 {
 		fraction = 0
 	}

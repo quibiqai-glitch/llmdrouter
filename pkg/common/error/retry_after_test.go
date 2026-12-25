@@ -40,6 +40,15 @@ func TestRetryAfterSeconds(t *testing.T) {
 		{name: "large_hint_quarter_spread_no_jitter", hint: 60 * time.Second, fraction: 0, want: 60},
 		{name: "large_hint_quarter_spread_max_jitter", hint: 60 * time.Second, fraction: 0.999, want: 75},
 		{name: "large_hint_mid_jitter", hint: 60 * time.Second, fraction: 0.5, want: 68},
+		{name: "one_second_hint_max_jitter_is_one_second", hint: time.Second, fraction: 0.999, want: 2},
+		{name: "two_second_hint_max_jitter_is_one_second", hint: 2 * time.Second, fraction: 0.999, want: 3},
+		{name: "three_second_hint_max_jitter_is_one_second", hint: 3 * time.Second, fraction: 0.999, want: 4},
+		{name: "four_second_hint_max_jitter_is_one_second", hint: 4 * time.Second, fraction: 0.999, want: 5},
+		{name: "spread_cap_boundary_max_jitter", hint: 120 * time.Second, fraction: 0.999, want: 150},
+		{name: "spread_capped_above_boundary", hint: 121 * time.Second, fraction: 0.999, want: 151},
+		{name: "daily_scale_hint_jitter_capped", hint: 24 * time.Hour, fraction: 0.999, want: 86430},
+		{name: "daily_scale_hint_no_jitter", hint: 24 * time.Hour, fraction: 0, want: 86400},
+		{name: "daily_scale_hint_mid_jitter", hint: 24 * time.Hour, fraction: 0.5, want: 86415},
 		{name: "fraction_at_one_is_clamped", hint: 60 * time.Second, fraction: 1, want: 75},
 		{name: "negative_fraction_is_clamped", hint: 60 * time.Second, fraction: -0.5, want: 60},
 	}
@@ -57,12 +66,12 @@ func TestRetryAfterSeconds(t *testing.T) {
 func TestRetryAfterSecondsNeverBelowProjection(t *testing.T) {
 	t.Parallel()
 
-	for _, hint := range []time.Duration{time.Millisecond, time.Second, 7 * time.Second, 90 * time.Second} {
+	for _, hint := range []time.Duration{time.Millisecond, time.Second, 7 * time.Second, 90 * time.Second, 121 * time.Second, 24 * time.Hour} {
 		base := int64(hint.Round(time.Second) / time.Second)
 		if hint%time.Second != 0 {
 			base = int64(hint/time.Second) + 1
 		}
-		spread := max(int64(1), base/4)
+		spread := min(max(int64(1), base/4), int64(maxRetryAfterJitterSeconds))
 		seen := map[int64]bool{}
 		for range 200 {
 			got := RetryAfterSeconds(hint)

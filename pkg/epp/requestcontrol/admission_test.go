@@ -783,6 +783,22 @@ func TestTranslateFlowControlError(t *testing.T) {
 			wantRetryAfterMax: 2,
 		},
 		{
+			name:              "capacity_rejection_at_hint_cap_stays_at_cap",
+			err:               fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 30 * time.Second}),
+			wantCode:          errcommon.ResourceExhausted,
+			wantReason:        string(errcommon.RequestDroppedReasonSaturated),
+			wantRetryAfterMin: 30,
+			wantRetryAfterMax: 30,
+		},
+		{
+			name:              "capacity_rejection_near_hint_cap_jitter_clamped_to_cap",
+			err:               fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 29 * time.Second}),
+			wantCode:          errcommon.ResourceExhausted,
+			wantReason:        string(errcommon.RequestDroppedReasonSaturated),
+			wantRetryAfterMin: 29,
+			wantRetryAfterMax: 30,
+		},
+		{
 			name:       "per-flow limit rejection returns 429 with its own reason",
 			err:        fmt.Errorf("%w: %w: %w", fctypes.ErrRejected, fctypes.ErrQueueAtCapacity, fctypes.ErrFlowAtCapacity),
 			wantCode:   errcommon.ResourceExhausted,
@@ -897,5 +913,25 @@ func TestTranslateFlowControlError(t *testing.T) {
 					"retry-after header should be omitted")
 			}
 		})
+	}
+}
+
+// TestTranslateFlowControlErrorRetryAfterCap pins the 30s bound on the
+// emitted header over many jitter draws: a hint at the flow-control cap is
+// emitted unjittered, and a hint just below it never jitters past the cap.
+func TestTranslateFlowControlErrorRetryAfterCap(t *testing.T) {
+	t.Parallel()
+
+	for _, hint := range []time.Duration{29 * time.Second, 30 * time.Second} {
+		for range 200 {
+			err := fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: hint})
+			result := translateFlowControlError(err, func() bool { return false })
+			var e errcommon.Error
+			require.ErrorAs(t, result, &e)
+			secs, parseErr := strconv.ParseInt(e.Headers[errcommon.RetryAfterHeaderKey], 10, 64)
+			require.NoError(t, parseErr)
+			assert.GreaterOrEqual(t, secs, int64(hint/time.Second), "retry-after is never below the projection")
+			assert.LessOrEqual(t, secs, int64(30), "retry-after jitter must not breach the 30s emitted-delay cap")
+		}
 	}
 }
