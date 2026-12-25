@@ -5,7 +5,8 @@ scopedPorts (list of ports reachable only from scopedFromLabels pods) and
 scopedFromLabels (required when scopedPorts is non-empty). The caller
 resolves appPortsFromAnySource into the two lists; this template resolves
 enabled and extraIngress from router.epp.crossReplica.p2p.networkPolicy,
-falling back to the legacy router.linked.networkPolicy keys. Renders
+falling back to the legacy router.linked.networkPolicy keys in the linked
+chart only. Renders
 nothing unless cross-replica sync is active with type p2p and the policy
 is enabled. Ingress only: egress is unrestricted, and the dial side relies
 on the peer pod's ingress policy. Peer pods are same-namespace only,
@@ -15,13 +16,19 @@ matching peer discovery.
 {{- $root := .root -}}
 {{- $np := dig "p2p" "networkPolicy" dict ($root.Values.router.epp.crossReplica | default dict) -}}
 {{- if not (kindIs "map" $np) -}}{{- $np = dict -}}{{- end -}}
-{{- $legacy := dig "linked" "networkPolicy" dict $root.Values.router -}}
+{{- $legacy := dict -}}
+{{- if eq (include "llm-d-router.isLinkedChart" $root) "true" -}}
+{{- $legacy = dig "linked" "networkPolicy" dict $root.Values.router -}}
 {{- if not (kindIs "map" $legacy) -}}{{- $legacy = dict -}}{{- end -}}
+{{- end -}}
 {{- $enabled := true -}}
 {{- if hasKey $legacy "enabled" -}}{{- $enabled = $legacy.enabled -}}{{- end -}}
 {{- if hasKey $np "enabled" -}}{{- $enabled = $np.enabled -}}{{- end -}}
+{{- if not (kindIs "bool" $enabled) -}}
+{{- fail "router.epp.crossReplica.p2p.networkPolicy.enabled must be a bool" -}}
+{{- end -}}
 {{- $extraIngress := dig "extraIngress" list $legacy -}}
-{{- with dig "extraIngress" list $np -}}{{- $extraIngress = . -}}{{- end -}}
+{{- if hasKey $np "extraIngress" -}}{{- $extraIngress = $np.extraIngress -}}{{- end -}}
 {{- if not (kindIs "slice" $extraIngress) -}}
 {{- fail "router.epp.crossReplica.p2p.networkPolicy.extraIngress must be a list of ingress rules" -}}
 {{- end -}}
@@ -84,7 +91,10 @@ or "false", empty when unset so the caller applies its chart default.
 */}}
 {{- define "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" -}}
 {{- $np := dig "p2p" "networkPolicy" dict (.Values.router.epp.crossReplica | default dict) -}}
-{{- if hasKey $np "appPortsFromAnySource" -}}
-{{- ternary "true" "false" (eq $np.appPortsFromAnySource true) -}}
+{{- if and (kindIs "map" $np) (hasKey $np "appPortsFromAnySource") -}}
+{{- if not (kindIs "bool" $np.appPortsFromAnySource) -}}
+{{- fail "router.epp.crossReplica.p2p.networkPolicy.appPortsFromAnySource must be a bool" -}}
+{{- end -}}
+{{- ternary "true" "false" $np.appPortsFromAnySource -}}
 {{- end -}}
 {{- end -}}
