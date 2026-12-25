@@ -53,7 +53,12 @@ The cross-replica type, empty when router.epp.crossReplica.enabled is false.
 {{- if eq $type "p2p" }}
 NOTE: Peer-to-peer cross-replica sync listens on unauthenticated plaintext gRPC port {{ include "llm-d-router.crossReplica.p2pPort" . }}.
 {{- $np := dig "p2p" "networkPolicy" dict (.Values.router.epp.crossReplica | default dict) }}
-{{- $legacy := dig "linked" "networkPolicy" dict .Values.router }}
+{{- if not (kindIs "map" $np) }}{{ $np = dict }}{{ end }}
+{{- $legacy := dict }}
+{{- if eq (include "llm-d-router.isLinkedChart" .) "true" }}
+{{- $legacy = dig "linked" "networkPolicy" dict .Values.router }}
+{{- if not (kindIs "map" $legacy) }}{{ $legacy = dict }}{{ end }}
+{{- end }}
 {{- $npEnabled := true }}
 {{- if hasKey $legacy "enabled" }}{{ $npEnabled = $legacy.enabled }}{{ end }}
 {{- if hasKey $np "enabled" }}{{ $npEnabled = $np.enabled }}{{ end }}

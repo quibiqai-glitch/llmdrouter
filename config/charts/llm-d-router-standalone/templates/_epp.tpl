@@ -25,7 +25,7 @@ or one time for each role of a coordinator in the perRole topology.
 {{- end -}}
 {{- $anyPorts = append $anyPorts (include "llm-d-router.epp.metricsPort" . | int) -}}
 {{- $scopedPorts := list (include "llm-d-router.epp.extProcPort" . | int) (.Values.router.epp.grpcHealthPort | default 9003 | int) -}}
-{{- if eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "true" -}}
+{{- if or (not $proxy.enabled) (eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "true") -}}
 {{- $anyPorts = concat $anyPorts $scopedPorts }}{{ $scopedPorts = list -}}
 {{- end -}}
 {{- /* In the perRole topology the proxy is one release-level Deployment, while this context is
