@@ -231,7 +231,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		return r.serverRunner.AsRunnable(ctrl.Log.WithName("ext-proc")).Start(c)
 	}
 	health := func(c context.Context) error {
-		return runnable.NoLeaderElection(runnable.GRPCServer("health", r.healthGRPCServer, r.healthGRPCPort)).Start(c)
+		return runnable.NoLeaderElection(runnable.GRPCServer("health", r.healthGRPCServer, r.healthGRPCPort, runnable.GRPCShutdown{Unbounded: true})).Start(c)
 	}
 	// Without leader election setup() sets isLeader for readiness alone, so it
 	// says nothing about a lease.
@@ -830,9 +830,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 			return ctx.Err()
 		}
 		if r.healthListener != nil {
-			return runnable.NoLeaderElection(runnable.GRPCServerOnListener("health", healthSrv, r.healthListener)).Start(ctx)
+			return runnable.NoLeaderElection(runnable.GRPCServerOnListener("health", healthSrv, r.healthListener, runnable.GRPCShutdown{Unbounded: true})).Start(ctx)
 		}
-		return runnable.NoLeaderElection(runnable.GRPCServer("health", healthSrv, opts.GRPCHealthPort)).Start(ctx)
+		return runnable.NoLeaderElection(runnable.GRPCServer("health", healthSrv, opts.GRPCHealthPort, runnable.GRPCShutdown{Unbounded: true})).Start(ctx)
 	})
 	g.Add("metrics", func(ctx context.Context) error {
 		var endpointsAPI http.Handler

@@ -81,7 +81,7 @@ func NewTestRunnerSetup(ctx context.Context, cfg *rest.Config, opts *runserver.O
 		runner.stopServing()
 		return runner, manager, ds, err
 	}
-	health := runnable.NoLeaderElection(runnable.GRPCServer("health", runner.healthGRPCServer, runner.healthGRPCPort))
+	health := runnable.NoLeaderElection(runnable.GRPCServer("health", runner.healthGRPCServer, runner.healthGRPCPort, runnable.GRPCShutdown{Unbounded: true}))
 	if err := manager.Add(health); err != nil {
 		runner.stopServing()
 		return runner, manager, ds, err

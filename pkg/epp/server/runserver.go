@@ -278,7 +278,7 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		})
 		eg.Go(func() error {
 			defer cancelRun()
-			return runnable.GRPCServerOnListener("ext-proc", srv, lis).Start(egCtx)
+			return runnable.GRPCServerOnListener("ext-proc", srv, lis, runnable.GRPCShutdown{Unbounded: true}).Start(egCtx)
 		})
 		return eg.Wait()
 	}))
