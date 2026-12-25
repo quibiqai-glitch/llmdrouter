@@ -293,21 +293,18 @@ const renderIdleConnTimeout = 4 * time.Second
 // concurrent renders. A per-host idle cap below the burst concurrency
 // closes the excess connections when a burst drains, and the next burst
 // pays a fresh dial (plus a TLS handshake for https) per excess request.
-// The total cap bounds idle file descriptors when endpoint discovery
-// spreads renders over many hosts. It replaces an unlimited total, so
-// it is a deliberate trade-off, not a pure increase: effective idle
-// connections per host are min(128, 1024/hosts) when hosts compete for
-// the pool. That stays at or above the previous 16 per host up to 64
-// hosts (1024/64 = 16) and drops below 16 per host beyond 64 hosts
-// (for example ~10 per host at 100 hosts), where the old unlimited
-// total retained 16 per host. 1024 matches the sidecar proxy default
-// in this repository and bounds worst-case idle sockets at 1024 file
-// descriptors; the 4s idle timeout above bounds how long any of them
-// are retained after a burst drains.
-const (
-	renderMaxIdleConnsPerHost = 128
-	renderMaxIdleConns        = 1024
-)
+// There is deliberately no total cap: a total cap T makes effective
+// idle connections per host min(128, T/hosts), so any finite T drops
+// below the previous 16 per host once hosts exceed T/16 (T=1024:
+// beyond 64 hosts, ~10 per host at 100 hosts) and regresses endpoint-
+// discovery deployments that the old unlimited total served at 16 per
+// host. Leaving the total unlimited matches the other render/proxy
+// transports in this repository (coordinator render step: 100 per
+// host, no total; sidecar proxy: 1024 per host, no total). Idle file
+// descriptors are still bounded in time by the 4s idle timeout above:
+// pooled connections are only ones already dialled for real
+// concurrency, and they expire 4s after a burst drains.
+const renderMaxIdleConnsPerHost = 128
 
 // newRenderTransport returns an http.Transport tuned for the render endpoint:
 // HTTP/2 is disabled (vLLM doesn't support it) and the idle-connection pool
@@ -317,7 +314,7 @@ const (
 // configured for https.
 func newRenderTransport(cfg *vllmConfig) (*http.Transport, error) {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.MaxIdleConns = renderMaxIdleConns
+	t.MaxIdleConns = 0 // no total cap: see renderMaxIdleConnsPerHost
 	t.MaxIdleConnsPerHost = renderMaxIdleConnsPerHost
 	t.IdleConnTimeout = renderIdleConnTimeout
 	// Disable HTTP/2: vLLM doesn't support it. ForceAttemptHTTP2 alone is

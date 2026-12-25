@@ -1076,7 +1076,9 @@ func TestNewRenderTransport_IdleTimeoutBelowVLLMKeepAlive(t *testing.T) {
 	assert.Positive(t, transport.IdleConnTimeout)
 	assert.Less(t, transport.IdleConnTimeout, 5*time.Second)
 	assert.Equal(t, 128, transport.MaxIdleConnsPerHost)
-	assert.Equal(t, 1024, transport.MaxIdleConns)
+	// No total cap: any finite total T regresses deployments with more
+	// than T/16 hosts below the previous 16 idle connections per host.
+	assert.Equal(t, 0, transport.MaxIdleConns)
 }
 
 // burstServer holds every request until burstSize have arrived, so all of
