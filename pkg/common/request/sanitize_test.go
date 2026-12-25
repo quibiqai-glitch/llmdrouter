@@ -389,6 +389,47 @@ func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
 	}))
 }
 
+func TestNestedTransferStatsPrevalence(t *testing.T) {
+	delta := func(before NestedTransferStats) NestedTransferStats {
+		after := NestedTransferStatsSnapshot()
+		return NestedTransferStats{
+			RawGroups:   after.RawGroups - before.RawGroups,
+			RawFastPath: after.RawFastPath - before.RawFastPath,
+			RawDecoded:  after.RawDecoded - before.RawDecoded,
+			MapGroups:   after.MapGroups - before.MapGroups,
+			LeavesFound: after.LeavesFound - before.LeavesFound,
+		}
+	}
+
+	before := NestedTransferStatsSnapshot()
+	require.Nil(t, FindTransferParams(map[string]any{"model": "m"}))
+	require.Equal(t, NestedTransferStats{}, delta(before), "no nested group, no count")
+
+	before = NestedTransferStatsSnapshot()
+	cleanRaw := map[string]any{
+		"sampling_params": json.RawMessage(`{"max_tokens":4,"extra_args":{"k":"v"}}`),
+	}
+	require.Nil(t, FindTransferParams(cleanRaw))
+	require.Equal(t, NestedTransferStats{RawGroups: 1, RawFastPath: 1}, delta(before))
+
+	before = NestedTransferStatsSnapshot()
+	dirtyRaw := map[string]any{
+		"sampling_params": json.RawMessage(`{"extra_args":{"kv_transfer_params":{},"k":"v"}}`),
+	}
+	require.Equal(t, []string{"sampling_params.extra_args.kv_transfer_params"}, StripTransferParams(dirtyRaw))
+	require.Equal(t, NestedTransferStats{RawGroups: 2, RawDecoded: 2, LeavesFound: 1}, delta(before))
+
+	before = NestedTransferStatsSnapshot()
+	dirtyMap := map[string]any{
+		"vllm_xargs": map[string]any{"ec_transfer_params": map[string]any{}, "k": "v"},
+	}
+	require.Equal(t, []string{"vllm_xargs.ec_transfer_params"}, FindTransferParams(dirtyMap))
+	require.Equal(t, NestedTransferStats{MapGroups: 1, LeavesFound: 1}, delta(before))
+
+	stats := NestedTransferStatsSnapshot()
+	require.Equal(t, stats.RawGroups, stats.RawFastPath+stats.RawDecoded)
+}
+
 func TestBodyFieldsSanitizationPolicy(t *testing.T) {
 	require.NoError(t, BodyFieldsSanitizationPolicy("").Validate())
 	require.NoError(t, BodyFieldsSanitizationPolicyStrip.Validate())
