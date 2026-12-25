@@ -154,11 +154,12 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		time.AfterFunc(p.window, func() { p.seal(b) })
 	}
 	b := p.batch
-	if p.config.MaxBatchSize != unlimitedBatchSize && len(b.entries) >= p.config.MaxBatchSize {
+	if p.config.MaxBatchSize != unlimitedBatchSize && b.live >= p.config.MaxBatchSize {
 		p.mu.Unlock()
 		return fmt.Errorf("burst prefix batch full: maxBatchSize %d reached", p.config.MaxBatchSize)
 	}
 	b.entries = append(b.entries, e)
+	b.live++
 	p.mu.Unlock()
 
 	select {
@@ -168,9 +169,12 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		}
 	case <-ctx.Done():
 		p.mu.Lock()
-		// Once sealed, assign owns the entries outside the lock.
-		if !b.closed {
-			b.entries = slices.DeleteFunc(b.entries, func(candidate *entry) bool { return candidate == e })
+		// Mark rather than delete: O(1) under the lock every enqueue and
+		// seal needs, and a mark landing after seal but before seal prunes
+		// still excludes the entry from assign. A mark landing during
+		// assign itself is too late to exclude, as before.
+		if !e.cancelled.Swap(true) && !b.closed {
+			b.live--
 		}
 		p.mu.Unlock()
 		return ctx.Err()
@@ -217,6 +221,8 @@ func (p *dataProducer) seal(b *batch) {
 	entries := b.entries
 	p.mu.Unlock()
 
+	// Prune cancelled entries outside the lock, preserving live order.
+	entries = slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
 	assign(entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, p.config.BalanceBy == balanceByTokens)
 	close(b.sealed)
 }

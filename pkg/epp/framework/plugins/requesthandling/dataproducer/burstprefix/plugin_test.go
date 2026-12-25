@@ -34,6 +34,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
 
 func tokenizedRequest(tokens []uint32) *fwksched.InferenceRequest {
@@ -428,4 +429,41 @@ func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
 			assert.NotEmpty(t, p.assignedReplica(t, raw2))
 		})
 	})
+}
+
+// A cancelled entry must not create affinity for its sole live peer: after
+// pruning, the survivor is a singleton and gets no assignment.
+func TestSeal_PrunesCancelledEntries(t *testing.T) {
+	p, err := newDataProducer(context.Background(), "burst", defaultConfig)
+	require.NoError(t, err)
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	entries := group(2, []prefixhash.BlockHash{1, 2, 3}, replicas)
+	entries[1].cancelled.Store(true)
+	b := &batch{entries: entries, live: 1, sealed: make(chan struct{})}
+	p.batch = b
+	p.seal(b)
+	assert.Nil(t, entries[0].assigned, "sole live peer of a cancelled entry must not gain affinity")
+	assert.Nil(t, entries[1].assigned)
+}
+
+// BenchmarkSealPruneCancelled measures marking half of a full batch
+// cancelled and pruning at seal, the replacement for one O(n) slice
+// deletion under the batch lock per cancellation.
+func BenchmarkSealPruneCancelled(b *testing.B) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		entries := group(1000, []prefixhash.BlockHash{1, 2, 3}, replicas)
+		for i, e := range entries {
+			if i%2 == 0 {
+				e.cancelled.Store(true)
+			}
+		}
+		p := &dataProducer{config: defaultConfig}
+		batch := &batch{entries: entries, live: 500, sealed: make(chan struct{})}
+		p.batch = batch
+		b.StartTimer()
+		p.seal(batch)
+	}
 }
