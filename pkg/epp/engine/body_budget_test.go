@@ -145,3 +145,66 @@ func TestRequestBodyReservation(t *testing.T) {
 	noopRelease()
 	assert.Zero(t, budget.UsedBytes())
 }
+
+func TestRequestBodyReservationConcurrentRetainRelease(t *testing.T) {
+	t.Parallel()
+
+	budget := NewRequestBodyBudget(128)
+	require.True(t, budget.TryReserve(64))
+	res := budget.NewReservation(64)
+
+	const holders = 32
+	releases := make([]func(), holders)
+	for i := range releases {
+		releases[i] = res.Retain()
+	}
+	res.Release()
+	assert.EqualValues(t, 64, budget.UsedBytes())
+
+	done := make(chan struct{}, holders)
+	for _, release := range releases {
+		go func() {
+			// Each release is idempotent, including under concurrent calls.
+			release()
+			release()
+			done <- struct{}{}
+		}()
+	}
+	for range holders {
+		<-done
+	}
+	assert.Zero(t, budget.UsedBytes())
+
+	// Retaining after zero stays a no-op and does not resurrect the charge.
+	for range holders {
+		res.Retain()()
+	}
+	assert.Zero(t, budget.UsedBytes())
+}
+
+var benchRelease func()
+
+// BenchmarkRequestBodyReservationRetainRelease measures one Retain plus its
+// idempotent release against a live reservation.
+func BenchmarkRequestBodyReservationRetainRelease(b *testing.B) {
+	res := NewRequestBodyBudget(1 << 30).NewReservation(1)
+	b.ReportAllocs()
+	for b.Loop() {
+		release := res.Retain()
+		benchRelease = release
+		release()
+	}
+}
+
+// BenchmarkRequestBodyReservationRetainAfterZero measures Retain on a
+// reservation whose count has already reached zero.
+func BenchmarkRequestBodyReservationRetainAfterZero(b *testing.B) {
+	res := NewRequestBodyBudget(1 << 30).NewReservation(1)
+	res.Release()
+	b.ReportAllocs()
+	for b.Loop() {
+		release := res.Retain()
+		benchRelease = release
+		release()
+	}
+}

@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -99,16 +98,32 @@ func (b *RequestBodyBudget) NewReservation(bytes int64) *RequestBodyReservation 
 	return r
 }
 
+func noopRelease() {}
+
+// retainedBody is the per-Retain ownership handle. Its released flag makes
+// the returned release function idempotent without sync.OnceFunc, whose
+// closure and once state cost an extra allocation per Retain.
+type retainedBody struct {
+	reservation *RequestBodyReservation
+	released    atomic.Bool
+}
+
+func (h *retainedBody) release() {
+	if h.released.CompareAndSwap(false, true) {
+		h.reservation.Release()
+	}
+}
+
 // Retain increments the reservation count and returns an idempotent release function.
 // Calling Retain after the reservation has reached zero returns a no-op function.
 func (r *RequestBodyReservation) Retain() func() {
 	for {
 		refs := r.refs.Load()
 		if refs <= 0 {
-			return func() {}
+			return noopRelease
 		}
 		if r.refs.CompareAndSwap(refs, refs+1) {
-			return sync.OnceFunc(r.Release)
+			return (&retainedBody{reservation: r}).release
 		}
 	}
 }
