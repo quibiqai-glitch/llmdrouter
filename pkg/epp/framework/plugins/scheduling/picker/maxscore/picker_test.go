@@ -23,6 +23,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -496,7 +497,7 @@ func TestPickTopTiersRejectsNaN(t *testing.T) {
 		{Endpoint: endpoint, Score: 1},
 		{Endpoint: endpoint, Score: 2},
 	}
-	if _, ok := NewMaxScorePicker(1).pickTopTiers(scored, 0); ok {
+	if _, outcome := NewMaxScorePicker(1).pickTopTiers(scored, 0); outcome.path == pickPathArgmax {
 		t.Fatal("pickTopTiers accepted a NaN score; NaN has no order and must take the sort path")
 	}
 }
@@ -509,7 +510,7 @@ func TestPickTopTiersRejectsOversizedTier(t *testing.T) {
 		}, nil, nil)
 		scored[i] = &fwksched.ScoredEndpoint{Endpoint: endpoint, Score: 50}
 	}
-	if _, ok := NewMaxScorePicker(1).pickTopTiers(scored, 0); ok {
+	if _, outcome := NewMaxScorePicker(1).pickTopTiers(scored, 0); outcome.path == pickPathArgmax {
 		t.Fatal("pickTopTiers collected a tier larger than maxCollectedTier; it must take the sort path")
 	}
 	// The sort path still returns the rotated head of the tier.
@@ -519,6 +520,52 @@ func TestPickTopTiersRejectsOversizedTier(t *testing.T) {
 		if want := referencePick(scored, 1, counter)[0]; got != want {
 			t.Fatalf("counter=%d: got %s, want %s", counter, got, want)
 		}
+	}
+}
+
+func TestPickTopTiersRejectsOversizedSecondTier(t *testing.T) {
+	// A single-endpoint top tier is selected first, so selection reaches
+	// the oversized equal-score tier below it before the cutoff is met.
+	scored := make([]*fwksched.ScoredEndpoint, 0, maxCollectedTier+2)
+	top := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: k8stypes.NamespacedName{Namespace: "default", Name: "pod-top"},
+	}, nil, nil)
+	scored = append(scored, &fwksched.ScoredEndpoint{Endpoint: top, Score: 100})
+	for i := range maxCollectedTier + 1 {
+		endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID: k8stypes.NamespacedName{Namespace: "default", Name: fmt.Sprintf("pod-%02d", i)},
+		}, nil, nil)
+		scored = append(scored, &fwksched.ScoredEndpoint{Endpoint: endpoint, Score: 50})
+	}
+	if _, outcome := NewMaxScorePicker(2).pickTopTiers(scored, 0); outcome.path != pickPathSortOversizedLaterTier {
+		t.Fatal("pickTopTiers collected a second tier larger than maxCollectedTier; it must take the sort path")
+	}
+	// The sort path still returns the top endpoint and the rotated head
+	// of the oversized tier.
+	picker := NewMaxScorePicker(2)
+	for counter := range 3 {
+		result := picker.Pick(context.Background(), slices.Clone(scored))
+		got := make([]string, len(result.TargetEndpoints))
+		for i, ep := range result.TargetEndpoints {
+			got[i] = ep.GetMetadata().ID.String()
+		}
+		if want := referencePick(scored, 2, counter); !slices.Equal(got, want) {
+			t.Fatalf("counter=%d: got %v, want %v", counter, got, want)
+		}
+	}
+	// A second tier of exactly maxCollectedTier is collected, rotated by
+	// the counter, rather than rejected.
+	exact := scored[:maxCollectedTier+1]
+	selected, outcome := NewMaxScorePicker(2).pickTopTiers(exact, 1)
+	if outcome.path != pickPathArgmax {
+		t.Fatal("pickTopTiers rejected a second tier of exactly maxCollectedTier")
+	}
+	got := make([]string, len(selected))
+	for i, ep := range selected {
+		got[i] = ep.GetMetadata().ID.String()
+	}
+	if want := []string{"default/pod-top", "default/pod-01"}; !slices.Equal(got, want) {
+		t.Fatalf("exact second tier: got %v, want %v", got, want)
 	}
 }
 
@@ -551,5 +598,172 @@ func BenchmarkMaxScorePicker_PickSizes(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func scoredWithScores(scores ...float64) []*fwksched.ScoredEndpoint {
+	scored := make([]*fwksched.ScoredEndpoint, len(scores))
+	for i, score := range scores {
+		endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID: k8stypes.NamespacedName{Namespace: "default", Name: fmt.Sprintf("pod-%d", i)},
+		}, nil, nil)
+		scored[i] = &fwksched.ScoredEndpoint{Endpoint: endpoint, Score: score}
+	}
+	return scored
+}
+
+func distinctScores(n int) []float64 {
+	scores := make([]float64, n)
+	for i := range scores {
+		scores[i] = float64(n - i)
+	}
+	return scores
+}
+
+func tiedScores(n int, score float64) []float64 {
+	scores := make([]float64, n)
+	for i := range scores {
+		scores[i] = score
+	}
+	return scores
+}
+
+// pathCounts flattens the six path counters in declaration order.
+func pathCounts(stats PickerStats) [6]uint64 {
+	return [6]uint64{stats.Argmax, stats.SortReturnAll, stats.SortMaxNumOfEndpoints,
+		stats.SortNaN, stats.SortOversizedFirstTier, stats.SortOversizedLaterTier}
+}
+
+func TestPickerStatsPaths(t *testing.T) {
+	laterOversized := append([]float64{100}, tiedScores(maxCollectedTier+1, 50)...)
+	tests := []struct {
+		name        string
+		maxNum      int
+		scores      []float64
+		wantPaths   [6]uint64
+		wantPoolIdx int
+		wantArgmax  bool
+		wantTopTier func(PickerStats) uint64
+	}{
+		{"argmax", 1, distinctScores(10), [6]uint64{1}, 3, true,
+			func(s PickerStats) uint64 { return s.TopTierOne }},
+		{"return_all", 3, distinctScores(3), [6]uint64{0, 1}, 2, false,
+			func(s PickerStats) uint64 { return s.TopTierUnknown }},
+		{"maxnum_over_bound", 9, distinctScores(20), [6]uint64{0, 0, 1}, 4, false,
+			func(s PickerStats) uint64 { return s.TopTierUnknown }},
+		{"nan", 1, []float64{math.NaN(), 1, 2}, [6]uint64{0, 0, 0, 1}, 2, false,
+			func(s PickerStats) uint64 { return s.TopTierUnknown }},
+		{"oversized_first_tier", 1, tiedScores(maxCollectedTier+1, 50), [6]uint64{0, 0, 0, 0, 1}, 6, false,
+			func(s PickerStats) uint64 { return s.TopTierOver64 }},
+		{"oversized_later_tier", 2, laterOversized, [6]uint64{0, 0, 0, 0, 0, 1}, 6, false,
+			func(s PickerStats) uint64 { return s.TopTierOne }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			picker := NewMaxScorePicker(tc.maxNum)
+			picker.Pick(context.Background(), scoredWithScores(tc.scores...))
+			stats := picker.Stats()
+			if got := pathCounts(stats); got != tc.wantPaths {
+				t.Errorf("path counters = %v, want exactly %v", got, tc.wantPaths)
+			}
+			pool := stats.PoolSizeSort
+			if tc.wantArgmax {
+				pool = stats.PoolSizeArgmax
+			}
+			var poolTotal uint64
+			for _, count := range pool {
+				poolTotal += count
+			}
+			if poolTotal != 1 || pool[tc.wantPoolIdx] != 1 {
+				t.Errorf("pool buckets = %v, want one pick in bucket %d", pool, tc.wantPoolIdx)
+			}
+			other := stats.PoolSizeArgmax
+			if tc.wantArgmax {
+				other = stats.PoolSizeSort
+			}
+			for i, count := range other {
+				if count != 0 {
+					t.Errorf("opposite pool bucket %d = %d, want 0", i, count)
+				}
+			}
+			if got := tc.wantTopTier(stats); got != 1 {
+				t.Errorf("top-tier bucket = %d, want 1 (stats %+v)", got, stats)
+			}
+			topTotal := stats.TopTierOne + stats.TopTier2To8 + stats.TopTier9To64 +
+				stats.TopTierOver64 + stats.TopTierUnknown
+			if topTotal != 1 {
+				t.Errorf("top-tier total = %d, want exactly 1", topTotal)
+			}
+		})
+	}
+}
+
+func TestPickerStatsPoolSizeBuckets(t *testing.T) {
+	picker := NewMaxScorePicker(1)
+	// Bucket boundaries at 0/1/2, 8/9, 64/65, and 512/513. Pools of 0 and
+	// 1 return every candidate and sort; the rest have distinct scores and
+	// take tier selection.
+	for _, size := range []int{0, 1, 2, 8, 9, 64, 65, 512, 513} {
+		picker.Pick(context.Background(), scoredWithScores(distinctScores(size)...))
+	}
+	stats := picker.Stats()
+	wantArgmax := [10]uint64{2: 2, 3: 1, 5: 1, 6: 1, 8: 1, 9: 1}
+	wantSort := [10]uint64{0: 1, 1: 1}
+	if stats.PoolSizeArgmax != wantArgmax {
+		t.Errorf("PoolSizeArgmax = %v, want %v", stats.PoolSizeArgmax, wantArgmax)
+	}
+	if stats.PoolSizeSort != wantSort {
+		t.Errorf("PoolSizeSort = %v, want %v", stats.PoolSizeSort, wantSort)
+	}
+	if stats.Argmax != 7 || stats.SortReturnAll != 2 {
+		t.Errorf("paths argmax=%d returnAll=%d, want 7 and 2", stats.Argmax, stats.SortReturnAll)
+	}
+}
+
+func TestPickerStatsTopTierAndTieAtCutoff(t *testing.T) {
+	picker := NewMaxScorePicker(2)
+	// Top tier of 1 fills one slot; the 3-way tie straddles the cutoff.
+	picker.Pick(context.Background(), scoredWithScores(90, 30, 30, 30, 10))
+	// A 2-way top tier fills both slots exactly: rotation cannot change
+	// who is picked, so no tie at the cutoff.
+	picker.Pick(context.Background(), scoredWithScores(50, 50, 10, 0))
+	stats := picker.Stats()
+	if stats.TopTierOne != 1 || stats.TopTier2To8 != 1 {
+		t.Errorf("top tiers one=%d 2to8=%d, want 1 and 1", stats.TopTierOne, stats.TopTier2To8)
+	}
+	if stats.TieAtCutoff != 1 {
+		t.Errorf("TieAtCutoff = %d, want 1", stats.TieAtCutoff)
+	}
+	// Counters belong to the picker instance.
+	if got := NewMaxScorePicker(2).Stats(); got != (PickerStats{}) {
+		t.Errorf("fresh picker stats = %+v, want zero", got)
+	}
+}
+
+func TestPickerStatsConcurrentPicks(t *testing.T) {
+	picker := NewMaxScorePicker(1)
+	const goroutines, picksEach = 8, 50
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range picksEach {
+				picker.Pick(context.Background(), scoredWithScores(tiedScores(8, 50)...))
+			}
+		}()
+	}
+	wg.Wait()
+	stats := picker.Stats()
+	if stats.Argmax != goroutines*picksEach {
+		t.Errorf("Argmax = %d, want %d", stats.Argmax, goroutines*picksEach)
+	}
+	if stats.PoolSizeArgmax[2] != goroutines*picksEach || stats.TopTier2To8 != goroutines*picksEach {
+		t.Errorf("pool/top-tier = %d/%d, want %d each",
+			stats.PoolSizeArgmax[2], stats.TopTier2To8, goroutines*picksEach)
+	}
+	if stats.TieAtCutoff != goroutines*picksEach {
+		t.Errorf("TieAtCutoff = %d, want %d (8-way tie, 1 slot)",
+			stats.TieAtCutoff, goroutines*picksEach)
 	}
 }

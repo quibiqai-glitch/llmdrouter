@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -91,6 +92,170 @@ type MaxScorePicker struct {
 
 	mu       sync.Mutex
 	counters map[uint64]int // round-robin position per candidate pool
+
+	stats pickStats
+}
+
+// PickerStats is a snapshot of how picks through one MaxScorePicker were
+// served. The counters are fixed-size and label-free: they record which
+// selection path each pick took, the candidate pool size, and the size of
+// the highest-scoring tier where selection already knows it, so the share
+// of picks that are large, tied, or fall back to sorting can be measured
+// without per-pool or per-endpoint state. Counters only increase; a new
+// picker starts at zero.
+type PickerStats struct {
+	// Picks served by tier-by-tier selection.
+	Argmax uint64
+	// Picks served by sorting because every candidate is returned.
+	SortReturnAll uint64
+	// Picks served by sorting because maxNumOfEndpoints exceeds the
+	// tier-selection bound.
+	SortMaxNumOfEndpoints uint64
+	// Picks served by sorting because a score was NaN.
+	SortNaN uint64
+	// Picks served by sorting because the highest-scoring tier exceeded
+	// the collected-tier bound.
+	SortOversizedFirstTier uint64
+	// Picks served by sorting because a later tier exceeded the
+	// collected-tier bound.
+	SortOversizedLaterTier uint64
+
+	// Candidate pool sizes for tier-selected and sorted picks, in buckets
+	// 0, 1, 2-8, 9-16, 17-32, 33-64, 65-128, 129-256, 257-512, >512.
+	PoolSizeArgmax [10]uint64
+	PoolSizeSort   [10]uint64
+
+	// Size of the highest-scoring tier: exactly 1, 2-8, 9-64, or over the
+	// collected-tier bound. TopTierUnknown counts sorted picks where tier
+	// selection did not establish the size; it is reported rather than
+	// estimated so tie shares keep an honest denominator.
+	TopTierOne     uint64
+	TopTier2To8    uint64
+	TopTier9To64   uint64
+	TopTierOver64  uint64
+	TopTierUnknown uint64
+
+	// Tier-selected picks where the last selected tier was larger than the
+	// remaining slots, so rotation decided which tied endpoints were picked.
+	TieAtCutoff uint64
+}
+
+// Stats returns a snapshot of this picker's counters. Individual counters
+// are read atomically; under concurrent picks the snapshot is a close
+// approximation rather than a single instant.
+func (p *MaxScorePicker) Stats() PickerStats {
+	var out PickerStats
+	out.Argmax = p.stats.paths[pickPathArgmax].Load()
+	out.SortReturnAll = p.stats.paths[pickPathSortReturnAll].Load()
+	out.SortMaxNumOfEndpoints = p.stats.paths[pickPathSortMaxNum].Load()
+	out.SortNaN = p.stats.paths[pickPathSortNaN].Load()
+	out.SortOversizedFirstTier = p.stats.paths[pickPathSortOversizedFirstTier].Load()
+	out.SortOversizedLaterTier = p.stats.paths[pickPathSortOversizedLaterTier].Load()
+	for i := range out.PoolSizeArgmax {
+		out.PoolSizeArgmax[i] = p.stats.pool[0][i].Load()
+		out.PoolSizeSort[i] = p.stats.pool[1][i].Load()
+	}
+	out.TopTierOne = p.stats.topTier[topTierOne].Load()
+	out.TopTier2To8 = p.stats.topTier[topTier2To8].Load()
+	out.TopTier9To64 = p.stats.topTier[topTier9To64].Load()
+	out.TopTierOver64 = p.stats.topTier[topTierOver64].Load()
+	out.TopTierUnknown = p.stats.topTier[topTierUnknown].Load()
+	out.TieAtCutoff = p.stats.tieAtCutoff.Load()
+	return out
+}
+
+// pickPath identifies how one pick was served; exactly one is recorded
+// per Pick call.
+type pickPath int
+
+const (
+	pickPathArgmax pickPath = iota
+	pickPathSortReturnAll
+	pickPathSortMaxNum
+	pickPathSortNaN
+	pickPathSortOversizedFirstTier
+	pickPathSortOversizedLaterTier
+	pickPathCount
+)
+
+// Top-tier size buckets recorded in pickStats.topTier.
+const (
+	topTierOne = iota
+	topTier2To8
+	topTier9To64
+	topTierOver64
+	topTierUnknown
+	topTierBucketCount
+)
+
+// pickOutcome describes how pickTopTiers served, or declined, one pick.
+// topTierSize is the size of the highest-scoring tier where selection
+// established it, maxCollectedTier+1 when that tier exceeded the bound,
+// and 0 when it is unknown.
+type pickOutcome struct {
+	path        pickPath
+	topTierSize int
+	tieAtCutoff bool
+}
+
+// pickStats holds the atomic counters behind PickerStats. Recording takes
+// no lock and allocates nothing.
+type pickStats struct {
+	paths       [pickPathCount]atomic.Uint64
+	pool        [2][10]atomic.Uint64 // tier-selected, then sorted
+	topTier     [topTierBucketCount]atomic.Uint64
+	tieAtCutoff atomic.Uint64
+}
+
+func (s *pickStats) record(outcome pickOutcome, poolSize int) {
+	s.paths[outcome.path].Add(1)
+	side := 1
+	if outcome.path == pickPathArgmax {
+		side = 0
+	}
+	s.pool[side][poolSizeBucket(poolSize)].Add(1)
+	s.topTier[topTierBucket(outcome.topTierSize)].Add(1)
+	if outcome.tieAtCutoff {
+		s.tieAtCutoff.Add(1)
+	}
+}
+
+func poolSizeBucket(size int) int {
+	switch {
+	case size <= 1:
+		return size
+	case size <= 8:
+		return 2
+	case size <= 16:
+		return 3
+	case size <= 32:
+		return 4
+	case size <= 64:
+		return 5
+	case size <= 128:
+		return 6
+	case size <= 256:
+		return 7
+	case size <= 512:
+		return 8
+	default:
+		return 9
+	}
+}
+
+func topTierBucket(size int) int {
+	switch {
+	case size == 1:
+		return topTierOne
+	case size >= 2 && size <= 8:
+		return topTier2To8
+	case size > 8 && size <= maxCollectedTier:
+		return topTier9To64
+	case size > maxCollectedTier:
+		return topTierOver64
+	default:
+		return topTierUnknown
+	}
 }
 
 // WithName sets the picker's name
@@ -117,7 +282,9 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 	// traffic is distributed evenly without distortion from lower-scoring endpoints.
 	counter := p.nextCounter(picker.PoolKey(scoredEndpoints))
 
-	if targetEndpoints, ok := p.pickTopTiers(scoredEndpoints, counter); ok {
+	targetEndpoints, outcome := p.pickTopTiers(scoredEndpoints, counter)
+	p.stats.record(outcome, len(scoredEndpoints))
+	if outcome.path == pickPathArgmax {
 		return &fwksched.ProfileRunResult{TargetEndpoints: targetEndpoints}
 	}
 
@@ -147,7 +314,7 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 		scoredEndpoints = scoredEndpoints[:p.maxNumOfEndpoints]
 	}
 
-	targetEndpoints := make([]fwksched.Endpoint, len(scoredEndpoints))
+	targetEndpoints = make([]fwksched.Endpoint, len(scoredEndpoints))
 	for i, scoredEndpoint := range scoredEndpoints {
 		targetEndpoints[i] = scoredEndpoint
 	}
@@ -163,26 +330,31 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 // each tier that starts before the cutoff, and truncating, without sorting
 // candidates below the cutoff or reordering scoredEndpoints.
 //
-// It reports false when sorting is the cheaper or safer route: when every
-// candidate is returned, when maxNumOfEndpoints exceeds maxArgmaxEndpoints,
-// when a selected tier exceeds maxCollectedTier, or when a score is NaN,
-// which has no order against other scores.
-func (p *MaxScorePicker) pickTopTiers(scoredEndpoints []*fwksched.ScoredEndpoint, counter int) ([]fwksched.Endpoint, bool) {
-	if p.maxNumOfEndpoints >= len(scoredEndpoints) || p.maxNumOfEndpoints > maxArgmaxEndpoints {
-		return nil, false
+// The outcome reports the tier-selected path on success. Otherwise it
+// reports why sorting is the cheaper or safer route: every candidate is
+// returned, maxNumOfEndpoints exceeds maxArgmaxEndpoints, a selected tier
+// exceeds maxCollectedTier, or a score is NaN, which has no order against
+// other scores.
+func (p *MaxScorePicker) pickTopTiers(scoredEndpoints []*fwksched.ScoredEndpoint, counter int) ([]fwksched.Endpoint, pickOutcome) {
+	if p.maxNumOfEndpoints >= len(scoredEndpoints) {
+		return nil, pickOutcome{path: pickPathSortReturnAll}
+	}
+	if p.maxNumOfEndpoints > maxArgmaxEndpoints {
+		return nil, pickOutcome{path: pickPathSortMaxNum}
 	}
 
 	selected := make([]fwksched.Endpoint, 0, p.maxNumOfEndpoints)
 	var tierBuffer [maxCollectedTier]*fwksched.ScoredEndpoint
 	tier := tierBuffer[:0]
 	var ceiling float64 // tiers after the first score strictly below the previous tier
+	outcome := pickOutcome{path: pickPathArgmax}
 	for len(selected) < p.maxNumOfEndpoints {
 		tier = tier[:0]
 		var tierScore float64
 		for _, candidate := range scoredEndpoints {
 			score := candidate.Score
 			if math.IsNaN(score) {
-				return nil, false
+				return nil, pickOutcome{path: pickPathSortNaN}
 			}
 			if len(selected) > 0 && score >= ceiling {
 				continue
@@ -193,13 +365,22 @@ func (p *MaxScorePicker) pickTopTiers(scoredEndpoints []*fwksched.ScoredEndpoint
 				tier = append(tier[:0], candidate)
 			case score == tierScore:
 				if len(tier) == maxCollectedTier {
-					return nil, false
+					if len(selected) == 0 {
+						return nil, pickOutcome{path: pickPathSortOversizedFirstTier, topTierSize: maxCollectedTier + 1}
+					}
+					return nil, pickOutcome{path: pickPathSortOversizedLaterTier, topTierSize: outcome.topTierSize}
 				}
 				tier = append(tier, candidate)
 			}
 		}
 		if len(tier) == 0 {
 			break
+		}
+		if len(selected) == 0 {
+			outcome.topTierSize = len(tier)
+		}
+		if len(tier) > p.maxNumOfEndpoints-len(selected) {
+			outcome.tieAtCutoff = true
 		}
 		if len(tier) > 1 {
 			slices.SortFunc(tier, func(i, j *fwksched.ScoredEndpoint) int {
@@ -218,7 +399,7 @@ func (p *MaxScorePicker) pickTopTiers(scoredEndpoints []*fwksched.ScoredEndpoint
 		}
 		ceiling = tierScore
 	}
-	return selected, true
+	return selected, outcome
 }
 
 // nextCounter returns the next round-robin position for the candidate pool poolKey.
