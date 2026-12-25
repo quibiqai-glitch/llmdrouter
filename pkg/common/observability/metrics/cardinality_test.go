@@ -17,11 +17,13 @@ limitations under the License.
 package metrics
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/common/request"
@@ -284,4 +286,34 @@ func resetFairnessPins(t *testing.T) {
 		fairnessPinsMu.Unlock()
 		SetFairnessIDLabelLimit(DefaultFairnessIDLabelLimit)
 	})
+}
+
+func TestNestedTransferCollectors(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	for _, c := range NestedTransferCollectors("llm_d_test") {
+		require.NoError(t, reg.Register(c))
+	}
+	gather := func() map[string]float64 {
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		out := map[string]float64{}
+		for _, f := range families {
+			out[f.GetName()] = f.GetMetric()[0].GetCounter().GetValue()
+		}
+		return out
+	}
+	before := gather()
+	require.Len(t, before, 2)
+	// Clean raw group (fast path) + dirty parent whose child also decodes.
+	require.Nil(t, request.FindTransferParams(map[string]any{
+		"sampling_params": json.RawMessage(`{"extra_args":{"k":"v"}}`)}))
+	require.Equal(t, []string{"sampling_params.extra_args.kv_transfer_params"},
+		request.StripTransferParams(map[string]any{
+			"sampling_params": json.RawMessage(`{"extra_args":{"kv_transfer_params":{}}}`)}))
+	after := gather()
+	for name, want := range map[string]float64{
+		"nested_transfer_raw_groups_total": 3, "nested_transfer_raw_fast_path_total": 1,
+	} {
+		require.Equal(t, want, after["llm_d_test_"+name]-before["llm_d_test_"+name], name)
+	}
 }

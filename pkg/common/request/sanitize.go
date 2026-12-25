@@ -80,8 +80,8 @@ const (
 // bootstrap_room at the top level and pulls the KV blocks of that room from
 // that host and port. routed_dp_rank and disagg_prefill_dp_rank name the
 // data-parallel rank a request leg runs on.
-// FindExternalTextFields and StripExternalTextFields also cover the copies of
-// the nested copies of the transfer fields.
+// FindExternalTextFields and StripExternalTextFields also cover the
+// nested copies of the transfer fields.
 var ExternalTextRouteSanitizedFields = []string{
 	FieldPromptTokenIDs,
 	FieldPromptRenderFingerprint,
@@ -142,50 +142,23 @@ var nestedGroups = []nestedGroup{
 		{segment: FieldVLLMXArgs, prefix: FieldSamplingParams + "." + FieldVLLMXArgs}}},
 }
 
-// NestedTransferStats counts nested-group scans since process start, one
-// increment per group visited by a Find or Strip call. A caller that finds
-// and then strips counts the same group twice, so the counters measure scan
-// prevalence, not requests. RawFastPath/RawGroups is the share of raw groups
-// proven leaf-free by the needle scan without decoding; RawDecoded is the
-// remainder (RawFastPath+RawDecoded == RawGroups). MapGroups counts groups
-// that arrived already decoded. LeavesFound counts nested leaf copies seen.
-type NestedTransferStats struct {
-	RawGroups   uint64
-	RawFastPath uint64
-	RawDecoded  uint64
-	MapGroups   uint64
-	LeavesFound uint64
+// Gate prevalence: nestedRawFastPath of nestedRawGroups raw groups scanned
+// since process start were proven leaf-free without decoding. One count per
+// group per find/strip scan (find-then-strip counts twice): scans, not requests.
+var nestedRawGroups, nestedRawFastPath atomic.Uint64
+
+// NestedTransferRawScans returns the gate counters as (fastPath, total).
+func NestedTransferRawScans() (fastPath, total uint64) {
+	return nestedRawFastPath.Load(), nestedRawGroups.Load()
 }
 
-var nestedTransferCounters struct {
-	rawGroups   atomic.Uint64
-	rawFastPath atomic.Uint64
-	rawDecoded  atomic.Uint64
-	mapGroups   atomic.Uint64
-	leavesFound atomic.Uint64
-}
-
-// NestedTransferStatsSnapshot returns the current nested-group scan counters.
-func NestedTransferStatsSnapshot() NestedTransferStats {
-	return NestedTransferStats{
-		RawGroups:   nestedTransferCounters.rawGroups.Load(),
-		RawFastPath: nestedTransferCounters.rawFastPath.Load(),
-		RawDecoded:  nestedTransferCounters.rawDecoded.Load(),
-		MapGroups:   nestedTransferCounters.mapGroups.Load(),
-		LeavesFound: nestedTransferCounters.leavesFound.Load(),
-	}
-}
-
-// processNested reports the leaf copies under one group in value, deleting
-// them on strip. changed is true only when strip removed a leaf here or
-// below; the caller then writes out back over the old entry. Find never
-// deletes, encodes, or mutates. A map is edited in place; a
-// json.RawMessage is decoded at most once here, re-encoded only when strip
-// changed it, and otherwise returned verbatim.
+// processNested reports leaf copies under one group, deleting on strip.
+// changed means strip removed a leaf here or below; the caller writes out
+// back. Find never mutates. Maps are edited in place; raw JSON is decoded
+// at most once, re-encoded only when changed, else returned verbatim.
 func processNested(value any, group nestedGroup, strip bool) (any, []string, bool) {
 	switch obj := value.(type) {
 	case map[string]any:
-		nestedTransferCounters.mapGroups.Add(1)
 		found, changed := []string(nil), false
 		if len(group.children) > 0 {
 			for _, child := range group.children {
@@ -200,7 +173,6 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 			for _, key := range nestedLeafKeys {
 				if _, ok := obj[key]; ok {
 					found = append(found, group.prefix+"."+key)
-					nestedTransferCounters.leavesFound.Add(1)
 					if strip {
 						delete(obj, key)
 						changed = true
@@ -213,16 +185,15 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 		if len(obj) == 0 { // absent child of a raw parent
 			return value, nil, false
 		}
-		nestedTransferCounters.rawGroups.Add(1)
+		nestedRawGroups.Add(1)
 		// A leaf key not written literally has an escape, hence a backslash.
 		// Absence needs both: no backslash in the complete object and no
 		// leaf needle present. Segment names are not needles.
 		if bytes.IndexByte(obj, '\\') < 0 && !bytes.Contains(obj, nestedLeafNeedles[0]) &&
 			!bytes.Contains(obj, nestedLeafNeedles[1]) && !bytes.Contains(obj, nestedLeafNeedles[2]) {
-			nestedTransferCounters.rawFastPath.Add(1)
+			nestedRawFastPath.Add(1)
 			return value, nil, false
 		}
-		nestedTransferCounters.rawDecoded.Add(1)
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(obj, &fields) != nil || fields == nil {
 			return value, nil, false
@@ -241,7 +212,6 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 			for _, key := range nestedLeafKeys {
 				if _, ok := fields[key]; ok {
 					found = append(found, group.prefix+"."+key)
-					nestedTransferCounters.leavesFound.Add(1)
 					if strip {
 						delete(fields, key)
 						changed = true
