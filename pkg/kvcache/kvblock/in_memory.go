@@ -59,6 +59,15 @@ type InMemoryIndexConfig struct {
 	// PodCacheSize is the maximum number of pod entries per key.
 	// A non-positive value selects defaultPodsPerKey.
 	PodCacheSize int `json:"podCacheSize"`
+	// MaxBytes bounds estimated resident bytes (see residentBytes): after
+	// each Add, keys outside the run that Add newly inserted are evicted
+	// (SIEVE order) until the estimate fits or only that run remains;
+	// refreshed pre-existing keys get only their visited-bit second chance.
+	// Engine-key mappings count toward the estimate but are not dropped by
+	// this loop, so mappings alone over budget leave the estimate over.
+	// Non-positive disables it, so the default keeps count-only behaviour;
+	// Size stays the count backstop.
+	MaxBytes int64 `json:"maxBytes"`
 }
 
 // DefaultInMemoryIndexConfig returns a default configuration for the InMemoryIndex.
@@ -87,6 +96,7 @@ func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 	m := &InMemoryIndex{
 		engineToRequestKeys: engineToRequestKeys,
 		podCacheSize:        podCacheSize,
+		maxBytes:            cfg.MaxBytes,
 		pods:                newInterner(maxInternedPods),
 		tiers:               newInterner(maxInternedTiers),
 	}
@@ -125,6 +135,8 @@ type InMemoryIndex struct {
 	engineToRequestKeys *lru.Cache[BlockHash, []BlockHash]
 	// podCacheSize is the maximum number of pod entries per key.
 	podCacheSize int
+	// maxBytes is the opt-in resident-byte budget; non-positive disables it.
+	maxBytes int64
 	// pods and tiers assign the ordinals EntryRef carries. Neither is
 	// reclaimed when entries leave the index: pod identifiers are endpoint
 	// address:port values, bounded by the pod network's address space, and
@@ -499,6 +511,11 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		}
 	}
 
+	if m.maxBytes > 0 {
+		m.data.evictToBudget(keep, func(keys int) bool {
+			return m.residentBytesFor(keys) > m.maxBytes
+		})
+	}
 	m.reportResidency()
 	return nil
 }

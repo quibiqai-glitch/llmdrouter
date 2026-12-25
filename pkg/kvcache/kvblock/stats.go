@@ -75,7 +75,13 @@ func (m *InMemoryIndex) Stats() MemoryIndexStats {
 // residentBytes estimates the resident bytes from the key, entry-slot, and
 // engine-mapping counts.
 func (m *InMemoryIndex) residentBytes() int64 {
-	bytes := int64(m.data.Len()) * inMemoryBytesPerKey
+	return m.residentBytesFor(m.data.Len())
+}
+
+// residentBytesFor is residentBytes with the key count supplied, for the
+// budget loop that already holds the store write lock and cannot call Len.
+func (m *InMemoryIndex) residentBytesFor(keys int) int64 {
+	bytes := int64(keys) * inMemoryBytesPerKey
 	bytes += m.entrySlots.Load() * inMemoryBytesPerSlot
 	bytes += int64(m.engineToRequestKeys.Len()) * inMemoryBytesPerEngine
 	return bytes
