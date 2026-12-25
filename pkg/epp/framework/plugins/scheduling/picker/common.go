@@ -26,6 +26,7 @@ package picker
 import (
 	"hash/fnv"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -108,11 +109,11 @@ func RotateScoredEndpoints(scoredEndpoints []*fwksched.ScoredEndpoint, counter i
 		return
 	}
 
-	shift := counter % n
-	if shift > 0 {
-		rotated := make([]*fwksched.ScoredEndpoint, n)
-		copy(rotated, scoredEndpoints[shift:])
-		copy(rotated[n-shift:], scoredEndpoints[:shift])
-		copy(scoredEndpoints, rotated)
+	// Rotate in place: a tied tier can span the whole candidate pool, so
+	// a rotated copy would allocate in proportion to the pool size.
+	if shift := counter % n; shift > 0 {
+		slices.Reverse(scoredEndpoints[:shift])
+		slices.Reverse(scoredEndpoints[shift:])
+		slices.Reverse(scoredEndpoints)
 	}
 }

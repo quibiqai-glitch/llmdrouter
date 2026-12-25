@@ -676,6 +676,19 @@ updated once per inference request it screens.
 |---|---|---|---|
 | `llm_d_epp_models_responder_screen_decisions_total` | Counter | `plugin_name`, `model_name`, `outcome` | Requests screened, by target model and by which endpoints were kept. The outcomes are described in the [plugin README](../pkg/epp/framework/plugins/requesthandling/responder/models/README.md#metrics). |
 
+### Max-score picker
+
+These metrics belong to `max-score-picker`. They are registered when the plugin is configured and
+count each pick once per family; the counters are read at scrape time, so picking records no metric
+observations. Pickers sharing a plugin name are summed.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_max_score_picker_picks_total` | Counter | `plugin_name`, `path` | Picks by selection path: `argmax` (tier-by-tier selection), `sort_return_all`, `sort_max_num_of_endpoints`, `sort_nan`, `sort_oversized_first_tier`, `sort_oversized_later_tier`. |
+| `llm_d_epp_max_score_picker_pool_size_picks_total` | Counter | `plugin_name`, `selection`, `pool_size` | Picks by selection kind (`argmax` or `sort`) and candidate pool size bucket (`0`, `1`, `2-8`, `9-16`, `17-32`, `33-64`, `65-128`, `129-256`, `257-512`, `>512`). |
+| `llm_d_epp_max_score_picker_top_tier_picks_total` | Counter | `plugin_name`, `top_tier_size` | Picks by size bucket of the highest-scoring tier (`1`, `2-8`, `9-64`, `>64`); `unknown` counts sorted picks where tier selection did not establish the size. |
+| `llm_d_epp_max_score_picker_tie_at_cutoff_total` | Counter | `plugin_name` | Tier-selected picks where the last selected tier was larger than the remaining slots, so rotation decided which tied endpoints were picked. |
+
 ### Multi-cluster rendezvous
 
 These metrics belong to `multicluster-rendezvous-filter`. They are registered when the plugin is configured on a
