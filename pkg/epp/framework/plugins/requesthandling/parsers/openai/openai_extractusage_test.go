@@ -28,6 +28,7 @@ package openai
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -338,9 +339,11 @@ func TestExtractRawUsage_DirectDecodeAllocs(t *testing.T) {
 
 // Corpus for the streaming usage decode: presence, alias precedence, details
 // overwrite, count coercion, and stream-event handling. Expected values are
-// the behaviour of the map-based decode this replaced, except inner keys are
-// matched case-insensitively like the outer event fields, and an integer
-// count past 2^53 reads exactly instead of through float64.
+// the behaviour of the map-based decode, except inner keys are matched
+// case-insensitively like the outer event fields, an integer count past 2^53
+// reads exactly instead of through float64, and a number past the float64
+// range reads as a malformed count (or is ignored in an unknown field)
+// instead of discarding the whole usage object.
 func TestExtractUsageStreaming_Corpus(t *testing.T) {
 	u := func(p, c, total, cached int) *request.Usage {
 		out := &request.Usage{PromptTokens: p, CompletionTokens: c, TotalTokens: total}
@@ -385,6 +388,11 @@ func TestExtractUsageStreaming_Corpus(t *testing.T) {
 		{"wrong_type_type_skips_line", `data: {"type":123,"usage":{"prompt_tokens":7}}`, nil},
 		{"wrong_type_response_skips_line", `data: {"response":"oops","usage":{"prompt_tokens":7}}`, nil},
 		{"null_response_keeps_usage", `data: {"response":null,"usage":{"prompt_tokens":7}}`, u(7, 0, 0, -1)},
+		{"overflow_count_preserves_rest", `data: {"usage":{"prompt_tokens":1e1000,"completion_tokens":3}}`, u(0, 3, 0, -1)},
+		{"overflow_unknown_preserves_usage", `data: {"usage":{"unknown":1e1000,"prompt_tokens":7}}`, u(7, 0, 0, -1)},
+		{"overflow_cached_reads_zero", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":1e1000}}}`, u(0, 0, 0, 0)},
+		{"fold_duplicate_last_wins", `data: {"usage":{"prompt_tokens":2,"Prompt_Tokens":1}}`, u(1, 0, 0, -1)},
+		{"exact_max_int", `data: {"usage":{"prompt_tokens":9223372036854775807}}`, u(9223372036854775807, 0, 0, -1)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -394,4 +402,120 @@ func TestExtractUsageStreaming_Corpus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Differential check against the map-based decode. The generated domain is
+// exact-case keys and counts the float64 decode reads exactly, so the three
+// documented differences in TestExtractUsageStreaming_Corpus stay outside it;
+// everything inside it must agree field for field, including which alias
+// wins, whether details overwrite, and how a malformed count reads.
+var (
+	usageDiffFields = []string{
+		"prompt_tokens", "input_tokens", "completion_tokens", "output_tokens",
+		"total_tokens", "prompt_tokens_details", "input_tokens_details",
+		"cached_tokens", "unknown",
+	}
+	usageDiffValues = []string{
+		`null`, `0`, `7`, `-1`, `1.5`, `100.0`, `1e3`, `1e100`,
+		`"1024"`, `"1e3"`, `"x"`, `""`, `" 7"`, `true`,
+		`{}`, `[]`, `{"cached_tokens":9}`, `{"cached_tokens":null}`,
+		`{"cached_tokens":"9"}`, `{"cached_tokens":"x"}`,
+		`{"other":[1,{"b":"}"}]}`, `[1,{"cached_tokens":9}]`,
+	}
+)
+
+func usageDiffObject(pairs [][2]int) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, p := range pairs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('"')
+		b.WriteString(usageDiffFields[p[0]%len(usageDiffFields)])
+		b.WriteString(`":`)
+		b.WriteString(usageDiffValues[p[1]%len(usageDiffValues)])
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// baselineExtractRawUsage is the map-based decode: unmarshal into
+// map[string]any, then read the fields with usageFromFields.
+func baselineExtractRawUsage(raw json.RawMessage) *request.Usage {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil
+	}
+	return usageFromFields(fields)
+}
+
+func checkUsageDiff(t *testing.T, raw string) {
+	t.Helper()
+	want := baselineExtractRawUsage(json.RawMessage(raw))
+	got := extractRawUsage(json.RawMessage(raw))
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("extractRawUsage(%s) mismatch vs baseline (-want +got):\n%s", raw, diff)
+	}
+}
+
+// Every field with every value alone, and every ordered pair of fields with
+// every pair of values: ordered pairs cover alias precedence, details
+// overwrite in both orders, and duplicate keys (same field twice).
+func TestExtractRawUsage_MatchesBaselineCorpus(t *testing.T) {
+	cases := 0
+	for f := range usageDiffFields {
+		for v := range usageDiffValues {
+			checkUsageDiff(t, usageDiffObject([][2]int{{f, v}}))
+			cases++
+		}
+	}
+	singles := cases
+	for f1 := range usageDiffFields {
+		for f2 := range usageDiffFields {
+			for v1 := range usageDiffValues {
+				for v2 := range usageDiffValues {
+					checkUsageDiff(t, usageDiffObject([][2]int{{f1, v1}, {f2, v2}}))
+					cases++
+				}
+			}
+		}
+	}
+	for _, raw := range []string{
+		``, `null`, `{}`, `[]`, `"oops"`, `123`, `true`, `{bad`, `{} {}`,
+		` {"prompt_tokens":7} `,
+	} {
+		checkUsageDiff(t, raw)
+		cases++
+	}
+	want := len(usageDiffFields)*len(usageDiffValues) +
+		len(usageDiffFields)*len(usageDiffFields)*len(usageDiffValues)*len(usageDiffValues) + 10
+	if cases != want {
+		t.Fatalf("ran %d differential cases, want %d (singles %d)", cases, want, singles)
+	}
+	t.Logf("differential cases %d/%d (singles %d, ordered pairs %d, top-level 10)",
+		cases, want, singles, cases-singles-10)
+}
+
+// FuzzExtractRawUsageMatchesBaseline builds usage objects from byte pairs
+// (field, value), so mutation explores field order, duplicates, and longer
+// sequences inside the same domain as the corpus above.
+func FuzzExtractRawUsageMatchesBaseline(f *testing.F) {
+	f.Add([]byte{})
+	for field := range usageDiffFields {
+		for value := range usageDiffValues {
+			f.Add([]byte{byte(field), byte(value)})
+		}
+	}
+	f.Add([]byte{0, 2, 1, 8, 2, 2, 3, 2, 4, 6})
+	f.Add([]byte{5, 16, 6, 17})
+	f.Add([]byte{5, 16, 6, 14})
+	f.Add([]byte{0, 2, 0, 0, 1, 2})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		pairs := make([][2]int, 0, 8)
+		for i := 0; i+1 < len(data) && len(pairs) < 8; i += 2 {
+			pairs = append(pairs, [2]int{int(data[i]), int(data[i+1])})
+		}
+		checkUsageDiff(t, usageDiffObject(pairs))
+	})
 }
