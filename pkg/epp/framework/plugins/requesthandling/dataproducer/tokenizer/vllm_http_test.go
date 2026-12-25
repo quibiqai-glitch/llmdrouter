@@ -1075,6 +1075,117 @@ func TestNewRenderTransport_IdleTimeoutBelowVLLMKeepAlive(t *testing.T) {
 	require.NoError(t, err)
 	assert.Positive(t, transport.IdleConnTimeout)
 	assert.Less(t, transport.IdleConnTimeout, 5*time.Second)
+	assert.Equal(t, 128, transport.MaxIdleConnsPerHost)
+	// No total cap: any finite total T regresses deployments with more
+	// than T/16 hosts below the previous 16 idle connections per host.
+	assert.Equal(t, 0, transport.MaxIdleConns)
+}
+
+// burstServer holds every request until burstSize have arrived, so all of
+// them are in flight on separate connections at the same time.
+type burstServer struct {
+	srv     *httptest.Server
+	newConn atomic.Int32
+	mu      sync.Mutex
+	arrived int
+	release chan struct{}
+	size    int
+}
+
+func newBurstServer(t testing.TB, size int) *burstServer {
+	t.Helper()
+	b := &burstServer{size: size, release: make(chan struct{})}
+	b.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		b.mu.Lock()
+		b.arrived++
+		release := b.release
+		if b.arrived == b.size {
+			close(release)
+		}
+		b.mu.Unlock()
+		<-release
+		_, _ = w.Write([]byte(`{"token_ids":[1]}`))
+	}))
+	b.srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			b.newConn.Add(1)
+		}
+	}
+	b.srv.Start()
+	t.Cleanup(b.srv.Close)
+	return b
+}
+
+func (b *burstServer) burst(client *http.Client) error {
+	b.mu.Lock()
+	b.arrived = 0
+	b.release = make(chan struct{})
+	b.mu.Unlock()
+	errs := make(chan error, b.size)
+	var wg sync.WaitGroup
+	for range b.size {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Get(b.srv.URL) //nolint:noctx // test burst
+			if err != nil {
+				errs <- err
+				return
+			}
+			_, err = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestRenderTransportReusesConnectionsAcrossBursts(t *testing.T) {
+	const burstSize = 64
+	server := newBurstServer(t, burstSize)
+	transport, err := newRenderTransport(&vllmConfig{})
+	require.NoError(t, err)
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+
+	require.NoError(t, server.burst(client))
+	first := server.newConn.Load()
+	require.GreaterOrEqual(t, first, int32(burstSize))
+
+	require.NoError(t, server.burst(client))
+	second := server.newConn.Load() - first
+	assert.LessOrEqual(t, second, int32(4),
+		"second burst should reuse pooled connections, dialed %d new", second)
+}
+
+func BenchmarkRenderTransportBurstReuse(b *testing.B) {
+	const burstSize = 64
+	server := newBurstServer(b, burstSize)
+	transport, err := newRenderTransport(&vllmConfig{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	if err := server.burst(client); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	before := server.newConn.Load()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := server.burst(client); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(server.newConn.Load()-before)/float64(b.N), "new_conns/op")
 }
 
 func TestVLLMHTTPRendererRejectsRedirect(t *testing.T) {

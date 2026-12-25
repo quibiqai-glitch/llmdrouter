@@ -285,6 +285,27 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 // client before the server closes it under a request.
 const renderIdleConnTimeout = 4 * time.Second
 
+// Idle pool sizing for the render endpoint. HTTP/2 is disabled, so each
+// in-flight render holds one connection, and the sidecar and dedicated
+// Service deployments concentrate all render concurrency on a single host.
+// Concurrency is request rate times render latency: 200 requests/s at
+// 100ms, or 50 requests/s at 500ms for multimodal renders, is 20-25
+// concurrent renders. A per-host idle cap below the burst concurrency
+// closes the excess connections when a burst drains, and the next burst
+// pays a fresh dial (plus a TLS handshake for https) per excess request.
+// There is deliberately no total cap: a total cap T makes effective
+// idle connections per host min(128, T/hosts), so any finite T drops
+// below the previous 16 per host once hosts exceed T/16 (T=1024:
+// beyond 64 hosts, ~10 per host at 100 hosts) and regresses endpoint-
+// discovery deployments that the old unlimited total served at 16 per
+// host. Leaving the total unlimited matches the other render/proxy
+// transports in this repository (coordinator render step: 100 per
+// host, no total; sidecar proxy: 1024 per host, no total). Idle file
+// descriptors are still bounded in time by the 4s idle timeout above:
+// pooled connections are only ones already dialled for real
+// concurrency, and they expire 4s after a burst drains.
+const renderMaxIdleConnsPerHost = 128
+
 // newRenderTransport returns an http.Transport tuned for the render endpoint:
 // HTTP/2 is disabled (vLLM doesn't support it) and the idle-connection pool
 // is sized for the in-pod sidecar case while still being reasonable for a
@@ -293,8 +314,8 @@ const renderIdleConnTimeout = 4 * time.Second
 // configured for https.
 func newRenderTransport(cfg *vllmConfig) (*http.Transport, error) {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.MaxIdleConns = 0
-	t.MaxIdleConnsPerHost = 16
+	t.MaxIdleConns = 0 // no total cap: see renderMaxIdleConnsPerHost
+	t.MaxIdleConnsPerHost = renderMaxIdleConnsPerHost
 	t.IdleConnTimeout = renderIdleConnTimeout
 	// Disable HTTP/2: vLLM doesn't support it. ForceAttemptHTTP2 alone is
 	// not enough — clearing TLSNextProto prevents ALPN-negotiated h2 too.
