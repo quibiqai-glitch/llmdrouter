@@ -20,6 +20,9 @@ package maxscore
 import (
 	"context"
 	"fmt"
+	"math"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -389,5 +392,143 @@ func BenchmarkMaxScorePicker_Pick(b *testing.B) {
 			scored[j] = &fwksched.ScoredEndpoint{Endpoint: endpoints[j], Score: float64(j * 10)}
 		}
 		_ = picker.Pick(ctx, scored)
+	}
+}
+
+// referencePick is the sort-based selection pickTopTiers must match: sort by
+// descending score with ties by namespaced name, rotate each equal-score
+// tier that starts before the cutoff by counter, then truncate.
+func referencePick(scored []*fwksched.ScoredEndpoint, maxNumOfEndpoints, counter int) []string {
+	sorted := slices.Clone(scored)
+	slices.SortFunc(sorted, func(i, j *fwksched.ScoredEndpoint) int {
+		if i.Score > j.Score {
+			return -1
+		}
+		if i.Score < j.Score {
+			return 1
+		}
+		a, b := i.GetMetadata().GetNamespacedName(), j.GetMetadata().GetNamespacedName()
+		if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	for start := 0; start < len(sorted) && start < maxNumOfEndpoints; {
+		end := start + 1
+		for end < len(sorted) && sorted[end].Score == sorted[start].Score {
+			end++
+		}
+		if end-start > 1 {
+			shift := counter % (end - start)
+			tier := slices.Clone(sorted[start:end])
+			for i := range tier {
+				sorted[start+i] = tier[(shift+i)%len(tier)]
+			}
+		}
+		start = end
+	}
+	names := make([]string, 0, min(maxNumOfEndpoints, len(sorted)))
+	for _, ep := range sorted[:min(maxNumOfEndpoints, len(sorted))] {
+		names = append(names, ep.GetMetadata().ID.String())
+	}
+	return names
+}
+
+func TestPickMatchesSortReference(t *testing.T) {
+	scoreSets := map[string][]float64{
+		"distinct":      {10, 90, 30, 70, 50, 20, 80, 40, 60, 0},
+		"tie_tiers":     {30, 50, 30, 50, 10, 30, 50, 10, 30, 50},
+		"all_equal":     {42, 42, 42, 42, 42, 42, 42, 42, 42, 42},
+		"negative":      {-5, -1, -9, 0, -1, -5, 3, 3, -9, 0},
+		"infinities":    {math.Inf(1), 1, math.Inf(1), math.Inf(-1), 1, 0, math.Inf(-1), 2, 2, 1},
+		"single_winner": {0, 0, 0, 0, 99, 0, 0, 0, 0, 0},
+		"straddle_last": {90, 80, 70, 60, 50, 40, 30, 30, 30, 30},
+	}
+	for name, scores := range scoreSets {
+		t.Run(name, func(t *testing.T) {
+			// Names run opposite to input order across two namespaces, so
+			// tie ordering by namespace and name is exercised.
+			scored := make([]*fwksched.ScoredEndpoint, len(scores))
+			for i, score := range scores {
+				namespace := "ns-b"
+				if i%2 == 0 {
+					namespace = "ns-a"
+				}
+				endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+					ID: k8stypes.NamespacedName{Namespace: namespace, Name: fmt.Sprintf("pod%d", len(scores)-1-i)},
+				}, nil, nil)
+				scored[i] = &fwksched.ScoredEndpoint{Endpoint: endpoint, Score: score}
+			}
+			for maxNumOfEndpoints := 1; maxNumOfEndpoints <= len(scores)+1; maxNumOfEndpoints++ {
+				picker := NewMaxScorePicker(maxNumOfEndpoints)
+				// A fresh picker rotates the pool from counter 0, one step
+				// per pick, so the sequence must match the reference at
+				// every counter, including tiers straddling the cutoff.
+				for counter := range 12 {
+					input := slices.Clone(scored)
+					result := picker.Pick(context.Background(), input)
+					got := make([]string, len(result.TargetEndpoints))
+					for i, ep := range result.TargetEndpoints {
+						got[i] = ep.GetMetadata().ID.String()
+					}
+					want := referencePick(scored, maxNumOfEndpoints, counter)
+					if !slices.Equal(got, want) {
+						t.Fatalf("maxNumOfEndpoints=%d counter=%d: got %v, want %v",
+							maxNumOfEndpoints, counter, got, want)
+					}
+					if maxNumOfEndpoints < len(scored) && maxNumOfEndpoints <= maxArgmaxEndpoints {
+						for i := range input {
+							if input[i] != scored[i] {
+								t.Fatalf("maxNumOfEndpoints=%d: pick reordered its input", maxNumOfEndpoints)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPickTopTiersRejectsNaN(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod0"}}, nil, nil)
+	scored := []*fwksched.ScoredEndpoint{
+		{Endpoint: endpoint, Score: math.NaN()},
+		{Endpoint: endpoint, Score: 1},
+		{Endpoint: endpoint, Score: 2},
+	}
+	if _, ok := NewMaxScorePicker(1).pickTopTiers(scored, 0); ok {
+		t.Fatal("pickTopTiers accepted a NaN score; NaN has no order and must take the sort path")
+	}
+}
+
+var pickResultSink *fwksched.ProfileRunResult
+
+func BenchmarkMaxScorePicker_PickSizes(b *testing.B) {
+	for _, numPods := range []int{8, 64, 512} {
+		for _, tied := range []bool{false, true} {
+			name := fmt.Sprintf("candidates_%d/distinct", numPods)
+			if tied {
+				name = fmt.Sprintf("candidates_%d/tied", numPods)
+			}
+			b.Run(name, func(b *testing.B) {
+				scored := make([]*fwksched.ScoredEndpoint, numPods)
+				for i := range scored {
+					endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+						ID: k8stypes.NamespacedName{Namespace: "default", Name: fmt.Sprintf("pod-%d", i)},
+					}, nil, nil)
+					score := float64((i * 37) % numPods)
+					if tied {
+						score = 50
+					}
+					scored[i] = &fwksched.ScoredEndpoint{Endpoint: endpoint, Score: score}
+				}
+				picker := NewMaxScorePicker(1)
+				ctx := context.Background()
+				b.ReportAllocs()
+				for b.Loop() {
+					pickResultSink = picker.Pick(ctx, scored)
+				}
+			})
+		}
 	}
 }

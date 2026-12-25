@@ -45,6 +45,11 @@ const (
 
 	// maxTieCounters caps the per-pool state as pods come and go.
 	maxTieCounters = 1024
+
+	// maxArgmaxEndpoints bounds the tier-by-tier selection in pickTopTiers.
+	// Each selected tier costs one scan of the candidates, so a large
+	// maxNumOfEndpoints is cheaper to serve from a single sort.
+	maxArgmaxEndpoints = 8
 )
 
 // compile-time type validation
@@ -98,8 +103,17 @@ func (p *MaxScorePicker) TypedName() fwkplugin.TypedName {
 func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
 	logger := log.FromContext(ctx)
 	if logger.V(logutil.DEBUG).Enabled() {
-		logger.V(logutil.DEBUG).Info("Selecting endpoints from candidates sorted by max score", "max-num-of-endpoints", p.maxNumOfEndpoints,
+		logger.V(logutil.DEBUG).Info("Selecting endpoints from candidates by max score", "max-num-of-endpoints", p.maxNumOfEndpoints,
 			"num-of-candidates", len(scoredEndpoints), "scored-endpoints", fwksched.EndpointScores(scoredEndpoints))
+	}
+
+	// The counter provides deterministic round-robin tie-breaking for
+	// equal-score candidates. Rotating within each equal-score tier ensures
+	// traffic is distributed evenly without distortion from lower-scoring endpoints.
+	counter := p.nextCounter(picker.PoolKey(scoredEndpoints))
+
+	if targetEndpoints, ok := p.pickTopTiers(scoredEndpoints, counter); ok {
+		return &fwksched.ProfileRunResult{TargetEndpoints: targetEndpoints}
 	}
 
 	slices.SortFunc(scoredEndpoints, func(i, j *fwksched.ScoredEndpoint) int { // highest score first, ties by name
@@ -112,11 +126,6 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 		a, b := i.GetMetadata().GetNamespacedName(), j.GetMetadata().GetNamespacedName()
 		return cmp.Or(strings.Compare(a.Namespace, b.Namespace), strings.Compare(a.Name, b.Name))
 	})
-
-	// RotateScoredEndpoints provides deterministic round-robin tie-breaking
-	// for equal-score candidates. Rotating within each equal-score tier ensures
-	// traffic is distributed evenly without distortion from lower-scoring endpoints.
-	counter := p.nextCounter(picker.PoolKey(scoredEndpoints))
 	for start := 0; start < len(scoredEndpoints) && start < p.maxNumOfEndpoints; {
 		end := start + 1
 		for end < len(scoredEndpoints) && scoredEndpoints[end].Score == scoredEndpoints[start].Score {
@@ -139,6 +148,67 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 	}
 
 	return &fwksched.ProfileRunResult{TargetEndpoints: targetEndpoints}
+}
+
+// pickTopTiers selects the top maxNumOfEndpoints candidates one equal-score
+// tier at a time: each scan finds the highest remaining score and collects
+// its tier, the tier is ordered by namespaced name and rotated by counter,
+// and selection stops as soon as enough endpoints are picked. The result
+// matches sorting every candidate by descending score and name, rotating
+// each tier that starts before the cutoff, and truncating, without sorting
+// candidates below the cutoff or reordering scoredEndpoints.
+//
+// It reports false when sorting is the cheaper or safer route: when every
+// candidate is returned, when maxNumOfEndpoints exceeds maxArgmaxEndpoints,
+// or when a score is NaN, which has no order against other scores.
+func (p *MaxScorePicker) pickTopTiers(scoredEndpoints []*fwksched.ScoredEndpoint, counter int) ([]fwksched.Endpoint, bool) {
+	if p.maxNumOfEndpoints >= len(scoredEndpoints) || p.maxNumOfEndpoints > maxArgmaxEndpoints {
+		return nil, false
+	}
+
+	selected := make([]fwksched.Endpoint, 0, p.maxNumOfEndpoints)
+	var tier []*fwksched.ScoredEndpoint
+	var ceiling float64 // tiers after the first score strictly below the previous tier
+	for len(selected) < p.maxNumOfEndpoints {
+		tier = tier[:0]
+		var tierScore float64
+		for _, candidate := range scoredEndpoints {
+			score := candidate.Score
+			if math.IsNaN(score) {
+				return nil, false
+			}
+			if len(selected) > 0 && score >= ceiling {
+				continue
+			}
+			switch {
+			case len(tier) == 0 || score > tierScore:
+				tierScore = score
+				tier = append(tier[:0], candidate)
+			case score == tierScore:
+				tier = append(tier, candidate)
+			}
+		}
+		if len(tier) == 0 {
+			break
+		}
+		if len(tier) > 1 {
+			slices.SortFunc(tier, func(i, j *fwksched.ScoredEndpoint) int {
+				a, b := i.GetMetadata().GetNamespacedName(), j.GetMetadata().GetNamespacedName()
+				return cmp.Or(strings.Compare(a.Namespace, b.Namespace), strings.Compare(a.Name, b.Name))
+			})
+		}
+		// Rotate over the full tier even when only part of it fits, so a
+		// tier straddling the cutoff shares the remaining slots evenly.
+		shift := counter % len(tier)
+		for i := range tier {
+			if len(selected) == p.maxNumOfEndpoints {
+				break
+			}
+			selected = append(selected, tier[(shift+i)%len(tier)])
+		}
+		ceiling = tierScore
+	}
+	return selected, true
 }
 
 // nextCounter returns the next round-robin position for the candidate pool poolKey.
