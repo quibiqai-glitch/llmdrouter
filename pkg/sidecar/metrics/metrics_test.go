@@ -239,12 +239,18 @@ func TestRegisterIdempotent(t *testing.T) {
 // breaking every scrape config/dashboard built on the doc comments' promises.
 func TestMetricNames(t *testing.T) {
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(requestsTotal, disaggRequestsTotal, encodeDuration, prefillDuration, decodeDuration, errorsTotal, toolCallingFieldStatusTotal)
+	reg.MustRegister(requestsTotal, disaggRequestsTotal, encodeDuration, prefillDuration, decodeDuration, errorsTotal, proxiedResponsesTotal, proxiedResponseBytesTotal, proxiedResponseBytes, proxyHosts, proxyHostCreationsTotal, proxyHostEvictionsTotal, toolCallingFieldStatusTotal)
 	// Gather omits a CounterVec with no children, so create one in each.
 	requestsTotal.WithLabelValues("x")
 	disaggRequestsTotal.WithLabelValues("x")
 	errorsTotal.WithLabelValues("x")
 	toolCallingFieldStatusTotal.WithLabelValues("routing_sidecar", toolcalling.DirectionRequest, string(toolcalling.FieldTools), string(toolcalling.FieldStatusPreserved))
+	proxiedResponsesTotal.WithLabelValues(RouteIntercepted)
+	proxiedResponseBytesTotal.WithLabelValues(RouteIntercepted)
+	proxiedResponseBytes.WithLabelValues(RouteIntercepted)
+	proxyHosts.WithLabelValues(RolePrefiller)
+	proxyHostCreationsTotal.WithLabelValues(RolePrefiller)
+	proxyHostEvictionsTotal.WithLabelValues(RolePrefiller)
 	t.Cleanup(toolCallingFieldStatusTotal.Reset)
 
 	mfs, err := reg.Gather()
@@ -262,6 +268,46 @@ func TestMetricNames(t *testing.T) {
 		"llm_d_disagg_sidecar_prefill_duration_seconds",
 		"llm_d_disagg_sidecar_decode_duration_seconds",
 		"llm_d_disagg_sidecar_request_errors_total",
+		"llm_d_disagg_sidecar_proxied_responses_total",
+		"llm_d_disagg_sidecar_proxied_response_bytes_total",
+		"llm_d_disagg_sidecar_proxied_response_bytes",
+		"llm_d_disagg_sidecar_proxy_hosts",
+		"llm_d_disagg_sidecar_proxy_host_creations_total",
+		"llm_d_disagg_sidecar_proxy_host_evictions_total",
 		"llm_d_disagg_sidecar_tool_calling_field_status_total",
 	}, names)
+}
+
+// Route and role label sets are closed: unknown values record nothing
+// instead of creating a new series, and known values record exactly.
+func TestRecordProxiedAndProxyHosts(t *testing.T) {
+	proxiedResponsesTotal.Reset()
+	proxiedResponseBytesTotal.Reset()
+	proxyHosts.Reset()
+	proxyHostCreationsTotal.Reset()
+	proxyHostEvictionsTotal.Reset()
+	histBefore := sampleCount(t, proxiedResponseBytes.WithLabelValues(RouteCatchAll).(prometheus.Histogram))
+
+	RecordProxiedResponse(RouteIntercepted, 100)
+	RecordProxiedResponse(RouteCatchAll, 0)
+	RecordProxiedResponse("private_route_value", 999)
+	RecordProxyHostCreation(RolePrefiller, 3)
+	RecordProxyHostEviction(RolePrefiller)
+	RecordProxyHostCreation("private_role_value", 9)
+	RecordProxyHostEviction("private_role_value")
+	SetProxyHosts(RoleDecoder, 1)
+	SetProxyHosts("private_role_value", 9)
+
+	require.Equal(t, 1.0, promtestutil.ToFloat64(proxiedResponsesTotal.WithLabelValues(RouteIntercepted)))
+	require.Equal(t, 100.0, promtestutil.ToFloat64(proxiedResponseBytesTotal.WithLabelValues(RouteIntercepted)))
+	require.Equal(t, 1.0, promtestutil.ToFloat64(proxiedResponsesTotal.WithLabelValues(RouteCatchAll)))
+	require.Equal(t, 2, promtestutil.CollectAndCount(proxiedResponsesTotal))
+	require.Equal(t, histBefore+1, sampleCount(t, proxiedResponseBytes.WithLabelValues(RouteCatchAll).(prometheus.Histogram)))
+	require.Equal(t, 3.0, promtestutil.ToFloat64(proxyHosts.WithLabelValues(RolePrefiller)))
+	require.Equal(t, 1.0, promtestutil.ToFloat64(proxyHosts.WithLabelValues(RoleDecoder)))
+	require.Equal(t, 2, promtestutil.CollectAndCount(proxyHosts))
+	require.Equal(t, 1.0, promtestutil.ToFloat64(proxyHostCreationsTotal.WithLabelValues(RolePrefiller)))
+	require.Equal(t, 1, promtestutil.CollectAndCount(proxyHostCreationsTotal))
+	require.Equal(t, 1.0, promtestutil.ToFloat64(proxyHostEvictionsTotal.WithLabelValues(RolePrefiller)))
+	require.Equal(t, 1, promtestutil.CollectAndCount(proxyHostEvictionsTotal))
 }

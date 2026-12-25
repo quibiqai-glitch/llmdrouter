@@ -103,6 +103,71 @@ var (
 		[]string{metricsutil.BuildInfoLabelCommit, metricsutil.BuildInfoLabelBuildRef},
 	)
 
+	// proxiedResponsesTotal counts every response the sidecar proxies to a
+	// client, split by whether the request took an intercepted inference
+	// route or the decoder catch-all. Together with
+	// proxiedResponseBytesTotal it gives the response rate and size mix the
+	// shared transport and copy-buffer pool serve; requests_total alone
+	// cannot, since the catch-all bypasses it.
+	proxiedResponsesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: subsystem,
+			Name:      "proxied_responses_total",
+			Help:      metricsutil.HelpMsgWithStability("Responses proxied to clients, by route (intercepted inference path or decoder catch-all).", compbasemetrics.ALPHA),
+		},
+		[]string{"route"},
+	)
+
+	proxiedResponseBytesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: subsystem,
+			Name:      "proxied_response_bytes_total",
+			Help:      metricsutil.HelpMsgWithStability("Response body bytes proxied to clients, by route (intercepted inference path or decoder catch-all).", compbasemetrics.ALPHA),
+		},
+		[]string{"route"},
+	)
+
+	proxiedResponseBytes = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: subsystem,
+			Name:      "proxied_response_bytes",
+			Help:      metricsutil.HelpMsgWithStability("Response body size in bytes proxied to clients, by route (intercepted inference path or decoder catch-all).", compbasemetrics.ALPHA),
+			Buckets:   []float64{1024, 4096, 16384, 32768, 65536, 262144, 1048576, 4194304},
+		},
+		[]string{"route"},
+	)
+
+	// proxyHosts is the number of distinct upstream hosts with a cached
+	// proxy handler, by role. The shared transports replace one transport
+	// per host, so the saving scales with this count and with host churn
+	// (proxyHostCreationsTotal), not with request rate.
+	proxyHosts = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: subsystem,
+			Name:      "proxy_hosts",
+			Help:      metricsutil.HelpMsgWithStability("Distinct upstream hosts with a cached proxy handler, by role.", compbasemetrics.ALPHA),
+		},
+		[]string{"role"},
+	)
+
+	proxyHostCreationsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: subsystem,
+			Name:      "proxy_host_creations_total",
+			Help:      metricsutil.HelpMsgWithStability("Proxy handlers created for previously unseen upstream hosts, by role.", compbasemetrics.ALPHA),
+		},
+		[]string{"role"},
+	)
+
+	proxyHostEvictionsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: subsystem,
+			Name:      "proxy_host_evictions_total",
+			Help:      metricsutil.HelpMsgWithStability("Cached proxy handlers evicted at the host cache capacity, by role.", compbasemetrics.ALPHA),
+		},
+		[]string{"role"},
+	)
+
 	toolCallingFieldStatusTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: subsystem,
@@ -133,6 +198,12 @@ func Register() {
 			prefillDuration,
 			decodeDuration,
 			errorsTotal,
+			proxiedResponsesTotal,
+			proxiedResponseBytesTotal,
+			proxiedResponseBytes,
+			proxyHosts,
+			proxyHostCreationsTotal,
+			proxyHostEvictionsTotal,
 			toolCallingFieldStatusTotal,
 		)
 		RecordBuildInfo(version.CommitSHA, version.BuildRef)
@@ -205,4 +276,60 @@ func RecordToolCallingFieldStatuses(statuses []toolcalling.FieldStatus) {
 			string(result.Status),
 		).Inc()
 	}
+}
+
+// Route and role label values for the proxied-response and proxy-host
+// metrics. The sets are closed: recording functions drop any other value
+// instead of creating a new series.
+const (
+	RouteIntercepted = "intercepted"
+	RouteCatchAll    = "catch_all"
+
+	RolePrefiller = "prefiller"
+	RoleEncoder   = "encoder"
+	RoleDecoder   = "decoder"
+)
+
+// RecordProxiedResponse counts one response proxied to a client on the given
+// route and its body size in bytes.
+func RecordProxiedResponse(route string, bodyBytes int64) {
+	if route != RouteIntercepted && route != RouteCatchAll {
+		return
+	}
+	proxiedResponsesTotal.WithLabelValues(route).Inc()
+	if bodyBytes > 0 {
+		proxiedResponseBytesTotal.WithLabelValues(route).Add(float64(bodyBytes))
+	}
+	proxiedResponseBytes.WithLabelValues(route).Observe(float64(bodyBytes))
+}
+
+func validRole(role string) bool {
+	return role == RolePrefiller || role == RoleEncoder || role == RoleDecoder
+}
+
+// RecordProxyHostCreation counts a proxy handler created for a previously
+// unseen host and sets the cached-host gauge for the role to hosts.
+func RecordProxyHostCreation(role string, hosts int) {
+	if !validRole(role) {
+		return
+	}
+	proxyHostCreationsTotal.WithLabelValues(role).Inc()
+	proxyHosts.WithLabelValues(role).Set(float64(hosts))
+}
+
+// RecordProxyHostEviction counts a cached proxy handler evicted at capacity.
+func RecordProxyHostEviction(role string) {
+	if !validRole(role) {
+		return
+	}
+	proxyHostEvictionsTotal.WithLabelValues(role).Inc()
+}
+
+// SetProxyHosts sets the cached-host gauge for a role whose host count is
+// fixed by configuration rather than discovered per request.
+func SetProxyHosts(role string, hosts int) {
+	if !validRole(role) {
+		return
+	}
+	proxyHosts.WithLabelValues(role).Set(float64(hosts))
 }

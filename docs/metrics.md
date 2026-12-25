@@ -1770,6 +1770,12 @@ enablement and TLS.
 | `llm_d_disagg_sidecar_prefill_duration_seconds` | Histogram | - | Prefill stage latency. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_disagg_sidecar_decode_duration_seconds` | Histogram | - | Decode stage latency. Not sampled when prefill returns an error status, since decode is then not run or its output is discarded. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_disagg_sidecar_request_errors_total` | Counter | `stage` | Stage errors. `stage` is `encode`, `prefill`, or `decode`. |
+| `llm_d_disagg_sidecar_proxied_responses_total` | Counter | `route` | Responses proxied to clients. `route` is `intercepted` (inference API path) or `catch_all` (decoder passthrough). The two routes sum to every proxied response. |
+| `llm_d_disagg_sidecar_proxied_response_bytes_total` | Counter | `route` | Response body bytes proxied to clients, by the same `route` values. |
+| `llm_d_disagg_sidecar_proxied_response_bytes` | Histogram | `route` | Response body size in bytes, by the same `route` values. |
+| `llm_d_disagg_sidecar_proxy_hosts` | Gauge | `role` | Distinct upstream hosts with a cached proxy handler. `role` is `prefiller`, `encoder`, or `decoder`. |
+| `llm_d_disagg_sidecar_proxy_host_creations_total` | Counter | `role` | Proxy handlers created for previously unseen upstream hosts, by the same `role` values. |
+| `llm_d_disagg_sidecar_proxy_host_evictions_total` | Counter | `role` | Cached proxy handlers evicted at the host cache capacity, by the same `role` values. |
 | `llm_d_disagg_sidecar_tool_calling_field_status_total` | Counter | `component`, `direction`, `field`, `status` | Observed request-field outcomes, once per field and client request. |
 
 #### Sidecar tool-calling request fields

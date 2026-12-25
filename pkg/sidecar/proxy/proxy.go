@@ -41,6 +41,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/metrics"
 )
 
 const (
@@ -300,6 +301,13 @@ type Server struct {
 	prefillSamplerFn func(n int) int        // allow test override
 	nixlRequestIDFn  func() (string, error) // allow test override
 
+	// transports holds the shared keyed proxy transports. It is a pointer so
+	// Clone shares the same pools as the prefiller/encoder handler caches it
+	// also shares; transportsInitMu only guards lazy creation for Servers
+	// built as struct literals instead of through NewProxy.
+	transportsInitMu sync.Mutex
+	transports       *proxyTransportPool
+
 	// hostResolver re-resolves MoRI-IO peer DNS specs to IPs on a short TTL so
 	// peer pod restarts are picked up on the request path. Lazily initialized
 	// via resolverOnce (clone-safe; each Server gets its own).
@@ -390,8 +398,12 @@ func (s *Server) currentDecodePodIP(ctx context.Context) string {
 
 // NewProxy creates a new routing reverse proxy from the given Config.
 func NewProxy(config Config) *Server {
-	prefillerCache, _ := lru.New[string, http.Handler](1024)
-	encoderCache, _ := lru.New[string, http.Handler](1024)
+	prefillerCache, _ := lru.NewWithEvict[string, http.Handler](1024, func(string, http.Handler) {
+		metrics.RecordProxyHostEviction(metrics.RolePrefiller)
+	})
+	encoderCache, _ := lru.NewWithEvict[string, http.Handler](1024, func(string, http.Handler) {
+		metrics.RecordProxyHostEviction(metrics.RoleEncoder)
+	})
 	mooncakeEngineIDs, _ := lru.New[string, map[string]string](1024)
 	mooncakeRefreshAt, _ := lru.New[string, time.Time](1024)
 
@@ -408,9 +420,18 @@ func NewProxy(config Config) *Server {
 		config:                  config,
 		dataParallelProxies:     map[string]http.Handler{},
 		forwardDataParallel:     true,
+		transports:              newProxyTransportPool(),
 		prefillSamplerFn:        rand.IntN,
 		nixlRequestIDFn:         newNIXLV2RequestID,
 	}
+
+	// Host gauges start at their configured counts so a scrape before the
+	// first request reads zero prefiller/encoder hosts, not an absent
+	// series. The decoder count is the data-parallel size: each rank is a
+	// distinct host:port with its own proxy handler.
+	metrics.SetProxyHosts(metrics.RolePrefiller, 0)
+	metrics.SetProxyHosts(metrics.RoleEncoder, 0)
+	metrics.SetProxyHosts(metrics.RoleDecoder, max(1, config.DataParallelSize))
 
 	server.setKVConnector()
 	if config.UseTLSForPrefiller {
@@ -494,18 +515,95 @@ func (s *Server) Clone() *Server {
 		mooncakeRefreshCooldown: s.mooncakeRefreshCooldown,
 		dataParallelProxies:     s.dataParallelProxies,
 		forwardDataParallel:     s.forwardDataParallel,
+		transports:              s.transportPool(),
 		prefillSamplerFn:        s.prefillSamplerFn,
 		nixlRequestIDFn:         s.nixlRequestIDFn,
 		config:                  s.config,
 	}
 }
 
-// newProxyTransport returns an http.RoundTripper backed by an http.Transport
-// cloned from the default with connection-pool settings applied. If scheme is
-// schemeHTTPS the transport's TLSClientConfig is set accordingly. The transport
-// is wrapped with otelhttp so outbound requests carry W3C trace context,
-// keeping EPP, routing-proxy, and vLLM spans in a single trace.
+// proxyTransportKey identifies a shared proxy transport. The insecure flag
+// only distinguishes HTTPS transports: plain HTTP has no TLS configuration,
+// so keying it would split one pool into two identical ones. A Server
+// therefore holds at most three transports (HTTP, HTTPS verified, HTTPS
+// insecure) however many per-host proxy handlers it caches. Idle-connection
+// limits are unchanged: http.Transport already pools per host internally,
+// so sharing changes struct count and lets a returning host reuse idle
+// connections, not the per-host or total idle ceilings.
+type proxyTransportKey struct {
+	https    bool
+	insecure bool
+}
+
+type proxyTransportPool struct {
+	mu    sync.Mutex
+	byKey map[proxyTransportKey]http.RoundTripper
+}
+
+func newProxyTransportPool() *proxyTransportPool {
+	return &proxyTransportPool{byKey: map[proxyTransportKey]http.RoundTripper{}}
+}
+
+func (s *Server) transportPool() *proxyTransportPool {
+	s.transportsInitMu.Lock()
+	defer s.transportsInitMu.Unlock()
+	if s.transports == nil {
+		s.transports = newProxyTransportPool()
+	}
+	return s.transports
+}
+
+// proxyBufferPool implements httputil.BufferPool with a sync.Pool of 32 KiB
+// slices, matching the copy buffer httputil.ReverseProxy allocates per
+// request when BufferPool is nil. One pool is shared by every sidecar
+// reverse proxy; buffers are returned after each response copy.
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+const proxyBufferSize = 32 * 1024
+
+var sharedProxyBufferPool = &proxyBufferPool{pool: sync.Pool{
+	New: func() any {
+		buf := make([]byte, proxyBufferSize)
+		return &buf
+	},
+}}
+
+func (p *proxyBufferPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *proxyBufferPool) Put(buf []byte) {
+	if cap(buf) != proxyBufferSize {
+		return
+	}
+	buf = buf[:proxyBufferSize]
+	p.pool.Put(&buf)
+}
+
+// newProxyTransport returns the shared http.RoundTripper for the scheme and
+// TLS verification setting, building it on first use. The transport is
+// wrapped with otelhttp so outbound requests carry W3C trace context,
+// keeping EPP, routing-proxy, and vLLM spans in a single trace. Callers keep
+// their own ReverseProxy and ErrorHandler; only the transport is shared.
 func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.RoundTripper {
+	key := proxyTransportKey{https: scheme == schemeHTTPS}
+	if key.https {
+		key.insecure = insecureSkipVerify
+	}
+	pool := s.transportPool()
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if transport, ok := pool.byKey[key]; ok {
+		return transport
+	}
+	transport := s.buildProxyTransport(key)
+	pool.byKey[key] = transport
+	return transport
+}
+
+func (s *Server) buildProxyTransport(key proxyTransportKey) http.RoundTripper {
 	maxIdle := s.config.MaxIdleConnsPerHost
 	if maxIdle <= 0 {
 		maxIdle = defaultMaxIdleConnsPerHost
@@ -515,9 +613,9 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 	t.MaxIdleConnsPerHost = maxIdle
 	t.MaxConnsPerHost = 0 // unlimited
 	t.IdleConnTimeout = 90 * time.Second
-	if scheme == schemeHTTPS {
+	if key.https {
 		t.TLSClientConfig = &tls.Config{
-			InsecureSkipVerify: insecureSkipVerify, //#nosec
+			InsecureSkipVerify: key.insecure, //#nosec
 			MinVersion:         tls.VersionTLS12,
 			CipherSuites: []uint16{
 				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -648,7 +746,16 @@ func (s *Server) createRoutes() http.Handler {
 
 	s.decoderProxy = s.createDecoderProxyHandler(s.config.DecoderURL, s.config.InsecureSkipVerifyForDecoder)
 
-	mux.Handle("/", s.decoderProxy)
+	// The catch-all bypasses the intercepted handler, so it records its own
+	// proxied response; together the two routes are every response the
+	// sidecar proxies to a client.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writer, status := captureResponseStatus(w)
+		defer func() {
+			metrics.RecordProxiedResponse(metrics.RouteCatchAll, status.bytesWritten)
+		}()
+		s.decoderProxy.ServeHTTP(writer, r)
+	})
 
 	return redirectEncodedInferencePath(mux, routing.PDHTTPPaths, grpcPaths)
 }
@@ -656,6 +763,7 @@ func (s *Server) createRoutes() http.Handler {
 // createProxyHandler creates a reverse proxy handler for the given host:port.
 // It uses the provided cache, URL prefix, and TLS settings.
 func (s *Server) createProxyHandler(
+	role string,
 	hostPort string,
 	cache *lru.Cache[string, http.Handler],
 	urlPrefix string,
@@ -681,6 +789,7 @@ func (s *Server) createProxyHandler(
 
 	newProxy := httputil.NewSingleHostReverseProxy(u)
 	newProxy.Transport = s.newProxyTransport(u.Scheme, insecureSkipVerify)
+	newProxy.BufferPool = sharedProxyBufferPool
 	// The default handler answers with an empty 502, which the connectors relay
 	// to the client as the prefill response.
 	newProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
@@ -694,12 +803,14 @@ func (s *Server) createProxyHandler(
 		}
 	}
 	cache.Add(hostPort, newProxy)
+	metrics.RecordProxyHostCreation(role, cache.Len())
 
 	return newProxy, nil
 }
 
 func (s *Server) prefillerProxyHandler(hostPort string) (http.Handler, error) {
 	proxy, err := s.createProxyHandler(
+		metrics.RolePrefiller,
 		hostPort,
 		s.prefillerProxies,
 		s.prefillerURLPrefix,
@@ -713,6 +824,7 @@ func (s *Server) prefillerProxyHandler(hostPort string) (http.Handler, error) {
 
 func (s *Server) encoderProxyHandler(hostPort string) (http.Handler, error) {
 	return s.createProxyHandler(
+		metrics.RoleEncoder,
 		hostPort,
 		s.encoderProxies,
 		s.encoderURLPrefix,
