@@ -58,10 +58,19 @@ const (
 	MetricLabelDirection = "direction"
 	MetricLabelField     = "field"
 	MetricLabelStatus    = "status"
+	MetricLabelSurface   = "surface"
+	MetricLabelKind      = "kind"
 
 	ComponentEPP = "epp"
 
-	DirectionRequest = "request"
+	DirectionRequest   = "request"
+	DirectionUpstream  = "upstream"
+	DirectionForwarded = "forwarded"
+
+	// Response payload kinds counted by the response inspection metric:
+	// every inspected payload, and the subset that required a token walk.
+	PayloadKindInspected = "inspected"
+	PayloadKindWalked    = "walked"
 )
 
 // ToolChoiceKind is a sanitized tool_choice category.

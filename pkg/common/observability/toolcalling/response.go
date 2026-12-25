@@ -19,8 +19,9 @@ package toolcalling
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
-	"io"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -57,8 +58,20 @@ func (summary ResponseSummary) SpanAttributes() []attribute.KeyValue {
 
 // ResponseDetector observes one response body. It buffers JSON until completion.
 // For SSE it buffers only the current line and event data, clearing completed events.
+// ResponseInspectionStats counts the JSON payloads a detector inspected and
+// the subset that required a token walk. Payloads is the denominator and
+// Walks the numerator for how often response inspection reaches the walk;
+// WalkBytes is the total size of walked payloads. Counts carry no payload
+// content.
+type ResponseInspectionStats struct {
+	Payloads  int64
+	Walks     int64
+	WalkBytes int64
+}
+
 type ResponseDetector struct {
 	surface             reqcommon.APIType
+	stats               ResponseInspectionStats
 	eventStream         bool
 	toolCallPresent     bool
 	detectionIncomplete bool
@@ -118,6 +131,15 @@ func (detector *ResponseDetector) Observe(chunk []byte, endOfStream bool) bool {
 		detector.Close()
 	}
 	return detector.toolCallPresent
+}
+
+// Stats returns the inspection counts accumulated by this detector. A nil
+// detector reports zero counts.
+func (detector *ResponseDetector) Stats() ResponseInspectionStats {
+	if detector == nil {
+		return ResponseInspectionStats{}
+	}
+	return detector.stats
 }
 
 // DetectionIncomplete reports whether a payload could not be fully inspected.
@@ -261,7 +283,16 @@ const (
 	responseJSONContentBlock
 )
 
+// responseWalkOptions keep the token walk at encoding/json semantics:
+// duplicate member names are walked in order and invalid UTF-8 inside
+// strings is accepted, matching the payloads json.Valid admits.
+var responseWalkOptions = jsonv2.JoinOptions(
+	jsontext.AllowDuplicateNames(true),
+	jsontext.AllowInvalidUTF8(true),
+)
+
 func (detector *ResponseDetector) observeJSON(body []byte) {
+	detector.stats.Payloads++
 	if !json.Valid(body) {
 		detector.detectionIncomplete = true
 		return
@@ -277,9 +308,10 @@ func (detector *ResponseDetector) observeJSON(body []byte) {
 	if !hasToolMarker && !bytes.Contains(body, []byte(`\u`)) {
 		return
 	}
+	detector.stats.Walks++
+	detector.stats.WalkBytes += int64(len(body))
 
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
+	decoder := jsontext.NewDecoder(bytes.NewReader(body), responseWalkOptions)
 	found, err := scanResponseJSONValue(decoder, responseJSONRoot, detector.surface)
 	if err != nil {
 		detector.detectionIncomplete = true
@@ -290,29 +322,29 @@ func (detector *ResponseDetector) observeJSON(body []byte) {
 		detector.toolCallPresent = true
 		return
 	}
-	if _, err := decoder.Token(); err != io.EOF {
+	if decoder.PeekKind() != jsontext.KindInvalid {
 		detector.detectionIncomplete = true
 		return
 	}
 	detector.toolCallPresent = found
 }
 
-func scanResponseJSONValue(decoder *json.Decoder, context responseJSONContext, surface reqcommon.APIType) (bool, error) {
-	token, err := decoder.Token()
-	if err != nil {
-		return false, err
+func scanResponseJSONValue(decoder *jsontext.Decoder, context responseJSONContext, surface reqcommon.APIType) (bool, error) {
+	if context == responseJSONIgnore {
+		return false, decoder.SkipValue()
 	}
-
-	delim, isDelim := token.(json.Delim)
-	if !isDelim {
-		return false, nil
-	}
-	switch delim {
-	case '{':
+	switch decoder.PeekKind() {
+	case jsontext.KindBeginObject:
+		if _, err := decoder.ReadToken(); err != nil {
+			return false, err
+		}
 		return scanResponseJSONObject(decoder, context, surface)
-	case '[':
+	case jsontext.KindBeginArray:
+		if _, err := decoder.ReadToken(); err != nil {
+			return false, err
+		}
 		itemContext := responseArrayItemContext(context)
-		for decoder.More() {
+		for decoder.PeekKind() != jsontext.KindEndArray {
 			itemFound, err := scanResponseJSONValue(decoder, itemContext, surface)
 			if err != nil {
 				return false, err
@@ -321,26 +353,24 @@ func scanResponseJSONValue(decoder *json.Decoder, context responseJSONContext, s
 				return true, nil
 			}
 		}
-		_, err := decoder.Token()
+		_, err := decoder.ReadToken()
 		return false, err
 	default:
-		return false, nil
+		_, err := decoder.ReadToken()
+		return false, err
 	}
 }
 
-func scanResponseJSONObject(decoder *json.Decoder, context responseJSONContext, surface reqcommon.APIType) (bool, error) {
-	for decoder.More() {
-		token, err := decoder.Token()
+func scanResponseJSONObject(decoder *jsontext.Decoder, context responseJSONContext, surface reqcommon.APIType) (bool, error) {
+	for decoder.PeekKind() != jsontext.KindEndObject {
+		token, err := decoder.ReadToken()
 		if err != nil {
 			return false, err
 		}
-		key, ok := token.(string)
-		if !ok {
-			return false, nil
-		}
+		key := token.String()
 
 		if context == responseJSONMessage && key == "tool_calls" && surface == reqcommon.APITypeChatCompletions {
-			present, err := scanNonEmptyJSONArray(decoder)
+			present, err := scanNonEmptyJSONComposite(decoder, jsontext.KindBeginArray, jsontext.KindEndArray)
 			if err != nil {
 				return false, err
 			}
@@ -350,7 +380,7 @@ func scanResponseJSONObject(decoder *json.Decoder, context responseJSONContext, 
 			continue
 		}
 		if context == responseJSONMessage && key == "function_call" && surface == reqcommon.APITypeChatCompletions {
-			present, err := scanNonEmptyJSONObject(decoder)
+			present, err := scanNonEmptyJSONComposite(decoder, jsontext.KindBeginObject, jsontext.KindEndObject)
 			if err != nil {
 				return false, err
 			}
@@ -360,14 +390,15 @@ func scanResponseJSONObject(decoder *json.Decoder, context responseJSONContext, 
 			continue
 		}
 		if context == responseJSONContentBlock && key == "type" {
-			value, err := decoder.Token()
-			if err != nil {
-				return false, err
-			}
-			if surface == reqcommon.APITypeMessages && value == "tool_use" {
-				return true, nil
-			}
-			if err := skipResponseJSONComposite(decoder, value); err != nil {
+			if decoder.PeekKind() == jsontext.KindString {
+				value, err := decoder.ReadToken()
+				if err != nil {
+					return false, err
+				}
+				if surface == reqcommon.APITypeMessages && value.String() == "tool_use" {
+					return true, nil
+				}
+			} else if err := decoder.SkipValue(); err != nil {
 				return false, err
 			}
 			continue
@@ -382,7 +413,7 @@ func scanResponseJSONObject(decoder *json.Decoder, context responseJSONContext, 
 			return true, nil
 		}
 	}
-	_, err := decoder.Token()
+	_, err := decoder.ReadToken()
 	return false, err
 }
 
@@ -424,55 +455,19 @@ func responseObjectChildContext(context responseJSONContext, key string, surface
 	return responseJSONIgnore
 }
 
-func scanNonEmptyJSONArray(decoder *json.Decoder) (bool, error) {
-	token, err := decoder.Token()
-	if err != nil {
+// scanNonEmptyJSONComposite reports whether the next value is a non-empty
+// composite of the given kind. A present result stops the walk, so the
+// composite elements are not consumed.
+func scanNonEmptyJSONComposite(decoder *jsontext.Decoder, begin, end jsontext.Kind) (bool, error) {
+	if decoder.PeekKind() != begin {
+		return false, decoder.SkipValue()
+	}
+	if _, err := decoder.ReadToken(); err != nil {
 		return false, err
 	}
-	if token != json.Delim('[') {
-		return false, skipResponseJSONComposite(decoder, token)
-	}
-	if decoder.More() {
+	if decoder.PeekKind() != end {
 		return true, nil
 	}
-	_, err = decoder.Token()
+	_, err := decoder.ReadToken()
 	return false, err
-}
-
-func scanNonEmptyJSONObject(decoder *json.Decoder) (bool, error) {
-	token, err := decoder.Token()
-	if err != nil {
-		return false, err
-	}
-	if token != json.Delim('{') {
-		return false, skipResponseJSONComposite(decoder, token)
-	}
-	if decoder.More() {
-		return true, nil
-	}
-	_, err = decoder.Token()
-	return false, err
-}
-
-func skipResponseJSONComposite(decoder *json.Decoder, token json.Token) error {
-	delim, ok := token.(json.Delim)
-	if !ok || (delim != '{' && delim != '[') {
-		return nil
-	}
-	depth := 1
-	for depth > 0 {
-		token, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		if delim, ok := token.(json.Delim); ok {
-			switch delim {
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			}
-		}
-	}
-	return nil
 }

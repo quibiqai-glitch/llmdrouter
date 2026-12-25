@@ -870,6 +870,31 @@ var llmdToolCallingFieldStatusTotal = prometheus.NewCounterVec(
 	},
 )
 
+var llmdToolCallingResponsePayloadsTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "tool_calling_response_payloads_total",
+		Help:      metricsutil.HelpMsgWithStability("Tool-calling response JSON payloads inspected and walked, by surface, direction, and kind.", compbasemetrics.ALPHA),
+	},
+	[]string{
+		toolcalling.MetricLabelSurface,
+		toolcalling.MetricLabelDirection,
+		toolcalling.MetricLabelKind,
+	},
+)
+
+var llmdToolCallingResponseWalkBytesTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "tool_calling_response_walk_bytes_total",
+		Help:      metricsutil.HelpMsgWithStability("Total bytes of tool-calling response JSON payloads that required a token walk, by surface and direction.", compbasemetrics.ALPHA),
+	},
+	[]string{
+		toolcalling.MetricLabelSurface,
+		toolcalling.MetricLabelDirection,
+	},
+)
+
 var (
 	// DescInferencePoolPerEndpointQueueSize is the standardized exported prometheus descriptor.
 	DescInferencePoolPerEndpointQueueSize = prometheus.NewDesc(

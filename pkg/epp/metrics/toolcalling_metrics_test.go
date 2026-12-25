@@ -77,3 +77,27 @@ func TestToolCallingMetricSchema(t *testing.T) {
 	}, labels)
 	require.Equal(t, float64(1), metric.GetCounter().GetValue())
 }
+
+func TestRecordToolCallingResponsePayloads(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	RecordToolCallingResponsePayloads("chat_completions", toolcalling.DirectionUpstream,
+		toolcalling.ResponseInspectionStats{Payloads: 4, Walks: 1, WalkBytes: 123})
+	RecordToolCallingResponsePayloads("chat_completions", toolcalling.DirectionForwarded,
+		toolcalling.ResponseInspectionStats{Payloads: 4, Walks: 0, WalkBytes: 0})
+	RecordToolCallingResponsePayloads("messages", toolcalling.DirectionUpstream,
+		toolcalling.ResponseInspectionStats{})
+
+	require.Equal(t, float64(4), promtestutil.ToFloat64(llmdToolCallingResponsePayloadsTotal.WithLabelValues(
+		"chat_completions", toolcalling.DirectionUpstream, toolcalling.PayloadKindInspected)))
+	require.Equal(t, float64(1), promtestutil.ToFloat64(llmdToolCallingResponsePayloadsTotal.WithLabelValues(
+		"chat_completions", toolcalling.DirectionUpstream, toolcalling.PayloadKindWalked)))
+	require.Equal(t, float64(123), promtestutil.ToFloat64(llmdToolCallingResponseWalkBytesTotal.WithLabelValues(
+		"chat_completions", toolcalling.DirectionUpstream)))
+	require.Equal(t, float64(4), promtestutil.ToFloat64(llmdToolCallingResponsePayloadsTotal.WithLabelValues(
+		"chat_completions", toolcalling.DirectionForwarded, toolcalling.PayloadKindInspected)))
+	require.Equal(t, float64(0), promtestutil.ToFloat64(llmdToolCallingResponsePayloadsTotal.WithLabelValues(
+		"chat_completions", toolcalling.DirectionForwarded, toolcalling.PayloadKindWalked)))
+	require.Equal(t, float64(0), promtestutil.ToFloat64(llmdToolCallingResponsePayloadsTotal.WithLabelValues(
+		"messages", toolcalling.DirectionUpstream, toolcalling.PayloadKindInspected)))
+}

@@ -417,6 +417,15 @@ Forwarded observations confirm successful ext-proc sends to Envoy; application r
 preservation of tool calls remain unverified. These attributes contain no response bodies,
 tool names, or tool arguments, and do not measure model-server tool-parser quality.
 
+The same inspection records how many response JSON payloads were inspected and how many of
+those required a token walk (a payload with no tool marker and no Unicode escape is inspected
+without a walk), so the walked share is measurable where the telemetry is enabled:
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_tool_calling_response_payloads_total` | Counter | `surface`, `direction`, `kind` | `kind="inspected"` counts every inspected JSON payload (one per JSON body or SSE event); `kind="walked"` counts the subset that required a token walk. `direction` is `upstream` or `forwarded`; `surface` is `chat_completions` or `messages`. |
+| `llm_d_epp_tool_calling_response_walk_bytes_total` | Counter | `surface`, `direction` | Total bytes of walked payloads. |
+
 ### Baggage trace attributes
 
 `--trace-baggage-keys` takes a comma-separated list of W3C Baggage keys. EPP records each listed

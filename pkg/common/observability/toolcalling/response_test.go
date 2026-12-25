@@ -140,6 +140,45 @@ func TestResponseDetectorJSON(t *testing.T) {
 			body:    `{"choices":[{"message":{"content":"tool_calls"}}]}`,
 		},
 		{
+			name:    "duplicate empty then nonempty tool calls",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":[],"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate content type text then tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content":[{"type":"text","type":"tool_use"}]}`,
+			want:    true,
+		},
+		{
+			name:    "escaped context keys",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"cho\u0069ces":[{"del\u0074a":{"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "unicode escape in text is not a tool call",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"delta":{"content":"text\u00e9"}}]}`,
+		},
+		{
+			name:    "invalid utf8 in skipped content is complete",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    "{\"choices\":[{\"message\":{\"content\":\"\xff tool_calls\"}}]}",
+		},
+		{
+			name:    "tool calls with null element",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":[null]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "empty legacy function call",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"function_call":{}}}]}`,
+		},
+		{
 			name:       "malformed response",
 			surface:    reqcommon.APITypeChatCompletions,
 			body:       `{"choices":[`,
@@ -198,6 +237,8 @@ func BenchmarkResponseDetectorObserveJSON(b *testing.B) {
 		{"messages tool event", reqcommon.APITypeMessages, `{"type":"content_block_start","content_block":{"type":"tool_use"}}`, true},
 		{"messages tool event with large input", reqcommon.APITypeMessages, `{"type":"content_block_start","content_block":{"type":"tool_use","input":{"value":"` + largeArgument + `"}}}`, true},
 		{"escaped chat tool event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"\u0074ool_calls":[{"index":0}]}}]}`, true},
+		{"chat unicode escape text event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"content":"` + padding + `\u00e9"}}]}`, false},
+		{"chat marker in content event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"content":"` + padding + ` tool_calls"}}]}`, false},
 	} {
 		b.Run(tt.name, func(b *testing.B) {
 			detector := &ResponseDetector{surface: tt.surface}
@@ -572,4 +613,44 @@ func TestResponseDetectorCloseClearsIncompleteSSELine(t *testing.T) {
 func TestResponseSummaryOmitsAttributesForNonToolCallingRequest(t *testing.T) {
 	attributes := (ResponseSummary{}).SpanAttributes()
 	require.Empty(t, attributes)
+}
+
+func TestResponseDetectorStats(t *testing.T) {
+	detector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.Equal(t, ResponseInspectionStats{}, detector.Stats())
+
+	// No marker and no escape: inspected, not walked.
+	plain := []byte(`{"choices":[{"message":{"content":"hello"}}]}`)
+	require.False(t, detector.Observe(plain, true))
+	walked := []byte(`{"choices":[{"message":{"tool_calls":[{"index":0}]}}]}`)
+	walkDetector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.True(t, walkDetector.Observe(walked, true))
+
+	invalidDetector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.False(t, invalidDetector.Observe([]byte(`{"choices":`), true))
+	require.True(t, invalidDetector.DetectionIncomplete())
+
+	require.Equal(t, ResponseInspectionStats{Payloads: 1}, detector.Stats())
+	require.Equal(t, ResponseInspectionStats{
+		Payloads: 1, Walks: 1, WalkBytes: int64(len(walked)),
+	}, walkDetector.Stats())
+	require.Equal(t, ResponseInspectionStats{Payloads: 1}, invalidDetector.Stats())
+
+	var nilDetector *ResponseDetector
+	require.Equal(t, ResponseInspectionStats{}, nilDetector.Stats())
+}
+
+func TestResponseDetectorStatsSSEEvents(t *testing.T) {
+	detector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, true)
+	require.NoError(t, err)
+	plain := `{"choices":[{"delta":{"content":"hi"}}]}`
+	walked := `{"choices":[{"delta":{"content":"tool_calls"}}]}`
+	stream := "data: " + plain + "\n\ndata: " + walked + "\n\ndata: [DONE]\n\n"
+	require.False(t, detector.Observe([]byte(stream), true))
+	require.Equal(t, ResponseInspectionStats{
+		Payloads: 2, Walks: 1, WalkBytes: int64(len(walked)),
+	}, detector.Stats())
 }
