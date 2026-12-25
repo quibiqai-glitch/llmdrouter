@@ -587,31 +587,3 @@ func FuzzSanitizeDifferential(f *testing.F) {
 		})
 	})
 }
-
-func BenchmarkFindStripSanitize(b *testing.B) {
-	clean := json.RawMessage(`{"max_tokens":4,"extra_args":{"temperature":0.7,"top_p":0.9},"vllm_xargs":{"k":"v"}}`)
-	dirty := json.RawMessage(`{"max_tokens":4,"extra_args":{"kv_transfer_params":{"do_remote_prefill":true},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`)
-	backslash := json.RawMessage(`{"extra_args":{"k":"a\/b"},"vllm_xargs":{"k":"x\"y"}}`)
-	cases := []struct {
-		name  string
-		raw   json.RawMessage
-		strip bool
-	}{
-		{"find_clean_raw", clean, false},
-		{"find_backslash_raw", backslash, false},
-		{"find_dirty_raw", dirty, false},
-		{"strip_dirty_raw", dirty, true},
-	}
-	for _, tc := range cases {
-		b.Run(tc.name, func(b *testing.B) {
-			body := map[string]any{"model": "m", FieldSamplingParams: tc.raw}
-			b.ReportAllocs()
-			for b.Loop() {
-				if tc.strip {
-					body[FieldSamplingParams] = tc.raw
-				}
-				_ = nestedTransferParamsIn(body, tc.strip)
-			}
-		})
-	}
-}
