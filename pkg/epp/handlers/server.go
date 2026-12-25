@@ -43,6 +43,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // Director drives request scheduling and response lifecycle hooks.
@@ -485,6 +486,9 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 		return ctx.Err()
 	}
 	logger.Error(requestErr, "Failed to process request")
+	if e, ok := requestErr.(errcommon.Error); ok && e.Code == errcommon.ResourceExhausted {
+		eppmetrics.RecordCapacityRejection(e.Headers)
+	}
 	resp, err := envoy.BuildErrResponse(requestErr, sess.APIType(), sess.RequestID())
 	if err != nil {
 		return err

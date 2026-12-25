@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -519,6 +520,13 @@ func (c *call) reply(r *engine.LocalReply) *http.Response {
 	status := r.StatusCode
 	if status == 0 {
 		status = http.StatusOK
+	}
+	// Every locally answered reply in standalone mode funnels through here:
+	// engine local replies, eviction replies, and fail() errors (which build
+	// a LocalReply). Counting 429s at this single point matches the ext-proc
+	// hooks without double-counting; upstream responses never pass through.
+	if status == http.StatusTooManyRequests {
+		eppmetrics.RecordCapacityRejection(r.Headers)
 	}
 	if c.grpc {
 		code := r.GRPCCode

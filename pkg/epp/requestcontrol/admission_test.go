@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -498,15 +499,17 @@ func TestFlowControlAdmissionController_Admit(t *testing.T) {
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
 
 	testCases := []struct {
-		name            string
-		priority        int
-		fcOutcome       fctypes.QueueOutcome
-		fcErr           error
-		locatorPods     []fwkdl.Endpoint
-		expectErr       bool
-		expectErrCode   string
-		expectErrSubstr string
-		expectHeaders   map[string]string
+		name                string
+		priority            int
+		fcOutcome           fctypes.QueueOutcome
+		fcErr               error
+		locatorPods         []fwkdl.Endpoint
+		expectErr           bool
+		expectErrCode       string
+		expectErrSubstr     string
+		expectHeaders       map[string]string
+		expectRetryAfterMin int64
+		expectRetryAfterMax int64
 	}{
 		{
 			name:      "sheddable_dispatched",
@@ -531,17 +534,16 @@ func TestFlowControlAdmissionController_Admit(t *testing.T) {
 			expectHeaders:   map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
 		},
 		{
-			name:            "fc_reject_capacity_with_retry_after",
-			priority:        0,
-			fcOutcome:       fctypes.QueueOutcomeRejectedCapacity,
-			fcErr:           fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 7 * time.Second}),
-			expectErr:       true,
-			expectErrCode:   errcommon.ResourceExhausted,
-			expectErrSubstr: "queue at capacity",
-			expectHeaders: map[string]string{
-				errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated),
-				errcommon.RetryAfterHeaderKey:           "7",
-			},
+			name:                "fc_reject_capacity_with_retry_after",
+			priority:            0,
+			fcOutcome:           fctypes.QueueOutcomeRejectedCapacity,
+			fcErr:               fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 7 * time.Second}),
+			expectErr:           true,
+			expectErrCode:       errcommon.ResourceExhausted,
+			expectErrSubstr:     "queue at capacity",
+			expectHeaders:       map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			expectRetryAfterMin: 7,
+			expectRetryAfterMax: 8,
 		},
 		{
 			name:            "fc_reject_flow_limit",
@@ -673,6 +675,13 @@ func TestFlowControlAdmissionController_Admit(t *testing.T) {
 				if assert.ErrorAs(t, err, &e, "error should be of type errcommon.Error") {
 					assert.Equal(t, tc.expectErrCode, e.Code, "incorrect error code for scenario: %s", tc.name)
 					assert.Contains(t, e.Msg, tc.expectErrSubstr, "incorrect error message substring for scenario: %s", tc.name)
+					if tc.expectRetryAfterMax > 0 {
+						secs, err := strconv.ParseInt(e.Headers[errcommon.RetryAfterHeaderKey], 10, 64)
+						require.NoError(t, err, "retry-after header should be delta-seconds")
+						assert.GreaterOrEqual(t, secs, tc.expectRetryAfterMin)
+						assert.LessOrEqual(t, secs, tc.expectRetryAfterMax)
+						delete(e.Headers, errcommon.RetryAfterHeaderKey)
+					}
 					assert.Equal(t, tc.expectHeaders, e.Headers, "incorrect headers for scenario: %s", tc.name)
 				}
 			}
@@ -731,13 +740,14 @@ func TestTranslateFlowControlError(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name           string
-		err            error
-		ttlPoolEmpty   bool
-		wantCode       string
-		wantReason     string
-		wantRetryAfter string
-		wantNil        bool
+		name              string
+		err               error
+		ttlPoolEmpty      bool
+		wantCode          string
+		wantReason        string
+		wantRetryAfterMin int64
+		wantRetryAfterMax int64
+		wantNil           bool
 	}{
 		{
 			name:    "nil means dispatched and returns nil",
@@ -751,11 +761,12 @@ func TestTranslateFlowControlError(t *testing.T) {
 			wantReason: string(errcommon.RequestDroppedReasonSaturated),
 		},
 		{
-			name:           "capacity_rejection_with_retry_after_hint",
-			err:            fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 5 * time.Second}),
-			wantCode:       errcommon.ResourceExhausted,
-			wantReason:     string(errcommon.RequestDroppedReasonSaturated),
-			wantRetryAfter: "5",
+			name:              "capacity_rejection_with_retry_after_hint",
+			err:               fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 5 * time.Second}),
+			wantCode:          errcommon.ResourceExhausted,
+			wantReason:        string(errcommon.RequestDroppedReasonSaturated),
+			wantRetryAfterMin: 5,
+			wantRetryAfterMax: 6,
 		},
 		{
 			name:       "capacity_rejection_with_zero_hint_omits_retry_after",
@@ -764,10 +775,28 @@ func TestTranslateFlowControlError(t *testing.T) {
 			wantReason: string(errcommon.RequestDroppedReasonSaturated),
 		},
 		{
-			name:       "capacity_rejection_with_sub_second_hint_omits_retry_after",
-			err:        fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 500 * time.Millisecond}),
-			wantCode:   errcommon.ResourceExhausted,
-			wantReason: string(errcommon.RequestDroppedReasonSaturated),
+			name:              "capacity_rejection_with_sub_second_hint_rounds_up",
+			err:               fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 500 * time.Millisecond}),
+			wantCode:          errcommon.ResourceExhausted,
+			wantReason:        string(errcommon.RequestDroppedReasonSaturated),
+			wantRetryAfterMin: 1,
+			wantRetryAfterMax: 2,
+		},
+		{
+			name:              "capacity_rejection_at_hint_cap_stays_at_cap",
+			err:               fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 30 * time.Second}),
+			wantCode:          errcommon.ResourceExhausted,
+			wantReason:        string(errcommon.RequestDroppedReasonSaturated),
+			wantRetryAfterMin: 30,
+			wantRetryAfterMax: 30,
+		},
+		{
+			name:              "capacity_rejection_near_hint_cap_jitter_clamped_to_cap",
+			err:               fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 29 * time.Second}),
+			wantCode:          errcommon.ResourceExhausted,
+			wantReason:        string(errcommon.RequestDroppedReasonSaturated),
+			wantRetryAfterMin: 29,
+			wantRetryAfterMax: 30,
 		},
 		{
 			name:       "per-flow limit rejection returns 429 with its own reason",
@@ -874,13 +903,35 @@ func TestTranslateFlowControlError(t *testing.T) {
 				assert.Equal(t, tt.wantReason, e.Headers[errcommon.RequestDroppedReasonHeaderKey],
 					"drop reason header should match")
 			}
-			if tt.wantRetryAfter != "" {
-				assert.Equal(t, tt.wantRetryAfter, e.Headers[errcommon.RetryAfterHeaderKey],
-					"retry-after header should match")
+			if tt.wantRetryAfterMax > 0 {
+				secs, err := strconv.ParseInt(e.Headers[errcommon.RetryAfterHeaderKey], 10, 64)
+				require.NoError(t, err, "retry-after header should be delta-seconds")
+				assert.GreaterOrEqual(t, secs, tt.wantRetryAfterMin, "retry-after is never below the projection")
+				assert.LessOrEqual(t, secs, tt.wantRetryAfterMax, "retry-after jitter is bounded")
 			} else {
 				assert.NotContains(t, e.Headers, errcommon.RetryAfterHeaderKey,
 					"retry-after header should be omitted")
 			}
 		})
+	}
+}
+
+// TestTranslateFlowControlErrorRetryAfterCap pins the 30s bound on the
+// emitted header over many jitter draws: a hint at the flow-control cap is
+// emitted unjittered, and a hint just below it never jitters past the cap.
+func TestTranslateFlowControlErrorRetryAfterCap(t *testing.T) {
+	t.Parallel()
+
+	for _, hint := range []time.Duration{29 * time.Second, 30 * time.Second} {
+		for range 200 {
+			err := fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: hint})
+			result := translateFlowControlError(err, func() bool { return false })
+			var e errcommon.Error
+			require.ErrorAs(t, result, &e)
+			secs, parseErr := strconv.ParseInt(e.Headers[errcommon.RetryAfterHeaderKey], 10, 64)
+			require.NoError(t, parseErr)
+			assert.GreaterOrEqual(t, secs, int64(hint/time.Second), "retry-after is never below the projection")
+			assert.LessOrEqual(t, secs, int64(30), "retry-after jitter must not breach the 30s emitted-delay cap")
+		}
 	}
 }

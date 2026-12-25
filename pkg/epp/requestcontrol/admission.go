@@ -373,7 +373,10 @@ func translateFlowControlError(err error, poolEmpty func() bool) error {
 		headers := map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)}
 		var capErr *types.QueueCapacityError
 		if errors.As(err, &capErr) {
-			if secs := int64(capErr.RetryAfterHint / time.Second); secs > 0 {
+			// The flow-control hint is capped at 30s as a bound on the emitted
+			// delay; jitter must not push the header past that bound, so at the
+			// cap the hint is emitted unjittered.
+			if secs := min(errcommon.RetryAfterSeconds(capErr.RetryAfterHint), int64(30)); secs > 0 {
 				headers[errcommon.RetryAfterHeaderKey] = strconv.FormatInt(secs, 10)
 			}
 		}
