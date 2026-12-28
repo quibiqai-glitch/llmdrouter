@@ -109,6 +109,7 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 		`[1,"a"]`, `["a",1]`, `[1,null]`, `[ 1 , 2 ]`,
 		`[9007199254740992]`, `[9007199254740993]`,
 		`[10000000000e-9]`, `[12345.000]`, `[0.0]`,
+		`[2147483648]`, `[3000000000]`,
 	}
 	for i, input := range corpus {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
@@ -138,9 +139,27 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 		})
 	}
 	// Inputs the decoded oracle cannot even unmarshal must still reject.
-	for _, input := range []string{`[1e999]`, `[01]`, `[+1]`, `[1,]`, `"x"`, `123`, `null`, ``} {
+	for _, input := range []string{`[01]`, `[+1]`, `[1,]`, `"x"`, `123`, `null`, ``} {
 		if _, err := ParseTokenIDList([]byte(input)); err == nil {
 			t.Fatalf("ParseTokenIDList(%q) accepted, want error", input)
+		}
+	}
+	// The overflow element error names its index and the number.
+	_, err := ParseTokenIDList([]byte(`[1e999]`))
+	if err == nil || !strings.Contains(err.Error(), "token id at index 0:") ||
+		!strings.Contains(err.Error(), "cannot unmarshal number 1e999") {
+		t.Fatalf("ParseTokenIDList([1e999]) err = %v, want index 0 overflow error", err)
+	}
+	// Trailing data after the closing bracket is rejected; trailing
+	// whitespace is not.
+	for _, input := range []string{`[1]junk`, `[]junk`, `[1] [2]`, `[1],`, `[] []`} {
+		if _, err := ParseTokenIDList([]byte(input)); err == nil {
+			t.Fatalf("ParseTokenIDList(%q) accepted, want trailing data error", input)
+		}
+	}
+	for _, input := range []string{"[1] \n\t", " [] "} {
+		if _, err := ParseTokenIDList([]byte(input)); err != nil {
+			t.Fatalf("ParseTokenIDList(%q) err = %v, want nil", input, err)
 		}
 	}
 }

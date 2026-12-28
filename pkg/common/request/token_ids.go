@@ -56,14 +56,17 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 		return nil, fmt.Errorf("expected JSON array of token ids, got %s", RawJSONTypeName(data))
 	}
 	i = skipJSONSpace(data, i+1)
-	// Size from the actual element count: commas inside a string or nested
-	// value must not amplify the allocation before that element is rejected.
-	count, ok := JSONArrayLen(data)
-	if !ok {
-		count = 0
-	}
-	ids := make([]uint32, 0, count)
+	// Reserve from input size in one walk: an element plus its separator
+	// averages at least six bytes for typical token IDs, and the cap keeps
+	// the speculative allocation at most two thirds of the input size, so
+	// commas inside a rejected string element cannot amplify it. Append
+	// growth covers denser arrays.
+	hint := min(len(data)/6+1, 1<<17)
+	ids := make([]uint32, 0, hint)
 	if i < len(data) && data[i] == ']' {
+		if skipJSONSpace(data, i+1) != len(data) {
+			return nil, fmt.Errorf("trailing data after JSON array of token ids")
+		}
 		return ids, nil
 	}
 	for index := 0; ; index++ {
@@ -77,6 +80,9 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 			return nil, fmt.Errorf("unexpected end of JSON array of token ids")
 		}
 		if data[i] == ']' {
+			if skipJSONSpace(data, i+1) != len(data) {
+				return nil, fmt.Errorf("trailing data after JSON array of token ids")
+			}
 			return ids, nil
 		}
 		if data[i] != ',' {
@@ -85,6 +91,11 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 		i = skipJSONSpace(data, i+1)
 	}
 }
+
+// maxFastTokenID bounds the digit-scan fast path in parseRawTokenID to the
+// values the decoded read accepts: at most MaxUint32, and at most MaxInt
+// where int is 32 bits.
+const maxFastTokenID = min(math.MaxInt, math.MaxUint32)
 
 // parseRawTokenID reads the element at data[i] as a token ID, returning the
 // offset just past it. Plain decimal integers are scanned digit by digit;
@@ -96,14 +107,16 @@ func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 		j := i
 		for j < len(data) && data[j] >= '0' && data[j] <= '9' {
 			value = value*10 + uint64(data[j]-'0')
-			if value > math.MaxUint32 {
+			if value > maxFastTokenID {
 				break
 			}
 			j++
 		}
 		// A delimiter must end the digits; float forms and overflow fall
-		// through to the decoded read and its float64 semantics.
-		if value <= math.MaxUint32 && j < len(data) && isJSONNumberDelimiter(data[j]) && !(data[i] == '0' && j-i > 1) {
+		// through to the decoded read and its float64 semantics. The fast
+		// bound is MaxInt on 32-bit platforms, where the decoded read
+		// rejects values above it even though they fit uint32.
+		if value <= maxFastTokenID && j < len(data) && isJSONNumberDelimiter(data[j]) && !(data[i] == '0' && j-i > 1) {
 			return uint32(value), j, nil //#nosec G115 -- guarded by [0, MaxUint32] above
 		}
 	}
