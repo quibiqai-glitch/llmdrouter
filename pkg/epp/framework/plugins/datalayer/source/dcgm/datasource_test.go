@@ -346,8 +346,8 @@ func TestDCGMDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 		assert.False(t, ok, escape)
 		assert.Equal(t, int32(24), pollSlots(src, metas8, 3), escape+": escape restores per-rank fetches")
 	}
-	assert.Equal(t, int32(1), pollSlots(mk(withPort(`"interval":"200ms","sharedScrapeTTL":"100ms"`)), metas8, 1),
-		"explicit TTL honoured, not upgraded to auto")
+	assert.Equal(t, int32(1), pollSlots(mk(withPort(`"interval":"20s","sharedScrapeTTL":"10s"`)), metas8, 3),
+		"explicit TTL honoured, not upgraded to auto (auto would fetch once per slot)")
 	assert.Equal(t, int32(3), pollSlots(mk(withPort("")), metas8[:1], 3), "lone rank fetches per slot, as without sharing")
 	twoHosts := append(ranks("127.0.0.1", 4), ranks("127.0.0.2", 4)...)
 	assert.Equal(t, int32(6), pollSlots(mk(withPort("")), twoHosts, 3), "two hosts x 4 ranks: one fetch per host per slot")
