@@ -274,7 +274,6 @@ func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	assert.Equal(t, int32(24), pollSlots(mk(`{}`), perRank, 3), "one port per rank: no sharing across ports")
 }
 
-
 // BenchmarkModelsAutoSharedScrape measures one scrape slot for 8 ranks
 // behind one models URL against a counting server with a fixed 5ms handler
 // delay (one RTT). Ranks poll concurrently, as the runtime does, so wall

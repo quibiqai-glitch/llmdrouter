@@ -24,8 +24,8 @@ import (
 	nethttp "net/http"
 	"net/http/httptest"
 	"strconv"
-	"sync"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -362,7 +362,6 @@ func TestDCGMDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	assert.Equal(t, int32(3), pollSlots(mk(withPort(`"useNodeAddress":true`)), nodePods, 3),
 		"useNodeAddress: 8 pods on one node share one fetch per slot")
 }
-
 
 // BenchmarkDCGMAutoSharedScrape is the DCGM twin of
 // BenchmarkModelsAutoSharedScrape: 8 ranks, one URL, counting server with a
