@@ -17,6 +17,7 @@ limitations under the License.
 package profiling
 
 import (
+	"net/http"
 	"runtime"
 	"testing"
 )
@@ -30,5 +31,16 @@ func TestPprofHandlersKeepsMutexProfileFraction(t *testing.T) {
 	}
 	if got := runtime.SetMutexProfileFraction(-1); got != 5 {
 		t.Errorf("mutex profile fraction after PprofHandlers() = %d, want 5", got)
+	}
+}
+
+var pprofHandlersSink map[string]http.Handler
+
+// BenchmarkPprofHandlers measures handler-map construction, the only work
+// adding an endpoint adds at startup; serving a profile is on demand.
+func BenchmarkPprofHandlers(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		pprofHandlersSink = PprofHandlers()
 	}
 }
