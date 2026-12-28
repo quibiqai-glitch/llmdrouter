@@ -79,6 +79,8 @@ EXTRA_SELECTION=${EXTRA_SELECTION:-}
 # races producers against consumers): both moved in A/A runs.
 # Format: <package>|<benchmark regex>
 SELECTION=(
+  "pkg/epp/framework/plugins/requesthandling/parsers/anthropic|BenchmarkExtractUsage/.*"
+  "pkg/coordinator/steps/asyncbroker|BenchmarkCheckFetchParams/.*"
   "pkg/kvcache/kvblock|BenchmarkInMemoryIndexLookup/keys=3750/pods=8/filtered=false|BenchmarkTokensToKVBlockKeysXXH64"
   "pkg/epp/flowcontrol/queue|BenchmarkQueues/PriorityQueue/AddPeekRemove|BenchmarkQueues/PriorityQueue/AddRemove|BenchmarkQueues/PriorityQueue/BulkAddThenBulkRemove"
   "pkg/common/request|BenchmarkDecodeRequestBody/Chat64KiB|BenchmarkMarshalRequestBody/Chat64KiB_PrefillDecode/MarshalRequestBody"

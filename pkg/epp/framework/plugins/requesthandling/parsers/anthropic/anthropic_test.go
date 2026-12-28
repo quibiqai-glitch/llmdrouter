@@ -1466,3 +1466,26 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 		})
 	}
 }
+
+var extractUsageSink *request.Usage
+
+func BenchmarkExtractUsage(b *testing.B) {
+	bodies := map[string][]byte{
+		"small":            []byte(`{"content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":5,"output_tokens":1}}`),
+		"large64k_usage":   []byte(`{"content":"` + strings.Repeat("a", 64<<10) + `","usage":{"input_tokens":5,"output_tokens":1}}`),
+		"large64k_noUsage": []byte(`{"content":"` + strings.Repeat("a", 64<<10) + `"}`),
+	}
+	for name, body := range bodies {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				u, err := extractUsage(body)
+				if err != nil {
+					b.Fatal(err)
+				}
+				extractUsageSink = u
+			}
+		})
+	}
+}
