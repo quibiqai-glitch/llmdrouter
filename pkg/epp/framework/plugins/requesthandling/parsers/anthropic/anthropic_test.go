@@ -1479,6 +1479,9 @@ func TestExtractUsageParity(t *testing.T) {
 	deep := `{"content":` + strings.Repeat("[", 10001) + strings.Repeat("]", 10001) + `,"usage":{"input_tokens":5}}`
 	deepOK := `{"content":` + strings.Repeat("[", 9999) + strings.Repeat("]", 9999) + `,"usage":{"input_tokens":5,"output_tokens":1}}`
 	deepUsage := `{"usage":{"x":` + strings.Repeat("[", 9997) + strings.Repeat("]", 9997) + `,"input_tokens":5,"output_tokens":1}}`
+	deepBoundary := `{"content":` + strings.Repeat("[", 10000) + strings.Repeat("]", 10000) + `,"usage":{"input_tokens":5}}`
+	deepUsageOK := `{"usage":{"x":` + strings.Repeat("[", 9998) + strings.Repeat("]", 9998) + `,"input_tokens":5,"output_tokens":1}}`
+	deepUsageBoundary := `{"usage":{"x":` + strings.Repeat("[", 9999) + strings.Repeat("]", 9999) + `,"input_tokens":5}}`
 	largeNoUsage := `{"content":"` + strings.Repeat("a", 64<<10) + `"}`
 	largeUsage := `{"content":"` + strings.Repeat("a", 64<<10) + `","usage":{"input_tokens":5,"output_tokens":1}}`
 	tests := []struct {
@@ -1562,6 +1565,13 @@ func TestExtractUsageParity(t *testing.T) {
 		{name: "overflow in case variant count value errors", body: `{"usage":{"Input_Tokens":1e999,"input_tokens":5}}`, wantErr: true},
 		{name: "extra usage fields tolerated", body: `{"usage":{"input_tokens":5,"output_tokens":1,"service_tier":"standard","cache_creation":{"ephemeral_5m_input_tokens":3}}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
 		{name: "deep nesting inside usage extra field accepted", body: deepUsage, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "nesting at depth limit errors", body: deepBoundary, wantErr: true},
+		{name: "deep nesting inside usage extra field at limit accepted", body: deepUsageOK, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "nesting inside usage extra field past limit errors", body: deepUsageBoundary, wantErr: true},
+		{name: "duplicate keys inside usage extra object accepted", body: `{"usage":{"x":{"a":1,"a":2},"input_tokens":5,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "duplicate keys inside count object accepted", body: `{"usage":{"input_tokens":{"a":1,"a":2},"output_tokens":1}}`, want: &request.Usage{CompletionTokens: 1, TotalTokens: 1}},
+		{name: "invalid utf8 inside usage extra value accepted", body: "{\"usage\":{\"x\":\"\xff\",\"input_tokens\":5,\"output_tokens\":1}}", want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "invalid utf8 inside count object value accepted", body: "{\"usage\":{\"input_tokens\":{\"a\":\"\xff\"},\"output_tokens\":1}}", want: &request.Usage{CompletionTokens: 1, TotalTokens: 1}},
 		{name: "truncated usage errors", body: `{"usage":{`, wantErr: true},
 		{name: "invalid escape inside usage errors", body: `{"usage":{"x":"\x"}}`, wantErr: true},
 		{name: "underflow count accepted", body: `{"usage":{"input_tokens":1e-999,"output_tokens":1}}`, want: &request.Usage{CompletionTokens: 1, TotalTokens: 1}},
