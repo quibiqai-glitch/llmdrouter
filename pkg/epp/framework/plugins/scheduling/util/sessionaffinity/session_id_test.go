@@ -802,6 +802,29 @@ func TestResolveSessionID_BoundsLongIdentifiers(t *testing.T) {
 			t.Errorf("literal hashed form = %q, want %q", got, hashOf(literal))
 		}
 	})
+
+	// The bound counts bytes, the unit retained as a binding key: 64
+	// two-byte runes sit exactly at it and pass through, 65 hash.
+	t.Run("bound_counts_bytes_not_runes", func(t *testing.T) {
+		atBoundRunes := strings.Repeat("é", 64)
+		if got := fromHeader(atBoundRunes); got != atBoundRunes {
+			t.Errorf("ResolveSessionID(%d bytes) = %q, want unchanged", len(atBoundRunes), got)
+		}
+		overBoundRunes := strings.Repeat("é", 65)
+		if got := fromHeader(overBoundRunes); got != hashOf(overBoundRunes) {
+			t.Errorf("ResolveSessionID(%d bytes) = %q, want %q", len(overBoundRunes), got, hashOf(overBoundRunes))
+		}
+	})
+
+	// Only the exact lowercase prefix the hashed form carries is rehashed;
+	// a differently-cased short identifier cannot collide with it and is
+	// returned unchanged.
+	t.Run("uppercase_prefix_is_unchanged", func(t *testing.T) {
+		upper := "SHA256:" + strings.Repeat("a", 64)
+		if got := fromHeader(upper); got != upper {
+			t.Errorf("ResolveSessionID(%q) = %q, want unchanged", upper, got)
+		}
+	})
 }
 
 func TestSessionIDConfig_ApplyDefaults(t *testing.T) {
