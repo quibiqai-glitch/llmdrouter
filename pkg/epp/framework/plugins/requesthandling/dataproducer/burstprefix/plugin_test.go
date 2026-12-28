@@ -582,7 +582,7 @@ func BenchmarkCancelChurnCompaction(b *testing.B) {
 				b.StartTimer()
 				for i := 0; i < tc.k; i++ {
 					mu.Lock()
-					if !entries[i].cancelled.Swap(true) {
+					if !entries[live-1].cancelled.Swap(true) {
 						live--
 						if len(entries) > 2*live {
 							entries = slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
