@@ -1446,6 +1446,64 @@ func TestResponseWriter_NonStreamingRewriteCapReadFrom(t *testing.T) {
 	}
 }
 
+// writerToReader records whether ReadFrom used its io.WriterTo fast path,
+// which submits the whole body in one Write, and the largest Read buffer
+// it was offered.
+type writerToReader struct {
+	body          string
+	writeToCalled bool
+	maxRead       int
+}
+
+func (r *writerToReader) Read(p []byte) (int, error) {
+	r.maxRead = max(r.maxRead, len(p))
+	if len(r.body) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.body)
+	r.body = r.body[n:]
+	return n, nil
+}
+
+func (r *writerToReader) WriteTo(w io.Writer) (int64, error) {
+	r.writeToCalled = true
+	n, err := io.WriteString(w, r.body)
+	r.body = ""
+	return int64(n), err
+}
+
+// A WriterTo source must not bypass the pooled scratch buffer: submitting
+// the whole body at once lets a strings.Reader convert it to a body-sized
+// []byte. ReadFrom reads through the 8 KiB scratch instead, so a body past
+// the cap still spills verbatim in bounded chunks.
+func TestResponseWriter_NonStreamingRewriteCapReadFromWriterToBounded(t *testing.T) {
+	withTestMaxObserveBytes(t)
+
+	body := paddedUsageBody(4 * (8 << 10))
+	src := &writerToReader{body: body}
+	base := &readerFromResponseWriter{}
+	writer, finalize := NewCachedTokensResponseWriter(base, 7, false)
+	n, err := writer.(io.ReaderFrom).ReadFrom(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.writeToCalled {
+		t.Error("ReadFrom used the source WriterTo fast path, bypassing the scratch buffer")
+	}
+	if src.maxRead > 8<<10 {
+		t.Errorf("largest Read buffer = %d bytes, want at most %d", src.maxRead, 8<<10)
+	}
+	if n != int64(len(body)) {
+		t.Errorf("ReadFrom() = %d, want %d", n, len(body))
+	}
+	if err := finalize(); err != nil {
+		t.Fatal(err)
+	}
+	if base.body.String() != body {
+		t.Errorf("body past cap not forwarded verbatim: got %d bytes, want %d", base.body.Len(), len(body))
+	}
+}
+
 // failingReader returns its whole body, then a read error instead of EOF.
 type failingReader struct{ body string }
 

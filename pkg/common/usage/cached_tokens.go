@@ -224,7 +224,11 @@ func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Re
 		clear(*scratch)
 		readFromScratchPool.Put(scratch)
 	}()
-	n, err := io.CopyBuffer(cachedTokensStreamWriter{write: r.write, forward: next}, src, *scratch)
+	// Hide any io.WriterTo on src: CopyBuffer would otherwise hand it the
+	// whole body at once, and a strings.Reader submitting through
+	// io.WriteString converts that to a body-sized []byte, defeating both
+	// the scratch bound and the collect cap.
+	n, err := io.CopyBuffer(cachedTokensStreamWriter{write: r.write, forward: next}, struct{ io.Reader }{src}, *scratch)
 	if err != nil {
 		if !r.rewriteOverflow {
 			// Nothing forwarded yet; keep pre-call bytes, as the whole-body read did.
