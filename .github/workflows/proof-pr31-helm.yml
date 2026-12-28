@@ -1,6 +1,8 @@
 name: PR31 Helm NetworkPolicy Matrix Proof
 on:
   workflow_dispatch:
+  push:
+    branches: [agent/proof-pr31-helm-matrix]
 permissions:
   contents: read
 jobs:
