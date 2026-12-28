@@ -95,15 +95,17 @@ func (e Error) Error() string {
 
 // asError returns the first Error in err's chain, in value or pointer
 // form, in chain order: a joined error is searched branch by branch, so
-// errors.Join(&Error{...}, Error{...}) yields the pointer branch.
+// errors.Join(&Error{...}, Error{...}) yields the pointer branch. A
+// wrapper exposing the Error only through an As method is probed at its
+// own position in the chain, so branch order holds for it too.
 // Wrapping an Error therefore keeps its code, message, and headers; the
 // wrapper's own text is not part of the client answer.
 func asError(err error) (Error, bool) {
 	if e, ok := firstError(err); ok {
 		return e, true
 	}
-	// A wrapper exposing the Error only through an As method is not
-	// reachable by unwrapping; errors.As honours it.
+	// Unreachable while firstError probes As methods, but kept so a
+	// future walk change cannot silently drop As-only wrappers.
 	var e Error
 	if errors.As(err, &e) {
 		return e, true
@@ -125,6 +127,16 @@ func firstError(err error) (Error, bool) {
 		case *Error:
 			if e != nil {
 				return *e, true
+			}
+		}
+		if as, ok := err.(interface{ As(any) bool }); ok {
+			var e Error
+			if as.As(&e) {
+				return e, true
+			}
+			var p *Error
+			if as.As(&p) && p != nil {
+				return *p, true
 			}
 		}
 		if multi, ok := err.(interface{ Unwrap() []error }); ok {
@@ -297,17 +309,21 @@ func validHeaders(headers map[string]string) map[string]string {
 	}
 	if len(headers) > maxErrorHeaderScan {
 		contract := make(map[string]string, 2)
-		for key := range headers {
-			if headerPriority(key) < 2 {
+		for key, value := range headers {
+			// Validate during selection: an invalid preferred variant
+			// must not discard a valid one, because the keep loop
+			// below would drop the invalid candidate and the valid
+			// variant would already be gone.
+			if headerPriority(key) < 2 && validHeader(key, value) {
 				lower := strings.ToLower(key)
 				if prev, ok := contract[lower]; !ok || key < prev {
 					contract[lower] = key
 				}
 			}
 		}
-		// Exact spelling wins over any case variant.
+		// Exact spelling wins over any case variant, when it is valid.
 		for _, name := range []string{RetryAfterHeaderKey, RequestDroppedReasonHeaderKey} {
-			if _, ok := headers[name]; ok {
+			if value, ok := headers[name]; ok && validHeader(name, value) {
 				contract[name] = name
 			}
 		}
@@ -363,6 +379,14 @@ func headerPriority(key string) int {
 		return 1
 	}
 	return 2
+}
+
+// validHeader reports whether a header is within the per-header bounds
+// and serializable. The total-bytes bound is the keep loop's concern.
+func validHeader(key, value string) bool {
+	return len(key) <= maxErrorHeaderKeyBytes &&
+		len(value) <= maxErrorHeaderValueBytes &&
+		validHeaderKey(key) && validHeaderValue(value)
 }
 
 func validHeaderKey(key string) bool {

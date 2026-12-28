@@ -346,8 +346,9 @@ func TestBuildErrResponse_WrappedHeadersEmitted(t *testing.T) {
 	if len(setHeaders) != 1 || setHeaders[0].GetHeader().GetKey() != reqcommon.HeaderContentType {
 		t.Errorf("headers = %v, want content-type only", setHeaders)
 	}
-	if body := string(ir.GetBody()); body == "" || len(body) > 200 {
-		t.Errorf("body = %q, want the short sanitized envelope", body)
+	wantBody := `{"error":{"message":"model server error (request_id: req-1)","type":"server_error","code":502}}`
+	if body := string(ir.GetBody()); body != wantBody {
+		t.Errorf("body = %s, want exact sanitized envelope %s", body, wantBody)
 	}
 
 	rejected := fmt.Errorf("admission: %w", errcommon.Error{

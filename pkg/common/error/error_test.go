@@ -524,3 +524,118 @@ func TestFormatError_JoinedFirstBranch(t *testing.T) {
 		t.Errorf("joined pointer-first: resp = %+v err %v, want 429 retry-after=7", resp, err)
 	}
 }
+
+// A flood whose preferred contract variant is invalid keeps the valid
+// variant instead: selection validates candidates, so the keep loop
+// never sees only the invalid one.
+func TestFormatError_HeaderFloodInvalidPreferredVariant(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		headers map[string]string
+		wantKey string
+	}{
+		{name: "exact_invalid_variant_valid", wantKey: "Retry-After", headers: map[string]string{
+			RetryAfterHeaderKey: "5\x01", "Retry-After": "7"}},
+		{name: "exact_oversized_variant_valid", wantKey: "Retry-After", headers: map[string]string{
+			RetryAfterHeaderKey: strings.Repeat("9", 2049), "Retry-After": "7"}},
+		{name: "smaller_variant_invalid", wantKey: "retry-After", headers: map[string]string{
+			"RETRY-AFTER": "5\x01", "retry-After": "7"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			headers := tt.headers
+			for i := range 5000 {
+				headers[fmt.Sprintf("aaa-%04d", i)] = "v"
+			}
+			got, err := FormatError(Error{Code: ResourceExhausted, Msg: "x", Headers: headers},
+				reqcommon.APITypeCompletions, "")
+			if err != nil || len(got.Headers) != 1 || got.Headers[tt.wantKey] != "7" {
+				t.Errorf("headers = %v err %v, want only %s=7", got.Headers, err, tt.wantKey)
+			}
+		})
+	}
+}
+
+// The total-bytes bound admits exactly 8192 bytes of key+value and
+// drops the header that crosses it, while a smaller later header fits.
+func TestFormatError_HeaderTotalBytesBoundary(t *testing.T) {
+	base := map[string]string{
+		"a": strings.Repeat("v", 2048),
+		"b": strings.Repeat("v", 2048),
+		"c": strings.Repeat("v", 2048),
+	}
+	// 3*(1+2048) + (1+2044) = 8192 exactly; "e" crosses the bound.
+	exact := maps.Clone(base)
+	exact["d"] = strings.Repeat("v", 2044)
+	exact["e"] = "v"
+	got, err := FormatError(Error{Code: ResourceExhausted, Msg: "x", Headers: exact},
+		reqcommon.APITypeCompletions, "")
+	if err != nil || len(got.Headers) != 4 {
+		t.Fatalf("exact total: headers = %d err %v, want 4 kept", len(got.Headers), err)
+	}
+	if _, ok := got.Headers["d"]; !ok {
+		t.Errorf("exact total: d dropped, want kept at exactly 8192 bytes")
+	}
+	if _, ok := got.Headers["e"]; ok {
+		t.Errorf("exact total: e kept, want dropped over the bound")
+	}
+	// One byte more and "d" is dropped; the small "e" then fits.
+	over := maps.Clone(base)
+	over["d"] = strings.Repeat("v", 2045)
+	over["e"] = "v"
+	got, err = FormatError(Error{Code: ResourceExhausted, Msg: "x", Headers: over},
+		reqcommon.APITypeCompletions, "")
+	if err != nil || len(got.Headers) != 4 {
+		t.Fatalf("over total: headers = %d err %v, want 4 kept", len(got.Headers), err)
+	}
+	if _, ok := got.Headers["d"]; ok {
+		t.Errorf("over total: d kept, want dropped at 8193 bytes")
+	}
+	if _, ok := got.Headers["e"]; !ok {
+		t.Errorf("over total: e dropped, want kept once d is skipped")
+	}
+}
+
+type asValueWrapper struct{ e Error }
+
+func (w asValueWrapper) Error() string { return "as value wrapper" }
+
+func (w asValueWrapper) As(target any) bool {
+	if p, ok := target.(*Error); ok {
+		*p = w.e
+		return true
+	}
+	return false
+}
+
+type asPointerWrapper struct{ e *Error }
+
+func (w asPointerWrapper) Error() string { return "as pointer wrapper" }
+
+func (w asPointerWrapper) As(target any) bool {
+	if p, ok := target.(**Error); ok {
+		*p = w.e
+		return true
+	}
+	return false
+}
+
+// Wrappers exposing an Error only through As resolve in branch order,
+// like unwrap-reachable errors: the first joined branch wins in either
+// form.
+func TestFormatError_JoinedAsOnlyFirstBranch(t *testing.T) {
+	pointerFirst := asPointerWrapper{e: &Error{Code: ResourceExhausted, Msg: "pointer branch",
+		Headers: map[string]string{RetryAfterHeaderKey: "7"}}}
+	valueSecond := asValueWrapper{e: Error{Code: BadRequest, Msg: "value branch"}}
+	if got := CanonicalCode(errors.Join(pointerFirst, valueSecond)); got != ResourceExhausted {
+		t.Errorf("pointer-first As-only join: CanonicalCode = %q, want %q", got, ResourceExhausted)
+	}
+	if got := CanonicalCode(errors.Join(valueSecond, pointerFirst)); got != BadRequest {
+		t.Errorf("value-first As-only join: CanonicalCode = %q, want %q", got, BadRequest)
+	}
+	resp, err := FormatError(errors.Join(pointerFirst, valueSecond),
+		reqcommon.APITypeCompletions, "req-1")
+	if err != nil || resp.StatusCode != http.StatusTooManyRequests ||
+		resp.Headers[RetryAfterHeaderKey] != "7" {
+		t.Errorf("joined As-only pointer-first: resp = %+v err %v, want 429 retry-after=7", resp, err)
+	}
+}
