@@ -1280,3 +1280,614 @@ func TestOptionsApply_MatchesResponseWriter(t *testing.T) {
 		})
 	}
 }
+
+const testMaxObserveBytes = 128
+
+// withTestMaxObserveBytes lowers the collect cap for one test and restores
+// it afterwards. Tests using it must not run in parallel: the cap is a
+// package variable.
+func withTestMaxObserveBytes(t *testing.T) {
+	t.Helper()
+	oldCap := maxObserveBytes
+	maxObserveBytes = testMaxObserveBytes
+	t.Cleanup(func() { maxObserveBytes = oldCap })
+}
+
+// paddedUsageBody returns a JSON document of exactly size bytes whose usage
+// block reports 49 cached tokens, so a rewrite to 7 is visible.
+func paddedUsageBody(size int) string {
+	const head = `{"pad":"`
+	const tail = `","usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":49}}}`
+	return head + strings.Repeat("x", size-len(head)-len(tail)) + tail
+}
+
+// A non-streaming rewrite body is collected only up to maxObserveBytes,
+// counting cumulative body bytes however they are chunked. At or below the
+// cap it is rewritten as before; past the cap the buffered prefix and every
+// later byte are forwarded unchanged before the flush, no count is injected,
+// and the observer is not called.
+func TestResponseWriter_NonStreamingRewriteCap(t *testing.T) {
+	withTestMaxObserveBytes(t)
+
+	tests := []struct {
+		name  string
+		size  int
+		chunk int // bytes per Write; 0 is one Write, -1 straddles the cap
+	}{
+		{name: "cap_minus_1_single_write", size: maxObserveBytes - 1},
+		{name: "cap_single_write", size: maxObserveBytes},
+		{name: "cap_plus_1_single_write", size: maxObserveBytes + 1},
+		{name: "cap_plus_1_small_writes", size: maxObserveBytes + 1, chunk: 7},
+		{name: "cap_plus_1_straddling_writes", size: maxObserveBytes + 1, chunk: -1},
+		{name: "four_caps_small_writes", size: 4 * maxObserveBytes, chunk: 7},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body := paddedUsageBody(test.size)
+			if len(body) != test.size {
+				t.Fatalf("fixture is %d bytes, want %d", len(body), test.size)
+			}
+			cached, observed := 7, 0
+			recorder := httptest.NewRecorder()
+			recorder.Header().Set("Content-Length", "9999")
+			writer, finalize := NewResponseWriter(recorder, Options{
+				CachedTokens: &cached,
+				OnUsage:      func(map[string]any) { observed++ },
+			}, false)
+
+			rest := body
+			for _, size := range []int{maxObserveBytes - 10, 9, 1, 1} {
+				if test.chunk != -1 {
+					break
+				}
+				writeChunk(t, writer, rest[:size])
+				rest = rest[size:]
+			}
+			for len(rest) > 0 {
+				size := len(rest)
+				if test.chunk > 0 {
+					size = min(test.chunk, len(rest))
+				}
+				writeChunk(t, writer, rest[:size])
+				rest = rest[size:]
+			}
+
+			if test.size <= maxObserveBytes {
+				if recorder.Body.Len() != 0 {
+					t.Fatalf("body at or below cap forwarded before flush: %s", recorder.Body.String())
+				}
+			} else if recorder.Body.String() != body {
+				t.Fatalf("body past cap not spilled verbatim before flush: %q", recorder.Body.String())
+			}
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+			// Result is the wire snapshot at header commit: deleting
+			// Content-Length after the first forwarded byte would still
+			// clear the live map but leave the stale value on the wire.
+			result := recorder.Result()
+			if got := result.Header.Get("Content-Length"); got != "" {
+				t.Errorf("wire Content-Length = %q, want deleted before commit", got)
+			}
+			if result.StatusCode != http.StatusOK {
+				t.Errorf("wire status = %d, want %d", result.StatusCode, http.StatusOK)
+			}
+			if test.size <= maxObserveBytes {
+				if got := cachedTokensOf(t, recorder.Body.Bytes()); got != 7 {
+					t.Errorf("cached_tokens = %d, want 7 (rewritten at or below cap)", got)
+				}
+				if observed != 1 {
+					t.Errorf("observer called %d times, want 1", observed)
+				}
+			} else {
+				if recorder.Body.String() != body {
+					t.Errorf("body past cap = %q, want upstream bytes verbatim", recorder.Body.String())
+				}
+				if observed != 0 {
+					t.Errorf("observer called %d times past cap, want 0", observed)
+				}
+			}
+		})
+	}
+}
+
+// chunkReader hides any io.WriterTo on the source and returns at most max
+// bytes per Read, so ReadFrom collects through its copy buffer.
+type chunkReader struct {
+	body string
+	max  int
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(r.body) == 0 {
+		return 0, io.EOF
+	}
+	n := min(r.max, len(p), len(r.body))
+	copy(p, r.body[:n])
+	r.body = r.body[n:]
+	return n, nil
+}
+
+func TestResponseWriter_NonStreamingRewriteCapReadFrom(t *testing.T) {
+	withTestMaxObserveBytes(t)
+
+	for _, size := range []int{maxObserveBytes, maxObserveBytes + 1, 4 * maxObserveBytes} {
+		body := paddedUsageBody(size)
+		for name, src := range map[string]io.Reader{
+			"writer_to":    strings.NewReader(body),
+			"chunk_reader": &chunkReader{body: body, max: 7},
+		} {
+			t.Run(name, func(t *testing.T) {
+				base := &readerFromResponseWriter{}
+				writer, finalize := NewCachedTokensResponseWriter(base, 7, false)
+				readerFrom, ok := writer.(io.ReaderFrom)
+				if !ok {
+					t.Fatal("wrapped writer dropped io.ReaderFrom")
+				}
+				n, err := readerFrom.ReadFrom(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n != int64(size) {
+					t.Errorf("ReadFrom() = %d, want %d", n, size)
+				}
+				if err := finalize(); err != nil {
+					t.Fatal(err)
+				}
+				if size <= maxObserveBytes {
+					if got := cachedTokensOf(t, base.body.Bytes()); got != 7 {
+						t.Errorf("cached_tokens = %d, want 7 (rewritten at or below cap)", got)
+					}
+				} else if base.body.String() != body {
+					t.Errorf("body past cap = %q, want upstream bytes verbatim", base.body.String())
+				}
+			})
+		}
+	}
+}
+
+// writerToReader records whether ReadFrom used its io.WriterTo fast path,
+// which submits the whole body in one Write, and the largest Read buffer
+// it was offered.
+type writerToReader struct {
+	body          string
+	writeToCalled bool
+	maxRead       int
+}
+
+func (r *writerToReader) Read(p []byte) (int, error) {
+	r.maxRead = max(r.maxRead, len(p))
+	if len(r.body) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.body)
+	r.body = r.body[n:]
+	return n, nil
+}
+
+func (r *writerToReader) WriteTo(w io.Writer) (int64, error) {
+	r.writeToCalled = true
+	n, err := io.WriteString(w, r.body)
+	r.body = ""
+	return int64(n), err
+}
+
+// A WriterTo source must not bypass the pooled scratch buffer: submitting
+// the whole body at once lets a strings.Reader convert it to a body-sized
+// []byte. ReadFrom reads through the 8 KiB scratch instead, so a body past
+// the cap still spills verbatim in bounded chunks.
+func TestResponseWriter_NonStreamingRewriteCapReadFromWriterToBounded(t *testing.T) {
+	withTestMaxObserveBytes(t)
+
+	body := paddedUsageBody(4 * (8 << 10))
+	src := &writerToReader{body: body}
+	base := &readerFromResponseWriter{}
+	writer, finalize := NewCachedTokensResponseWriter(base, 7, false)
+	n, err := writer.(io.ReaderFrom).ReadFrom(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.writeToCalled {
+		t.Error("ReadFrom used the source WriterTo fast path, bypassing the scratch buffer")
+	}
+	if src.maxRead > 8<<10 {
+		t.Errorf("largest Read buffer = %d bytes, want at most %d", src.maxRead, 8<<10)
+	}
+	if n != int64(len(body)) {
+		t.Errorf("ReadFrom() = %d, want %d", n, len(body))
+	}
+	if err := finalize(); err != nil {
+		t.Fatal(err)
+	}
+	if base.body.String() != body {
+		t.Errorf("body past cap not forwarded verbatim: got %d bytes, want %d", base.body.Len(), len(body))
+	}
+}
+
+// failingReader returns its whole body, then a read error instead of EOF.
+type failingReader struct{ body string }
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if len(r.body) == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	n := copy(p, r.body)
+	r.body = r.body[n:]
+	return n, nil
+}
+
+// Below the cap a read error forwards nothing, as the whole-body read did.
+// Past the cap the spilled bytes are already committed and stay verbatim.
+func TestResponseWriter_NonStreamingRewriteCapReadError(t *testing.T) {
+	withTestMaxObserveBytes(t)
+
+	for _, test := range []struct {
+		name string
+		size int
+	}{
+		{name: "below_cap", size: maxObserveBytes},
+		{name: "past_cap", size: 4 * maxObserveBytes},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := paddedUsageBody(test.size)
+			base := &readerFromResponseWriter{}
+			writer, finalize := NewCachedTokensResponseWriter(base, 7, false)
+			n, err := writer.(io.ReaderFrom).ReadFrom(&failingReader{body: body})
+			if err != io.ErrUnexpectedEOF {
+				t.Fatalf("ReadFrom() error = %v, want %v", err, io.ErrUnexpectedEOF)
+			}
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+			if test.size <= maxObserveBytes {
+				if n != 0 || base.body.Len() != 0 {
+					t.Errorf("ReadFrom() = %d with %d bytes forwarded, want 0 and none", n, base.body.Len())
+				}
+			} else if n != int64(test.size) || base.body.String() != body {
+				t.Errorf("ReadFrom() = %d, body %q; want %d and upstream bytes verbatim", n, base.body.String(), test.size)
+			}
+		})
+	}
+}
+
+// Header commit at spill, on the wire snapshot (Result), not the live map:
+// implicit 200 commits at the first spilled byte with Content-Length already
+// deleted; an explicit WriteHeader before spill keeps its status, and rewrite
+// mode deleted Content-Length there. At the cap the 201 body still rewrites.
+func TestResponseWriter_NonStreamingRewriteCapHeaders(t *testing.T) {
+	withTestMaxObserveBytes(t)
+
+	for _, test := range []struct {
+		name   string
+		status int // 0 writes no explicit header
+		size   int
+	}{
+		{name: "implicit_200_past_cap", size: maxObserveBytes + 1},
+		{name: "write_header_201_past_cap", status: http.StatusCreated, size: maxObserveBytes + 1},
+		{name: "write_header_201_at_cap", status: http.StatusCreated, size: maxObserveBytes},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := paddedUsageBody(test.size)
+			cached, observed := 7, 0
+			recorder := httptest.NewRecorder()
+			recorder.Header().Set("Content-Length", "9999")
+			writer, finalize := NewResponseWriter(recorder, Options{
+				CachedTokens: &cached,
+				OnUsage:      func(map[string]any) { observed++ },
+			}, false)
+			if test.status != 0 {
+				writer.WriteHeader(test.status)
+			}
+			writeChunk(t, writer, body)
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+			result := recorder.Result()
+			wantStatus := test.status
+			if wantStatus == 0 {
+				wantStatus = http.StatusOK
+			}
+			if result.StatusCode != wantStatus {
+				t.Errorf("wire status = %d, want %d", result.StatusCode, wantStatus)
+			}
+			if got := result.Header.Get("Content-Length"); got != "" {
+				t.Errorf("wire Content-Length = %q, want deleted before commit", got)
+			}
+			if test.size <= maxObserveBytes {
+				if got := cachedTokensOf(t, recorder.Body.Bytes()); got != 7 {
+					t.Errorf("cached_tokens = %d, want 7 (rewritten at cap)", got)
+				}
+				if observed != 1 {
+					t.Errorf("observer called %d times, want 1", observed)
+				}
+			} else {
+				if recorder.Body.String() != body {
+					t.Errorf("body past cap = %q, want upstream bytes verbatim", recorder.Body.String())
+				}
+				if observed != 0 {
+					t.Errorf("observer called %d times past cap, want 0", observed)
+				}
+			}
+		})
+	}
+}
+
+// The cap is gated on rewrite mode, not on one trigger: each option that can
+// change a byte buffers up to the cap and spills past it, alone or combined.
+func TestResponseWriter_NonStreamingRewriteCapTriggers(t *testing.T) {
+	withTestMaxObserveBytes(t)
+
+	observed := 0
+	onUsage := func(map[string]any) { observed++ }
+	for _, test := range []struct {
+		name string
+		opts func() Options
+	}{
+		{name: "cached_only", opts: func() Options {
+			cached := 7
+			return Options{CachedTokens: &cached, OnUsage: onUsage}
+		}},
+		{name: "created_only", opts: func() Options {
+			created := 7
+			return Options{CreatedCacheTokens: &created, OnUsage: onUsage}
+		}},
+		{name: "drop_usage_only_frame_only", opts: func() Options {
+			return Options{DropUsageOnlyFrame: true, OnUsage: onUsage}
+		}},
+		{name: "all_triggers", opts: func() Options {
+			cached, created := 7, 7
+			return Options{
+				CachedTokens: &cached, CreatedCacheTokens: &created,
+				DropUsageOnlyFrame: true, OnUsage: onUsage,
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			observed = 0
+			body := paddedUsageBody(maxObserveBytes + 1)
+			recorder := httptest.NewRecorder()
+			recorder.Header().Set("Content-Length", "9999")
+			writer, finalize := NewResponseWriter(recorder, test.opts(), false)
+			for rest := body[:maxObserveBytes]; len(rest) > 0; {
+				size := min(7, len(rest))
+				writeChunk(t, writer, rest[:size])
+				rest = rest[size:]
+			}
+			if recorder.Body.Len() != 0 {
+				t.Fatalf("body at cap forwarded before flush (not buffered): %q", recorder.Body.String())
+			}
+			writeChunk(t, writer, body[maxObserveBytes:])
+			if recorder.Body.String() != body {
+				t.Fatalf("body past cap not spilled verbatim before flush: %q", recorder.Body.String())
+			}
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+			if recorder.Body.String() != body {
+				t.Errorf("body past cap = %q, want upstream bytes verbatim", recorder.Body.String())
+			}
+			if observed != 0 {
+				t.Errorf("observer called %d times past cap, want 0", observed)
+			}
+			if got := recorder.Result().Header.Get("Content-Length"); got != "" {
+				t.Errorf("wire Content-Length = %q, want deleted before commit", got)
+			}
+		})
+	}
+}
+
+// spillFailWriter accepts only accept bytes of its failCall-th Write (1-based)
+// and returns err with that short count; err may be nil for a short write.
+type spillFailWriter struct {
+	header   http.Header
+	body     bytes.Buffer
+	status   int
+	calls    int
+	failCall int
+	accept   int
+	err      error
+}
+
+func (w *spillFailWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+
+func (w *spillFailWriter) Write(body []byte) (int, error) {
+	w.calls++
+	if w.calls == w.failCall {
+		n, _ := w.body.Write(body[:w.accept])
+		return n, w.err
+	}
+	return w.body.Write(body)
+}
+
+func (w *spillFailWriter) WriteHeader(statusCode int) { w.status = statusCode }
+
+func (w *spillFailWriter) ReadFrom(src io.Reader) (int64, error) {
+	return io.Copy(&w.body, src)
+}
+
+// A downstream short write or error on the spilled prefix is never silent
+// loss: the crossing Write reports its body consumed with the error, the
+// unforwarded prefix remainder is retained, and it is forwarded verbatim
+// before the next Write or by the flush. ReadFrom counts the crossing chunk
+// as read even when its forward fails.
+func TestResponseWriter_NonStreamingRewriteCapSpillWriteError(t *testing.T) {
+	withTestMaxObserveBytes(t)
+
+	body := paddedUsageBody(200)
+	t.Run("prefix_short_write_next_write_drains", func(t *testing.T) {
+		base := &spillFailWriter{failCall: 1, accept: 30}
+		cached, observed := 7, 0
+		writer, finalize := NewResponseWriter(base, Options{
+			CachedTokens: &cached,
+			OnUsage:      func(map[string]any) { observed++ },
+		}, false)
+		writeChunk(t, writer, body[:100])
+		n, err := writer.Write([]byte(body[100:]))
+		if n != 100 || err != io.ErrShortWrite {
+			t.Fatalf("crossing Write() = %d, %v; want 100, %v", n, err, io.ErrShortWrite)
+		}
+		if base.body.String() != body[:30] {
+			t.Fatalf("downstream = %q, want first 30 prefix bytes", base.body.String())
+		}
+		writeChunk(t, writer, "tail")
+		if want := body[:100] + "tail"; base.body.String() != want {
+			t.Errorf("downstream = %q, want retained prefix then tail %q", base.body.String(), want)
+		}
+		if err := finalize(); err != nil {
+			t.Fatal(err)
+		}
+		if want := body[:100] + "tail"; base.body.String() != want {
+			t.Errorf("after finalize downstream = %q, want %q (no double-write)", base.body.String(), want)
+		}
+		if observed != 0 {
+			t.Errorf("observer called %d times past cap, want 0", observed)
+		}
+	})
+
+	t.Run("prefix_error_finalize_drains", func(t *testing.T) {
+		base := &spillFailWriter{failCall: 1, accept: 30, err: io.ErrClosedPipe}
+		cached := 7
+		writer, finalize := NewResponseWriter(base, Options{CachedTokens: &cached}, false)
+		writeChunk(t, writer, body[:100])
+		n, err := writer.Write([]byte(body[100:]))
+		if n != 100 || err != io.ErrClosedPipe {
+			t.Fatalf("crossing Write() = %d, %v; want 100, %v", n, err, io.ErrClosedPipe)
+		}
+		if err := finalize(); err != nil {
+			t.Fatal(err)
+		}
+		if base.body.String() != body[:100] {
+			t.Errorf("downstream = %q, want retained prefix %q", base.body.String(), body[:100])
+		}
+		if err := finalize(); err != nil {
+			t.Fatal(err)
+		}
+		if base.body.String() != body[:100] {
+			t.Errorf("second finalize downstream = %q, want prefix once", base.body.String())
+		}
+	})
+
+	t.Run("read_from_write_error_counts_crossing_chunk", func(t *testing.T) {
+		// 7-byte reads buffer 126 bytes; the next 7 cross the 128 cap and
+		// spill the 126-byte prefix, of which downstream accepts 30.
+		base := &spillFailWriter{failCall: 1, accept: 30, err: io.ErrClosedPipe}
+		writer, finalize := NewCachedTokensResponseWriter(base, 7, false)
+		n, err := writer.(io.ReaderFrom).ReadFrom(&chunkReader{body: body, max: 7})
+		if n != 133 || err != io.ErrClosedPipe {
+			t.Fatalf("ReadFrom() = %d, %v; want 133 bytes read, %v", n, err, io.ErrClosedPipe)
+		}
+		if base.body.String() != body[:30] {
+			t.Fatalf("downstream = %q, want first 30 prefix bytes", base.body.String())
+		}
+		if err := finalize(); err != nil {
+			t.Fatal(err)
+		}
+		if base.body.String() != body[:126] {
+			t.Errorf("downstream = %q, want retained prefix %q", base.body.String(), body[:126])
+		}
+	})
+
+	t.Run("body_short_write_write_caller_retries_remainder", func(t *testing.T) {
+		// Prefix forward succeeds, crossing body writes short with no
+		// error: the downstream count is returned faithfully, so a
+		// direct Write caller can retry the remainder.
+		base := &spillFailWriter{failCall: 2, accept: 40}
+		cached := 7
+		writer, finalize := NewResponseWriter(base, Options{CachedTokens: &cached}, false)
+		writeChunk(t, writer, body[:100])
+		n, err := writer.Write([]byte(body[100:]))
+		if n != 40 || err != nil {
+			t.Fatalf("crossing Write() = %d, %v; want 40, nil", n, err)
+		}
+		writeChunk(t, writer, body[140:])
+		if base.body.String() != body {
+			t.Errorf("downstream = %q, want full body %q after retry", base.body.String(), body)
+		}
+		if err := finalize(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("read_from_body_error_counts_committed_bytes", func(t *testing.T) {
+		// Prefix forward succeeds (126 bytes), crossing body forward
+		// accepts 3 of 7 and errors: the count is bytes committed
+		// downstream (126+3), not bytes read (133); the other 4 bytes
+		// were read from src and cannot be retried through ReadFrom.
+		base := &spillFailWriter{failCall: 2, accept: 3, err: io.ErrClosedPipe}
+		writer, finalize := NewCachedTokensResponseWriter(base, 7, false)
+		n, err := writer.(io.ReaderFrom).ReadFrom(&chunkReader{body: body, max: 7})
+		if n != 129 || err != io.ErrClosedPipe {
+			t.Fatalf("ReadFrom() = %d, %v; want 129 bytes committed, %v", n, err, io.ErrClosedPipe)
+		}
+		if want := body[:126] + body[126:129]; base.body.String() != want {
+			t.Errorf("downstream = %q, want %q", base.body.String(), want)
+		}
+		if err := finalize(); err != nil {
+			t.Fatal(err)
+		}
+		if want := body[:126] + body[126:129]; base.body.String() != want {
+			t.Errorf("after finalize downstream = %q, want %q (no remainder retained)", base.body.String(), want)
+		}
+	})
+
+	t.Run("failed_spill_remainder_does_not_pin_prefix", func(t *testing.T) {
+		rewriter := &cachedTokensUsageRewriter{
+			header:     http.Header{},
+			jsonBuffer: append(make([]byte, 0, 160), body[:100]...),
+		}
+		next := func(b []byte) (int, error) { return 30, nil }
+		if err := rewriter.forwardJSONPrefix(next); err != io.ErrShortWrite {
+			t.Fatalf("forwardJSONPrefix() = %v, want %v", err, io.ErrShortWrite)
+		}
+		if string(rewriter.jsonBuffer) != body[30:100] {
+			t.Errorf("remainder = %q, want %q", rewriter.jsonBuffer, body[30:100])
+		}
+		if cap(rewriter.jsonBuffer) != len(rewriter.jsonBuffer) {
+			t.Errorf("cap(remainder) = %d, want len %d (prefix array not pinned)",
+				cap(rewriter.jsonBuffer), len(rewriter.jsonBuffer))
+		}
+	})
+
+	t.Run("successful_spill_retains_nothing", func(t *testing.T) {
+		rewriter := &cachedTokensUsageRewriter{
+			header:     http.Header{},
+			jsonBuffer: append([]byte(nil), body[:100]...),
+		}
+		var downstream bytes.Buffer
+		next := downstream.Write
+		n, err := rewriter.spillJSONBuffer(next, []byte(body[100:]))
+		if n != 100 || err != nil {
+			t.Fatalf("spillJSONBuffer() = %d, %v; want 100, nil", n, err)
+		}
+		if len(rewriter.jsonBuffer) != 0 {
+			t.Errorf("len(jsonBuffer) = %d after spill, want 0", len(rewriter.jsonBuffer))
+		}
+		if downstream.String() != body {
+			t.Errorf("downstream = %q, want %q", downstream.String(), body)
+		}
+	})
+}
+
+// A small non-streaming body through ReadFrom: the copy scratch comes from
+// a pool, so this must not allocate an 8 KiB buffer per response. The
+// reader wrapper hides WriterTo so the copy-buffer path is exercised.
+func BenchmarkResponseWriterReadFromSmallJSON(b *testing.B) {
+	body := []byte(`{"choices":[],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}}`)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for i := 0; i < b.N; i++ {
+		writer, finalize := NewCachedTokensResponseWriter(httptest.NewRecorder(), 7, false)
+		src := struct{ io.Reader }{bytes.NewReader(body)}
+		if _, err := writer.(io.ReaderFrom).ReadFrom(src); err != nil {
+			b.Fatal(err)
+		}
+		if err := finalize(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

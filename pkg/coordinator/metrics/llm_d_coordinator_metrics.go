@@ -324,6 +324,19 @@ var (
 // upstream_request_total under upstream="conditional-decode", so the rate's
 // denominator is upstream_request_total{upstream="decode"} plus
 // conditional_decode_probes_total{result="served"}.
+// usageRewriteSpillTotal counts non-streaming responses past the usage
+// collect cap, forwarded verbatim without cached-token injection or
+// observation (path="rewrite") or with the observer copy dropped
+// (path="passthrough").
+var usageRewriteSpillTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Subsystem: LLMDRouterCoordinatorSubsystem,
+		Name:      "usage_rewrite_spill_total",
+		Help:      metricsutil.HelpMsgWithStability("Total number of non-streaming responses past the usage collect cap, by spill path (rewrite, passthrough).", compbasemetrics.ALPHA),
+	},
+	[]string{"path"},
+)
+
 var promptTokenMismatchTotal = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Subsystem: LLMDRouterCoordinatorSubsystem,

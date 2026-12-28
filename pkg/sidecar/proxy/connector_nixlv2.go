@@ -601,6 +601,7 @@ func decodeResponseWriter(w http.ResponseWriter, cachedTokens, createdCacheToken
 	return usage.NewResponseWriter(w, usage.Options{
 		CachedTokens:       cachedTokens,
 		CreatedCacheTokens: createdCacheTokens,
+		OnSpill:            recordUsageSpill,
 	}, streaming)
 }
 
