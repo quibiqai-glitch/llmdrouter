@@ -174,13 +174,34 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
+// usageEnvelope captures only the usage block of a Messages response, so
+// extracting it does not decode (and allocate for) the whole response body.
+type usageEnvelope struct {
+	Usage json.RawMessage `json:"usage"`
+}
+
 func extractUsage(responseBytes []byte) (*request.Usage, error) {
-	var responseBody map[string]any
-	if err := json.Unmarshal(responseBytes, &responseBody); err != nil {
+	// Exact-case matching keeps a case-variant key such as "Usage" unread,
+	// as the previous whole-body map decode did. Discarded fields are still
+	// syntax-checked, but no longer converted: a number outside usage that
+	// overflows float64 (1e999) no longer errors, matching the streaming
+	// path's struct decode.
+	var envelope usageEnvelope
+	if err := request.UnmarshalExactCase(responseBytes, &envelope); err != nil {
 		return nil, err
 	}
+	if len(envelope.Usage) == 0 {
+		return nil, nil //nolint:nilnil
+	}
 
-	usg, ok := responseBody[reqcommon.FieldUsage].(map[string]any)
+	// Decoding into any, then asserting the map, preserves the previous
+	// semantics: a usage block that is null or not an object reports no
+	// usage, while a malformed number inside usage still errors.
+	var decoded any
+	if err := json.Unmarshal(envelope.Usage, &decoded); err != nil {
+		return nil, err
+	}
+	usg, ok := decoded.(map[string]any)
 	if !ok {
 		return nil, nil //nolint:nilnil
 	}
