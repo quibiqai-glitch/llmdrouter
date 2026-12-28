@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"sync"
 	"testing"
 )
 
@@ -54,8 +55,11 @@ func TestSidecarProxiesUseSharedBufferPool(t *testing.T) {
 
 	recorder := httptest.NewRecorder()
 	decoder.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
-	if recorder.Code != http.StatusOK || recorder.Body.Len() != 64*1024 {
-		t.Fatalf("proxied response = %d with %d bytes, want 200 with %d", recorder.Code, recorder.Body.Len(), 64*1024)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("proxied response status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	if want := bytes.Repeat([]byte("x"), 64*1024); !bytes.Equal(recorder.Body.Bytes(), want) {
+		t.Fatalf("proxied body differs from upstream body: got %d bytes, want %d identical bytes", recorder.Body.Len(), len(want))
 	}
 }
 
@@ -65,8 +69,20 @@ func TestProxyBufferPoolGetPut(t *testing.T) {
 		t.Fatalf("pool buffer len/cap = %d/%d, want %d", len(buf), cap(buf), proxyBufferSize)
 	}
 	sharedProxyBufferPool.Put(buf[:0])
-	sharedProxyBufferPool.Put(make([]byte, 16)) // wrong capacity: dropped, not pooled
-	if got := sharedProxyBufferPool.Get(); len(got) != proxyBufferSize {
-		t.Fatalf("pool returned %d bytes after Put", len(got))
+	if got := sharedProxyBufferPool.Get(); len(got) != proxyBufferSize || cap(got) != proxyBufferSize {
+		t.Fatalf("pool returned len/cap %d/%d after Put, want %d", len(got), cap(got), proxyBufferSize)
+	}
+
+	// A fresh pool makes wrong-capacity retention observable: if Put kept the
+	// buffer, the next Get would return it instead of allocating a new one.
+	for _, capacity := range []int{16, 64 * 1024} {
+		pool := &proxyBufferPool{pool: sync.Pool{New: func() any {
+			buf := make([]byte, proxyBufferSize)
+			return &buf
+		}}}
+		pool.Put(make([]byte, 0, capacity))
+		if got := pool.Get(); len(got) != proxyBufferSize || cap(got) != proxyBufferSize {
+			t.Fatalf("Put with capacity %d: pool returned len/cap %d/%d, want %d", capacity, len(got), cap(got), proxyBufferSize)
+		}
 	}
 }
