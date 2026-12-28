@@ -26,8 +26,10 @@
 # more kept samples before claiming a speedup. MIN_SAMPLES (default 8)
 # is the checker floor per side; lower it only for smoke runs.
 # BENCHTIME (default
-# 100ms) is passed to each benchmark. The gate fails only on a median
-# allocs/op increase (see bench_gate_check.py); ns/op is reported via
+# 100ms) is passed to each benchmark. In the default A/B mode the
+# gate fails only on a median allocs/op increase; claim runs also
+# fail on a B/op increase and A/A runs fail on B/op movement in
+# either direction (see bench_gate_check.py). ns/op is reported via
 # benchstat when available and never fails the gate on a shared runner.
 # Writes base.txt, pr.txt, summary.md, heap escape files, and a static
 # index.html report (bench_report.py) into the output directory.
@@ -67,6 +69,37 @@ PROFILE=${PROFILE:-1}
 TRACE=${TRACE:-0}
 PROFILE_BENCHTIME=${PROFILE_BENCHTIME:-1s}
 PROFILE_BUDGET_S=${PROFILE_BUDGET_S:-120}
+MODE=${MODE:-ab}
+CLAIM=${CLAIM:-0}
+BASE_REF=${BASE_REF:-unknown}
+HEAD_SHA=${HEAD_SHA:-unknown}
+BASE_SHA=${BASE_SHA:-unknown}
+case "$MODE" in ab|aa) ;; *) echo "bad MODE: $MODE" >&2; exit 2;; esac
+case "$CLAIM" in 0|1) ;; *) echo "bad CLAIM: $CLAIM" >&2; exit 2;; esac
+for v in ROUNDS WARMUP_ROUNDS MIN_SAMPLES; do
+  case "${!v}" in ''|*[!0-9]*) echo "bad $v: ${!v}" >&2; exit 2;; esac
+done
+# Single claim derivation/validation site (workflow and local runs).
+# A claim needs 20 kept rounds and benchtime >= 500ms; anything else
+# labelled claim is a broken measurement, not a warn-only run.
+if [ "$CLAIM" = 1 ]; then
+  [ "$MODE" = ab ] || { echo "claim requires MODE=ab" >&2; exit 2; }
+  [ "$((ROUNDS - WARMUP_ROUNDS))" -ge 20 ] || {
+    echo "claim requires at least 20 kept rounds (ROUNDS-WARMUP_ROUNDS)" >&2; exit 2; }
+  # Go duration syntax: 500ms, 0.5s, 1s, 1.5s, 1m all valid -benchtime.
+  bt_ms=$(awk -v d="$BENCHTIME" 'BEGIN {
+    if (d ~ /^[0-9]+(\.[0-9]+)?ms$/) { sub(/ms$/, "", d); print d + 0 }
+    else if (d ~ /^[0-9]+(\.[0-9]+)?s$/) { sub(/s$/, "", d); print d * 1000 }
+    else if (d ~ /^[0-9]+(\.[0-9]+)?m$/) { sub(/m$/, "", d); print d * 60000 }
+    else print 0 }')
+  bt_ms=${bt_ms%.*}
+  [ "$bt_ms" -ge 500 ] || { echo "claim requires BENCHTIME>=500ms" >&2; exit 2; }
+fi
+if [ "$MODE" = aa ]; then
+  case "$HEAD_SHA" in ''|unknown) echo "aa requires HEAD_SHA" >&2; exit 2;; esac
+  [ "$HEAD_SHA" = "$BASE_SHA" ] || {
+    echo "mode=aa but head $HEAD_SHA != base $BASE_SHA" >&2; exit 2; }
+fi
 # EXTRA_SELECTION: space-separated pkg|regex entries from the changed-file
 # selector; capped at 3 so a wide PR cannot become the nightly suite.
 EXTRA_SELECTION=${EXTRA_SELECTION:-}
@@ -100,16 +133,30 @@ PROFILE_SELECTION=(
 
 if [ -n "$EXTRA_SELECTION" ]; then
   extra_count=0
+  extra_added=0
   for entry in $EXTRA_SELECTION; do
     case "$entry" in *"|"*) ;; *) echo "bad EXTRA_SELECTION entry: $entry" >&2; exit 2;; esac
     extra_count=$((extra_count + 1))
-    dup=0
-    for core in "${SELECTION[@]}"; do
-      [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
-    done
-    if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
+    if [ "$extra_count" -le 3 ]; then
+      dup_idx=-1
+      for i in "${!SELECTION[@]}"; do
+        [ "${SELECTION[$i]%%|*}" = "${entry%%|*}" ] && dup_idx=$i
+      done
+      if [ "$dup_idx" -ge 0 ]; then
+        # Core package: merge the requested regexes into the core
+        # entry so they actually run; dropping them would let the
+        # checker pass on the core benches alone.
+        SELECTION[$dup_idx]="${SELECTION[$dup_idx]}|${entry#*|}"
+      else
+        SELECTION+=("$entry")
+      fi
+      extra_added=$((extra_added + 1))
+    fi
   done
-  echo "extra selection: $extra_count changed-package entries (cap 3)"
+  # Dropped entries (cap 3, core-duplicate package) are not silent:
+  # every requested entry goes to the checker, which fails unless
+  # each regex matched a bench that ran on both sides.
+  echo "extra selection: $extra_count requested, $extra_added added (cap 3, core packages merged); checker verifies every requested regex matched"
 fi
 
 mkdir -p "$OUT_DIR"
@@ -124,6 +171,26 @@ if command -v taskset >/dev/null 2>&1; then
 fi
 
 slug() { echo "$1" | tr '/' '_'; }
+
+# Validate requested regexes before compiling or running anything:
+# an invalid regex must fail here with a clear message, not exit
+# mid-benchmark before the checker can report it.
+if [ -n "$EXTRA_SELECTION" ]; then
+  python3 - "$SCRIPT_DIR" $EXTRA_SELECTION <<'PYEOF' || exit 2
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_gate_check as check
+bad = []
+for entry in sys.argv[2:]:
+    try:
+        check.selection_matches(entry, {})
+    except Exception as exc:  # re.error and friends
+        bad.append(f"{entry}: bad regex: {exc}")
+if bad:
+    print("\n".join(bad), file=sys.stderr)
+    sys.exit(1)
+PYEOF
+fi
 
 phase_start=$SECONDS
 phase() {
@@ -223,6 +290,12 @@ fi
 {
   echo "## Interleaved benchmark gate"
   echo
+  echo "Mode: $MODE, claim: $CLAIM, base_ref: $BASE_REF, profile: $PROFILE"
+  echo "Extra selection (requested): ${EXTRA_SELECTION:-none (core benches only)}"
+  echo "Matched benches per requested regex are listed by the checker below; an unmatched regex fails the gate."
+  echo
+  echo "Head SHA: \`$HEAD_SHA\`, base SHA: \`$BASE_SHA\`"
+  echo
   echo "Rounds per side: $KEPT_ROUNDS kept ($WARMUP_ROUNDS warmup discarded), benchtime: $BENCHTIME, cpu: 1${PIN:+ (pinned to core 0)}, GOMAXPROCS=1"
   echo
   echo "Runner: CPU \`$CPU_MODEL\` ($(nproc 2>/dev/null || echo '?') cores, $(uname -m)), \`$GO_VERSION\`, GOMAXPROCS=$EFFECTIVE_GOMAXPROCS"
@@ -233,12 +306,17 @@ fi
     echo '```'
     echo
   fi
-  echo "### Allocation gate (median allocs/op must not increase)"
+  echo "### Allocation gate (allocs/op; B/op also gates in claim and A/A modes)"
   echo
 } >"$OUT_DIR/summary.md"
 
+checker_args=(--min-samples "$MIN_SAMPLES" --mode "$MODE")
+if [ "$CLAIM" = 1 ] || [ "$MODE" = aa ]; then checker_args+=(--fail-bop); fi
+for entry in $EXTRA_SELECTION; do
+  checker_args+=(--require-selection "$entry")
+done
 set +e
-python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
+python3 "$SCRIPT_DIR/bench_gate_check.py" "${checker_args[@]}" \
   "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
