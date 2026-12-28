@@ -53,6 +53,7 @@ func TestHashCBORFNVBlockMatchesMarshaledHash(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for _, parent := range boundaries {
 		require.Equal(t, marshaledHash(t, parent, nil, []MMHash(nil)), hashCBORFNVBlock(parent, nil), "parent=%d nil tokens", parent)
+		require.Equal(t, marshaledHash(t, parent, []uint32{}, []MMHash(nil)), hashCBORFNVBlock(parent, []uint32{}), "parent=%d empty tokens", parent)
 		for _, n := range []int{1, 16, 23, 24, 255, 256, 300, math.MaxUint16 + 1} {
 			tokens := make([]uint32, n)
 			for i := range tokens {
@@ -105,6 +106,7 @@ func TestHashCBORFNVExtrasMatchesMarshaledHash(t *testing.T) {
 		{"two_salt", []MMHash{{Hash: "a"}, {Hash: long}}, "salt"},
 		{"many", many, ""},
 		{"many_salt", many, long},
+		{"multibyte", []MMHash{{Hash: "\u00e9"}, {Hash: "img-\u00e9"}}, "salt-\u00e9"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := tc.extras
@@ -115,6 +117,15 @@ func TestHashCBORFNVExtrasMatchesMarshaledHash(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, marshaledHash(t, 7, tokens, want), got)
 		})
+	}
+	for _, n := range []int{255, 256, math.MaxUint16, math.MaxUint16 + 1} {
+		extras := make([]MMHash, n)
+		for i := range extras {
+			extras[i] = MMHash{Hash: "img"}
+		}
+		got, err := hashCBORFNVExtras(7, tokens, extras, "")
+		require.NoError(t, err)
+		require.Equal(t, marshaledHash(t, 7, tokens, extras), got, "extras=%d", n)
 	}
 }
 
