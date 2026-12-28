@@ -397,3 +397,60 @@ func BenchmarkValidHeadersFlood(b *testing.B) {
 		}
 	}
 }
+
+// A wrapped or pointer Error keeps its code, message, and headers, and a
+// wrapped model-server error is sanitized exactly like a bare one: the
+// wrapper text and the upstream message never reach the client answer.
+func TestFormatError_WrappedAndPointer(t *testing.T) {
+	rejected := Error{
+		Code:    ResourceExhausted,
+		Msg:     "no capacity",
+		Headers: map[string]string{RetryAfterHeaderKey: "5"},
+	}
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "wrapped", err: fmt.Errorf("admission: %w", rejected)},
+		{name: "pointer", err: &rejected},
+		{name: "wrapped_pointer", err: fmt.Errorf("admission: %w", &rejected)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := CanonicalCode(tt.err); got != ResourceExhausted {
+				t.Errorf("CanonicalCode = %q, want %q", got, ResourceExhausted)
+			}
+			resp, err := FormatError(tt.err, reqcommon.APITypeCompletions, "req-1")
+			if err != nil {
+				t.Fatalf("FormatError: %v", err)
+			}
+			if resp.StatusCode != http.StatusTooManyRequests {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusTooManyRequests)
+			}
+			if !maps.Equal(resp.Headers, map[string]string{RetryAfterHeaderKey: "5"}) {
+				t.Errorf("headers = %v, want retry-after only", resp.Headers)
+			}
+			if strings.Contains(string(resp.Body), "admission") {
+				t.Errorf("body %s carries wrapper text", resp.Body)
+			}
+		})
+	}
+
+	upstream := Error{
+		Code:    ModelServerError,
+		Msg:     "upstream secret detail",
+		Headers: map[string]string{"x-upstream": "secret"},
+	}
+	resp, err := FormatError(fmt.Errorf("dispatch: %w", upstream), reqcommon.APITypeCompletions, "req-1")
+	if err != nil {
+		t.Fatalf("FormatError wrapped model-server error: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
+	}
+	if len(resp.Headers) != 0 {
+		t.Errorf("headers = %v, want none", resp.Headers)
+	}
+	if strings.Contains(string(resp.Body), "secret") || strings.Contains(string(resp.Body), "dispatch") {
+		t.Errorf("body %s carries upstream or wrapper text", resp.Body)
+	}
+}

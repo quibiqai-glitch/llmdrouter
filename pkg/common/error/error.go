@@ -93,10 +93,24 @@ func (e Error) Error() string {
 	return fmt.Sprintf("inference error: %s - %s", e.Code, e.Msg)
 }
 
+// asError returns the first Error in err's chain, in value or pointer
+// form. Wrapping an Error therefore keeps its code, message, and headers;
+// the wrapper's own text is not part of the client answer.
+func asError(err error) (Error, bool) {
+	var e Error
+	if errors.As(err, &e) {
+		return e, true
+	}
+	var p *Error
+	if errors.As(err, &p) && p != nil {
+		return *p, true
+	}
+	return Error{}, false
+}
+
 // CanonicalCode returns the error's ErrorCode.
 func CanonicalCode(err error) string {
-	e, ok := err.(Error)
-	if ok {
+	if e, ok := asError(err); ok {
 		return e.Code
 	}
 	return Unknown
@@ -201,7 +215,7 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 		return Response{}, ErrNoHTTPStatus
 	}
 
-	e, _ := err.(Error)
+	e, _ := asError(err)
 	switch e.Code {
 	case ModelServerError:
 		e.Msg, e.Headers = "model server error", nil
@@ -222,9 +236,12 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 	}, nil
 }
 
-// Bounds on error headers (known set: retry-after, dropped reason), keeping
-// the reply too small for Envoy to reject for size and fail open under
-// failure_mode_allow. Oversized headers are dropped whole, never truncated.
+// Bounds on error headers, keeping the reply too small for Envoy to reject
+// for size and fail open under failure_mode_allow. The largest producer
+// emits four headers (dropped reason, retry-after, QoS class, and QoS
+// concurrency remaining), so the count bound admits that set with room for
+// correlation headers while still capping a flood. Oversized headers are
+// dropped whole, never truncated.
 const (
 	maxErrorHeaders          = 16
 	// Above this many input headers only the contract headers are kept:
