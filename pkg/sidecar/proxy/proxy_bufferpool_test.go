@@ -27,8 +27,14 @@ import (
 )
 
 func TestSidecarProxiesUseSharedBufferPool(t *testing.T) {
+	// Position-dependent payload: a uniform body would not catch
+	// permutation or offset corruption in the pooled copy buffer.
+	want := make([]byte, 64*1024)
+	for i := range want {
+		want[i] = byte(i ^ (i >> 8))
+	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(bytes.Repeat([]byte("x"), 64*1024))
+		_, _ = w.Write(want)
 	}))
 	defer upstream.Close()
 	upstreamURL, err := url.Parse(upstream.URL)
@@ -58,19 +64,56 @@ func TestSidecarProxiesUseSharedBufferPool(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("proxied response status = %d, want %d", recorder.Code, http.StatusOK)
 	}
-	if want := bytes.Repeat([]byte("x"), 64*1024); !bytes.Equal(recorder.Body.Bytes(), want) {
+	if !bytes.Equal(recorder.Body.Bytes(), want) {
 		t.Fatalf("proxied body differs from upstream body: got %d bytes, want %d identical bytes", recorder.Body.Len(), len(want))
 	}
 }
 
 func TestProxyBufferPoolGetPut(t *testing.T) {
+	// Literal 32768, not proxyBufferSize: the pooled size must stay equal
+	// to the 32 KiB buffer httputil.ReverseProxy allocates when BufferPool
+	// is nil, so a change to the constant must fail here.
 	buf := sharedProxyBufferPool.Get()
-	if len(buf) != proxyBufferSize || cap(buf) != proxyBufferSize {
-		t.Fatalf("pool buffer len/cap = %d/%d, want %d", len(buf), cap(buf), proxyBufferSize)
+	if len(buf) != 32768 || cap(buf) != 32768 {
+		t.Fatalf("pool buffer len/cap = %d/%d, want 32768", len(buf), cap(buf))
 	}
 	sharedProxyBufferPool.Put(buf[:0])
-	if got := sharedProxyBufferPool.Get(); len(got) != proxyBufferSize || cap(got) != proxyBufferSize {
-		t.Fatalf("pool returned len/cap %d/%d after Put, want %d", len(got), cap(got), proxyBufferSize)
+	if got := sharedProxyBufferPool.Get(); len(got) != 32768 || cap(got) != 32768 {
+		t.Fatalf("pool returned len/cap %d/%d after Put, want 32768", len(got), cap(got))
+	}
+
+	// Capacity boundaries: only an exactly-32768 buffer is retained.
+	// A marker byte makes retention observable in a fresh pool; retries
+	// absorb a GC clearing the pool between Put and Get.
+	for _, tc := range []struct {
+		capacity int
+		retained bool
+	}{
+		{32767, false},
+		{32768, true},
+		{32769, false},
+	} {
+		retained := false
+		for range 3 {
+			pool := &proxyBufferPool{pool: sync.Pool{New: func() any {
+				buf := make([]byte, proxyBufferSize)
+				return &buf
+			}}}
+			marked := make([]byte, tc.capacity)
+			marked[0] = 0xA5
+			pool.Put(marked[:0])
+			got := pool.Get()
+			if len(got) != 32768 || cap(got) != 32768 {
+				t.Fatalf("Put cap %d: pool returned len/cap %d/%d, want 32768", tc.capacity, len(got), cap(got))
+			}
+			if got[0] == 0xA5 {
+				retained = true
+				break
+			}
+		}
+		if retained != tc.retained {
+			t.Fatalf("Put cap %d: retained = %v, want %v", tc.capacity, retained, tc.retained)
+		}
 	}
 
 	// A fresh pool makes wrong-capacity retention observable: if Put kept the
