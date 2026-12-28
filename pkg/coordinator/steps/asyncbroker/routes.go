@@ -51,11 +51,11 @@ const maxTenantLen = 128
 // A ":" would alias another (tenant, id) pair's result key; the length cap
 // keeps client-controlled bytes out of retained keys.
 func (s *Step) tenantValidationError(tenant string) string {
-	if strings.Contains(tenant, ":") {
-		return fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":")
-	}
 	if len(tenant) > maxTenantLen {
 		return fmt.Sprintf("%s must be at most %d bytes", s.cfg.TenantHeader, maxTenantLen)
+	}
+	if strings.Contains(tenant, ":") {
+		return fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":")
 	}
 	return ""
 }
