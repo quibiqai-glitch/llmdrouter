@@ -25,6 +25,12 @@ import (
 )
 
 // Cloneable types support cloning of the value.
+//
+// Clone must return a value independent of the receiver: mutating the
+// receiver, or any slice, map or pointed-to value reachable from it, after
+// Clone returns must not change the clone. Callers retain clones and
+// compare later values against them, so a shallow clone makes a changed
+// value look unchanged.
 type Cloneable interface {
 	Clone() Cloneable
 }

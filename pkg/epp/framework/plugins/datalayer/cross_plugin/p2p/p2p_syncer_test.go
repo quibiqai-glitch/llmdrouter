@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"runtime"
@@ -563,8 +564,8 @@ func TestSetBatchReleasesLocksBeforeReadAndEncode(t *testing.T) {
 	assert.Equal(t, 2, encodes)
 }
 
-// countedValue counts its own gob encodes so tests can tell whether
-// SetBatch encoded a value or recognised it as unchanged first.
+// countedValue counts its own gob encodes and encodes the count, so its
+// encoded bytes change on every encode even when its fields do not.
 type countedValue struct {
 	Requests int64
 	encodes  *int
@@ -576,34 +577,77 @@ func (v *countedValue) Clone() fwkdl.Cloneable {
 
 func (v *countedValue) GobEncode() ([]byte, error) {
 	*v.encodes++
-	return []byte{byte(v.Requests)}, nil
+	return []byte{byte(v.Requests), byte(*v.encodes)}, nil
+}
+
+// plainValue is a gob-encoded value with a float field and a slice field.
+// Clone copies the slice, as the Cloneable contract requires.
+type plainValue struct {
+	Requests int64
+	Rate     float64
+	Values   []int64
+}
+
+func (v *plainValue) Clone() fwkdl.Cloneable {
+	return &plainValue{Requests: v.Requests, Rate: v.Rate, Values: slices.Clone(v.Values)}
 }
 
 func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
-	encodes := 0
-	live := &countedValue{Requests: 5, encodes: &encodes}
+	live := &plainValue{Requests: 5, Values: []int64{1, 2}}
 	spec := newLoads().spec()
 	// Read returns the same live value every time: the syncer must clone
-	// what it sent, or the mutation below would look unchanged.
+	// what it sent, or the mutations below would look unchanged. A shallow
+	// Clone fails this test at the slice mutation.
 	spec.Read = func(string) fwkdl.Cloneable { return live }
 
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
-	require.Equal(t, 1, encodes)
-	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
-	assert.Equal(t, 1, encodes, "unchanged value inside the refresh interval must not be re-encoded")
+	sent := s.sent[spec.StateKey][testEndpointID]
+	require.NotNil(t, sent)
+	firstData := sent.data
 
-	live.Requests = 6
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
-	assert.Equal(t, 2, encodes, "mutated live value must be encoded and sent")
+	assert.Same(t, sent, s.sent[spec.StateKey][testEndpointID],
+		"unchanged value inside the refresh interval must not be resent")
+
+	live.Values[0] = 9
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	sent = s.sent[spec.StateKey][testEndpointID]
+	assert.NotEqual(t, firstData, sent.data, "mutated slice element must be encoded and sent")
+
+	// DeepEqual equates +0 and -0, but gob preserves the sign bit, so the
+	// sign change must take the encode path and be sent.
+	live.Rate = math.Copysign(0, -1)
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	sent = s.sent[spec.StateKey][testEndpointID]
+	clone, ok := sent.value.(*plainValue)
+	require.True(t, ok)
+	assert.True(t, math.Signbit(clone.Rate), "negative zero must replace the sent clone")
 
 	// Once the last send is older than the refresh interval, an unchanged
 	// value is encoded and resent.
 	s.sendMu.Lock()
-	s.sent[spec.StateKey][testEndpointID].sentAt = time.Now().Add(-time.Second)
+	sent.sentAt = time.Now().Add(-time.Second)
 	s.sendMu.Unlock()
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
-	assert.Equal(t, 3, encodes, "unchanged value past the refresh interval must be resent")
+	assert.NotSame(t, sent, s.sent[spec.StateKey][testEndpointID],
+		"unchanged value past the refresh interval must be resent")
+}
+
+func TestSetBatchReencodesGobEncoderValue(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &countedValue{Requests: 5, encodes: &encodes}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	require.Equal(t, 1, encodes)
+	// The fields are unchanged, but a GobEncoder can encode state that
+	// DeepEqual does not see, so the value must be encoded again and the
+	// differing bytes sent.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 2, encodes, "GobEncoder value must not skip encoding")
 }
 
 func TestApplyDoesNotWaitForSendLock(t *testing.T) {
