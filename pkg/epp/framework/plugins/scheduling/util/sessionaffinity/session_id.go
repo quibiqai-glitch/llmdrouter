@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"sync"
@@ -294,7 +295,7 @@ func boundedSessionID(id string, trimmed bool) string {
 		return id
 	}
 	h := sha256.New()
-	_, _ = h.Write([]byte(id))
+	_, _ = io.WriteString(h, id)
 	var buf [len(hashedSessionIDPrefix) + 2*sha256.Size]byte
 	copy(buf[:], hashedSessionIDPrefix)
 	hex.Encode(buf[len(hashedSessionIDPrefix):], h.Sum(nil))
