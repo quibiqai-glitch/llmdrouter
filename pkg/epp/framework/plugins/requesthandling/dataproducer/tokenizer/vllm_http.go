@@ -298,8 +298,11 @@ const renderTLSSessionCacheEntries = 32
 // session cache: crypto/tls disables session resumption when
 // ClientSessionCache is nil, so every connection opened after the idle pool
 // expires or fills would otherwise pay a full handshake. The cache belongs
-// to this transport alone, so a session established under one plugin's CA or
-// client certificate is never offered by another plugin.
+// to this transport alone, so a session established under one plugin's CA is
+// never offered by another plugin. A client-certificate (mTLS) config gets
+// no cache: a resumed session does not present the client certificate again,
+// so the endpoint could not re-check a revoked or expired certificate until
+// the session ticket expires.
 func newRenderTransport(cfg *vllmConfig) (*http.Transport, error) {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConns = 0
@@ -325,7 +328,9 @@ func (c *vllmConfig) hasTLS() bool {
 func renderTLSConfig(cfg *vllmConfig) (*tls.Config, error) {
 	tc := &tls.Config{
 		InsecureSkipVerify: cfg.InsecureSkipVerify, //#nosec G402 -- operator-supplied insecureSkipVerify config, same as before
-		ClientSessionCache: tls.NewLRUClientSessionCache(renderTLSSessionCacheEntries),
+	}
+	if cfg.ClientCertPath == "" && cfg.ClientKeyPath == "" {
+		tc.ClientSessionCache = tls.NewLRUClientSessionCache(renderTLSSessionCacheEntries)
 	}
 
 	if !cfg.InsecureSkipVerify && cfg.CACertPath != "" {

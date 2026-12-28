@@ -1074,8 +1074,9 @@ func TestNewRenderTransport_IdleTimeoutBelowVLLMKeepAlive(t *testing.T) {
 // TestNewRenderTransport_TLSSessionCache covers both HTTPS shapes: a config
 // with explicit TLS fields and a plain https URL verified against the system
 // roots, which sets no TLS field. Each transport owns its cache, so a session
-// resumed under one plugin's CA or client certificate is never offered by
-// another plugin.
+// resumed under one plugin's CA is never offered by another plugin. An mTLS
+// config gets no cache, so every connection presents the client certificate
+// and the endpoint can re-check it.
 func TestNewRenderTransport_TLSSessionCache(t *testing.T) {
 	for name, cfg := range map[string]*vllmConfig{
 		"system_roots":         {},
@@ -1089,6 +1090,13 @@ func TestNewRenderTransport_TLSSessionCache(t *testing.T) {
 			assert.Equal(t, cfg.InsecureSkipVerify, transport.TLSClientConfig.InsecureSkipVerify)
 		})
 	}
+
+	clientCert, clientKey := generateTestCert(t, t.TempDir())
+	mtls, err := newRenderTransport(&vllmConfig{ClientCertPath: clientCert, ClientKeyPath: clientKey})
+	require.NoError(t, err)
+	require.Len(t, mtls.TLSClientConfig.Certificates, 1)
+	assert.Nil(t, mtls.TLSClientConfig.ClientSessionCache,
+		"mTLS must not resume sessions without re-presenting the client certificate")
 
 	first, err := newRenderTransport(&vllmConfig{})
 	require.NoError(t, err)
