@@ -177,7 +177,7 @@ jobs:
 
       - name: Publish summary
         if: ${{ !cancelled() }}
-        run: cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+        run: '[ -f bench-out/summary.md ] && cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY" || true'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
@@ -212,10 +212,12 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        continue-on-error: true
         with:
           name: bench-gate-${{ github.event.pull_request.number }}
           path: bench-out
       - name: Post or update bench-gate comment
+        if: hashFiles('bench-out/summary.md') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

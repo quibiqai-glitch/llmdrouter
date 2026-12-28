@@ -317,8 +317,9 @@ class TestRequireSelection(unittest.TestCase):
             bench("BenchmarkOld", 0), bench("BenchmarkNew", 0),
             require_selection=[f"{KV}|Benchmark.*"],
             allow_missing=[KV])
-        self.assertEqual(len(failures), 1)
+        self.assertEqual(len(failures), 2)
         self.assertIn("no common bench", failures[0])
+        self.assertIn("zero-row", failures[1])
         self.assertIn("BenchmarkOld", failures[0])
         self.assertIn("BenchmarkNew", failures[0])
         self.assertTrue(any("allowlisted" in w for w in warnings))
@@ -381,7 +382,7 @@ class TestRequireSelection(unittest.TestCase):
     def test_pipe_alternation_regex_is_one_regex(self):
         # Benchmark(Lookup|Add): the pipe is regex alternation,
         # not an entry separator; both benches must match.
-        pkg, regexes = split_selection_entry(
+        _pkg, regexes = split_selection_entry(
             f"{KV}|Benchmark(Lookup|Add)|BenchmarkLookup")
         self.assertEqual(regexes,
                          ["Benchmark(Lookup|Add)", "BenchmarkLookup"])
@@ -443,7 +444,7 @@ class TestRequireSelection(unittest.TestCase):
 
     def test_zero_alloc_rows_never_pass(self):
         text = PKG + "\nBenchmarkLookup-1  1000  120 ns/op\n" * 10
-        failures, _, rows, _ = compare(text, text)
+        failures, _, _rows, _ = compare(text, text)
         self.assertTrue(any("zero-row" in f for f in failures))
 
     def test_selection_report_names_matched_benches(self):

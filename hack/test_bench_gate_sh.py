@@ -67,7 +67,7 @@ STUB_BINARY = '''#!/usr/bin/env python3
 import re
 import sys
 
-NAMES = %r
+NAMES = __NAMES__
 pattern = ""
 for arg in sys.argv[1:]:
     if arg.startswith("-test.bench="):
@@ -81,7 +81,7 @@ for name in NAMES:
     if all(re.fullmatch(pat, part)
            for pat, part in zip(parts, name_parts)):
         print(f"{name}-1  1000000  120 ns/op  64 B/op  1 allocs/op")
-''' % (BENCH_NAMES,)
+'''.replace('__NAMES__', repr(BENCH_NAMES))
 
 STUB_GO = '''#!/usr/bin/env python3
 import os
@@ -117,7 +117,7 @@ class TestBenchGateShellWiring(unittest.TestCase):
         os.makedirs(stub_bin)
         _write_executable(
             os.path.join(stub_bin, "go"),
-            "STUB_BINARY = %r\n%s" % (STUB_BINARY, STUB_GO))
+            "#!/usr/bin/env python3\nSTUB_BINARY = {!r}\n{}".format(STUB_BINARY, STUB_GO))
         base = os.path.join(tmp, "base")
         pr = os.path.join(tmp, "pr")
         out = os.path.join(tmp, "out")
@@ -139,7 +139,8 @@ class TestBenchGateShellWiring(unittest.TestCase):
         })
         proc = subprocess.run(
             ["bash", SCRIPT, base, pr, out],
-            capture_output=True, text=True, env=env, timeout=300)
+            capture_output=True, text=True, env=env, timeout=300,
+            check=False)
         summary = ""
         summary_path = os.path.join(out, "summary.md")
         if os.path.exists(summary_path):
