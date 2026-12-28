@@ -169,17 +169,14 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		}
 	case <-ctx.Done():
 		p.mu.Lock()
-		// Mark rather than delete: O(1) under the lock every enqueue and
-		// seal needs. A mark landing after seal starts still excludes the
-		// entry from assign if the seal prune reads it in time; a mark
-		// landing after its slot was scanned is too late, as before.
+		// Mark, don't delete: O(1) under the lock. After seal closes the
+		// batch, a mark excludes the entry only if seal's prune scan has
+		// not reached its slot yet; once scanned it stays in assign.
 		if !e.cancelled.Swap(true) && !b.closed {
 			b.live--
-			// Compact once cancelled entries outnumber live ones, so
-			// retained entries stay within twice the live count instead
-			// of growing with cancellation churn inside one window. Each
-			// compaction removes more than half the slice, so the scan
-			// is amortized O(1) per cancellation.
+			// Compact when cancelled outnumber live: retained length
+			// stays <= 2*live, amortized O(1) per cancel (each pass
+			// removes more than half the slice).
 			if len(b.entries) > 2*b.live {
 				b.entries = slices.DeleteFunc(b.entries, func(other *entry) bool { return other.cancelled.Load() })
 			}

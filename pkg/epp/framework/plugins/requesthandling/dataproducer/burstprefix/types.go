@@ -126,11 +126,7 @@ type entry struct {
 	// is sealed. nil means no affinity (singleton group or empty prompt): the
 	// request is scored 0 on every endpoint so other scorers decide.
 	assigned *fwkdl.ID
-	// cancelled marks a request whose context ended while waiting. It is
-	// pruned at seal so it cannot influence joint placement. Cancellation
-	// marks the entry under the batch lock and compacts the slice only
-	// once cancelled entries outnumber live ones, so the cost is
-	// amortized O(1) per cancellation.
+	// cancelled marks a request whose context ended while waiting; seal prunes it.
 	cancelled atomic.Bool
 }
 
@@ -138,11 +134,9 @@ type entry struct {
 // together once sealed.
 type batch struct {
 	entries []*entry
-	// live counts entries not marked cancelled while the batch is open;
-	// MaxBatchSize is checked against it so a cancellation frees its slot
-	// immediately. After close, cancels mark only and live is not read.
-	// Retained entries stay within twice live: cancellation compacts the slice
-	// once cancelled entries outnumber live ones.
+	// live counts uncancelled entries while open; admission checks it so a
+	// cancel frees its slot, and retained length stays <= 2*live. After
+	// close, cancels mark only and live is not read.
 	live   int
 	sealed chan struct{}
 	closed bool

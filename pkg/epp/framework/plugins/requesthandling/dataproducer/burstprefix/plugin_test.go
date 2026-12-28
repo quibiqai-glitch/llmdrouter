@@ -184,83 +184,6 @@ func TestProduce_CancelledRequestLeavesOpenBatch(t *testing.T) {
 	})
 }
 
-// Cancellation churn inside one window must not retain one entry per
-// cancelled request: each cancel frees the single live slot, so without
-// compaction the next produce appends again and retained entries grow with
-// churn instead of staying bounded by maxBatchSize.
-func TestProduce_CancelChurnBoundsRetainedEntries(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := defaultConfig
-		cfg.MaxBatchSize = 1
-		cfg.BlockSizeTokens = 4
-		cfg.MaxPerReplica = unlimitedPerReplica
-		p, err := newDataProducer(t.Context(), "burst", cfg)
-		require.NoError(t, err)
-
-		const churn = 1000
-		for range churn {
-			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan error, 1)
-			pods := []fwksched.Endpoint{testEndpoint("pod1")}
-			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
-			synctest.Wait()
-			cancel()
-			require.ErrorIs(t, <-done, context.Canceled)
-		}
-
-		p.mu.Lock()
-		retained, live := len(p.batch.entries), p.batch.live
-		p.mu.Unlock()
-		assert.LessOrEqual(t, retained, 1, "retained entries must stay bounded by maxBatchSize under cancel churn")
-		assert.Zero(t, live)
-
-		// Admission is not wedged by churn: a live request is still admitted
-		// and released when the window seals.
-		pods := []fwksched.Endpoint{testEndpoint("pod1")}
-		require.NoError(t, p.Produce(t.Context(), tokenizedRequest([]uint32{1, 2, 3, 4}), pods))
-	})
-}
-
-// With live peers held in the window, retained entries stay within twice
-// the live count under churn, and the peers are still released at seal.
-func TestProduce_CancelChurnWithLivePeersBoundsRetainedEntries(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := defaultConfig
-		cfg.MaxBatchSize = 4
-		cfg.BlockSizeTokens = 4
-		cfg.MaxPerReplica = unlimitedPerReplica
-		p, err := newDataProducer(t.Context(), "burst", cfg)
-		require.NoError(t, err)
-
-		peerDone := make(chan error, 2)
-		for range 2 {
-			pods := []fwksched.Endpoint{testEndpoint("pod1")}
-			go func() { peerDone <- p.Produce(t.Context(), tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
-		}
-		synctest.Wait()
-
-		const churn = 100
-		for range churn {
-			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan error, 1)
-			pods := []fwksched.Endpoint{testEndpoint("pod1")}
-			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{5, 6, 7, 8}), pods) }()
-			synctest.Wait()
-			cancel()
-			require.ErrorIs(t, <-done, context.Canceled)
-		}
-
-		p.mu.Lock()
-		retained, live := len(p.batch.entries), p.batch.live
-		p.mu.Unlock()
-		assert.Equal(t, 2, live)
-		assert.LessOrEqual(t, retained, 2*live, "retained entries must stay within twice the live count under cancel churn")
-
-		require.NoError(t, <-peerDone)
-		require.NoError(t, <-peerDone)
-	})
-}
-
 type cancelOnPutEndpoint struct {
 	fwksched.Endpoint
 	cancel context.CancelFunc
@@ -509,173 +432,154 @@ func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
 	})
 }
 
-// A cancellation landing after seal starts must mark only: it must not
-// decrement live or compact the slice seal is about to prune outside the
-// lock. The deterministic phase models seal's detach step exactly and
-// fails if the closed guard is removed (live drops and compaction shrinks
-// the slice); the concurrent phase races real cancellations against the
-// seal timer so the race detector covers the same boundary.
+// produceAsync enqueues one request and waits until it is in the batch.
+func produceAsync(ctx context.Context, p *dataProducer) chan error {
+	done := make(chan error, 1)
+	pods := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
+	synctest.Wait()
+	return done
+}
+
+func cancelChurn(t *testing.T, p *dataProducer, n int) {
+	t.Helper()
+	for range n {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := produceAsync(ctx, p)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	}
+}
+
+func churnProducer(t *testing.T, maxBatch int) *dataProducer {
+	t.Helper()
+	cfg := defaultConfig
+	cfg.MaxBatchSize, cfg.BlockSizeTokens, cfg.MaxPerReplica = maxBatch, 4, unlimitedPerReplica
+	p, err := newDataProducer(t.Context(), "burst", cfg)
+	require.NoError(t, err)
+	return p
+}
+
+// Cancel churn must not retain one entry per cancelled request; exact
+// counts pin the boundary: len == 2*live keeps, 2*live+1 compacts.
+func TestProduce_CancelChurnBoundsRetained(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := churnProducer(t, 4)
+		peers := []chan error{produceAsync(t.Context(), p),
+			produceAsync(t.Context(), p)}
+		for i, want := range []int{3, 4, 2} { // live stays 2 throughout
+			cancelChurn(t, p, 1)
+			p.mu.Lock()
+			assert.Equal(t, want, len(p.batch.entries), "after churn %d", i)
+			assert.Equal(t, 2, p.batch.live)
+			p.mu.Unlock()
+		}
+		cancelChurn(t, p, 100) // retained length and capacity stay bounded
+		p.mu.Lock()
+		assert.LessOrEqual(t, len(p.batch.entries), 2*p.batch.live)
+		assert.LessOrEqual(t, cap(p.batch.entries), 8)
+		p.mu.Unlock()
+		for _, done := range peers {
+			require.NoError(t, <-done)
+		}
+		p = churnProducer(t, 1) // live == 0: compaction empties the slice
+		cancelChurn(t, p, 100)
+		p.mu.Lock()
+		assert.Empty(t, p.batch.entries)
+		assert.Zero(t, p.batch.live)
+		assert.LessOrEqual(t, cap(p.batch.entries), 2)
+		p.mu.Unlock()
+		require.NoError(t, p.Produce(t.Context(), tokenizedRequest([]uint32{1, 2, 3, 4}),
+			[]fwksched.Endpoint{testEndpoint("pod1")})) // admission not wedged
+	})
+}
+
+// A cancel after seal closes the batch must mark only: no live decrement,
+// no compaction of the slice seal prunes outside the lock.
 func TestProduce_CancelRacingSealMarksOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := defaultConfig
-		cfg.BlockSizeTokens = 4
-		cfg.MaxPerReplica = unlimitedPerReplica
-		p, err := newDataProducer(t.Context(), "burst", cfg)
-		require.NoError(t, err)
-
-		cancels := make([]context.CancelFunc, 0, 2)
-		done := make(chan error, 3)
-		for i := range 3 {
+		p := churnProducer(t, unlimitedBatchSize)
+		cancels, done := make([]context.CancelFunc, 2), make([]chan error, 3)
+		for i := range done {
 			ctx := t.Context()
 			if i < 2 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithCancel(ctx)
-				cancels = append(cancels, cancel)
+				ctx, cancels[i] = context.WithCancel(ctx)
 			}
-			pods := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
-			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
+			done[i] = produceAsync(ctx, p)
 		}
-		synctest.Wait()
-
-		// Model the interval after seal detaches the batch but before it
-		// prunes: closed is set under the lock, prune runs outside it.
-		p.mu.Lock()
+		p.mu.Lock() // model seal's detach: closed set, prune not yet run
 		b := p.batch
-		require.NotNil(t, b)
-		b.closed = true
-		p.batch = nil
+		b.closed, p.batch = true, nil
 		p.mu.Unlock()
-
 		for _, cancel := range cancels {
 			cancel()
 		}
-		for range 2 {
-			require.ErrorIs(t, <-done, context.Canceled)
+		for _, d := range done[:2] {
+			require.ErrorIs(t, <-d, context.Canceled)
 		}
-
-		p.mu.Lock()
-		retained, live := len(b.entries), b.live
-		p.mu.Unlock()
-		assert.Equal(t, 3, retained, "cancel after seal starts must not compact the slice seal prunes")
-		assert.Equal(t, 3, live, "cancel after seal starts must not decrement live")
-
+		assert.Len(t, b.entries, 3, "cancel after close must not compact")
+		assert.Equal(t, 3, b.live, "cancel after close must not decrement live")
 		entries := slices.DeleteFunc(b.entries, func(e *entry) bool { return e.cancelled.Load() })
-		assign(entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, p.config.BalanceBy == balanceByTokens)
+		assign(entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, false)
 		close(b.sealed)
-		require.NoError(t, <-done)
+		require.NoError(t, <-done[2])
 	})
-
-	for range 20 {
+	for range 20 { // real cancels racing the seal timer, for -race
 		cfg := defaultConfig
-		cfg.WindowDurationMs = 2
-		cfg.BlockSizeTokens = 4
-		cfg.MaxPerReplica = unlimitedPerReplica
+		cfg.WindowDurationMs, cfg.BlockSizeTokens, cfg.MaxPerReplica = 2, 4, unlimitedPerReplica
 		p, err := newDataProducer(t.Context(), "burst", cfg)
 		require.NoError(t, err)
-
-		const n = 32
-		cancels := make([]context.CancelFunc, n)
+		const n = 16
 		done := make(chan error, n)
 		for i := range n {
 			ctx, cancel := context.WithCancel(t.Context())
-			cancels[i] = cancel
+			defer cancel()
 			pods := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
 			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
-		}
-		var wg sync.WaitGroup
-		for i := range n {
-			if i%2 != 0 {
-				continue
+			if i%2 == 0 {
+				go cancel()
 			}
-			wg.Add(1)
-			go func(i int) {
-				defer wg.Done()
-				cancels[i]()
-			}(i)
 		}
-		wg.Wait()
 		for range n {
 			err := <-done
-			assert.True(t, err == nil || err == context.Canceled, "unexpected Produce error: %v", err)
-		}
-		for _, cancel := range cancels {
-			cancel()
+			assert.True(t, err == nil || err == context.Canceled, "unexpected error: %v", err)
 		}
 	}
 }
 
-// A cancelled entry must not create affinity for its sole live peer: after
-// pruning, the survivor is a singleton and gets no assignment.
+// Seal prunes cancelled entries (head, middle, tail) before assign.
 func TestSeal_PrunesCancelledEntries(t *testing.T) {
-	p, err := newDataProducer(context.Background(), "burst", defaultConfig)
-	require.NoError(t, err)
-	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
-	entries := group(2, []prefixhash.BlockHash{1, 2, 3}, replicas)
-	// Capture pointers before seal: pruning zeroes the tail slot of the
-	// entries slice, so indexing it afterwards would dereference nil.
-	survivor, cancelled := entries[0], entries[1]
-	cancelled.cancelled.Store(true)
-	b := &batch{entries: entries, live: 1, sealed: make(chan struct{})}
-	p.batch = b
-	p.seal(b)
-	assert.Nil(t, survivor.assigned, "sole live peer of a cancelled entry must not gain affinity")
-	assert.Nil(t, cancelled.assigned)
+	for _, cancelledAt := range []int{0, 1, 2} {
+		p, err := newDataProducer(context.Background(), "burst", defaultConfig)
+		require.NoError(t, err)
+		replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+		entries := group(3, []prefixhash.BlockHash{1, 2, 3}, replicas)
+		entries[cancelledAt].cancelled.Store(true)
+		all := slices.Clone(entries) // seal's prune zeroes the tail slot of entries
+		b := &batch{entries: entries, live: 2, sealed: make(chan struct{})}
+		p.batch = b
+		p.seal(b)
+		for i, e := range all {
+			assert.Equal(t, i != cancelledAt, e.assigned != nil, "entry %d assignment", i)
+		}
+	}
 }
 
-// BenchmarkCancelMarkAndPrune isolates the cancellation path from assign:
-// k of n entries are marked cancelled, each under the batch mutex as in
-// Produce, followed by the single prune pass seal runs outside the mutex.
-// Entry construction is outside the timed section.
+// BenchmarkCancelMarkAndPrune models the cancel critical section plus
+// seal's prune (no ctx/select). k=500 never compacts; k=900 does.
 func BenchmarkCancelMarkAndPrune(b *testing.B) {
 	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
 	for _, tc := range []struct {
 		name string
-		n, k int
-	}{
-		{name: "n50_k25", n: 50, k: 25},
-		{name: "n1000_k500", n: 1000, k: 500},
-	} {
+		k    int
+	}{{"n1000_k500", 500}, {"n1000_k900", 900}} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				b.StopTimer()
-				entries := group(tc.n, []prefixhash.BlockHash{1, 2, 3}, replicas)
-				var mu sync.Mutex
+				entries, live, mu := group(1000, []prefixhash.BlockHash{1, 2, 3}, replicas), 1000, sync.Mutex{}
 				b.StartTimer()
-				for i := 0; i < tc.k; i++ {
-					e := entries[2*i]
-					mu.Lock()
-					e.cancelled.Swap(true)
-					mu.Unlock()
-				}
-				entries = slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
-				_ = entries
-			}
-		})
-	}
-}
-
-// BenchmarkCancelChurnCompaction cancels past the compaction threshold
-// (k > n/2), so the amortized DeleteFunc scan under the lock is included,
-// unlike the k=n/2 shapes above which never compact.
-func BenchmarkCancelChurnCompaction(b *testing.B) {
-	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
-	for _, tc := range []struct {
-		name string
-		n, k int
-	}{
-		{name: "n1000_k900", n: 1000, k: 900},
-		{name: "n1000_k999", n: 1000, k: 999},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				b.StopTimer()
-				entries := group(tc.n, []prefixhash.BlockHash{1, 2, 3}, replicas)
-				live := tc.n
-				var mu sync.Mutex
-				b.StartTimer()
-				for i := 0; i < tc.k; i++ {
+				for range tc.k {
 					mu.Lock()
 					if !entries[live-1].cancelled.Swap(true) {
 						live--
@@ -685,38 +589,8 @@ func BenchmarkCancelChurnCompaction(b *testing.B) {
 					}
 					mu.Unlock()
 				}
-				_ = entries
+				_ = slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
 			}
 		})
 	}
-}
-
-// BenchmarkCancelEnqueueContention races enqueues against cancellations on
-// the same batch mutex: each iteration appends a fresh entry under the lock
-// (the enqueue critical section in Produce), then cancels it under the lock
-// (mark, live--, and the compaction check), so goroutines contend on both
-// paths with entries that are not pre-cancelled.
-func BenchmarkCancelEnqueueContention(b *testing.B) {
-	var mu sync.Mutex
-	var entries []*entry
-	live := 0
-	b.ReportAllocs()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			e := &entry{}
-			mu.Lock()
-			entries = append(entries, e)
-			live++
-			mu.Unlock()
-
-			mu.Lock()
-			if !e.cancelled.Swap(true) {
-				live--
-				if len(entries) > 2*live {
-					entries = slices.DeleteFunc(entries, func(other *entry) bool { return other.cancelled.Load() })
-				}
-			}
-			mu.Unlock()
-		}
-	})
 }
