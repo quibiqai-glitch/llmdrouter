@@ -60,6 +60,9 @@ func mapKeyDeterministic(t reflect.Type, seen map[reflect.Type]bool) bool {
 			return mapKeyDeterministic(t.Elem(), seen)
 		}
 		for i := range t.NumField() {
+			if field := t.Field(i); field.PkgPath != "" && !field.Anonymous {
+				continue // gob ignores unexported fields
+			}
 			if !mapKeyDeterministic(t.Field(i).Type, seen) {
 				return false
 			}
@@ -100,6 +103,11 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 		return gobDeterministic(a.Elem(), b.Elem(), depth+1)
 	case reflect.Struct:
 		for i := range a.NumField() {
+			// gob ignores unexported fields; embedded fields are walked
+			// so promoted exported fields are still checked.
+			if field := a.Type().Field(i); field.PkgPath != "" && !field.Anonymous {
+				continue
+			}
 			if !gobDeterministic(a.Field(i), b.Field(i), depth+1) {
 				return false
 			}
