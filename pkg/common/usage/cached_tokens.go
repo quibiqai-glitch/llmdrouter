@@ -279,7 +279,9 @@ func (r *cachedTokensUsageRewriter) forwardJSONPrefix(next httpsnoop.WriteFunc) 
 		n = 0
 	}
 	if n < len(prefix) {
-		r.jsonBuffer = append([]byte(nil), prefix[n:]...)
+		remainder := make([]byte, len(prefix)-n)
+		copy(remainder, prefix[n:])
+		r.jsonBuffer = remainder
 		if err == nil {
 			err = io.ErrShortWrite
 		}
