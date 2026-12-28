@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -174,31 +176,70 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
-// usageValue decodes each usage block as it is read, so a malformed
-// duplicate block errors even when a later block replaces it, as the
-// previous whole-body map decode did. Decoding into any, then asserting
-// the map, preserves the previous semantics: a usage block that is null
-// or not an object reports no usage, while a malformed number inside
-// usage still errors.
-type usageValue struct {
-	decoded any
-	present bool
+// usageCounts captures the four token counts of a usage block in the same
+// decode pass that reads the envelope, so extracting usage does not decode
+// the block a second time or allocate a map for it. Counts stay as any so
+// usagecommon.Count sees the same values a map decode produces, including
+// counts reported as strings.
+//
+// Each usage block is decoded as it is read, so a malformed duplicate block
+// errors even when a later block replaces it. Resetting on entry makes the
+// last block win as a whole, with no counts leaking from an earlier block.
+// A usage value that is null or not an object reports no usage, and a
+// malformed number anywhere inside usage still errors: values that are not
+// counts are decoded into a throwaway any rather than skipped, so overflow
+// in an extra field is rejected the same way a map decode rejects it.
+type usageCounts struct {
+	input         any
+	output        any
+	cacheRead     any
+	cacheCreation any
+	present       bool
+	object        bool
 }
 
-func (v *usageValue) UnmarshalJSON(data []byte) error {
-	var decoded any
-	if err := json.Unmarshal(data, &decoded); err != nil {
+func (v *usageCounts) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	*v = usageCounts{present: true}
+	if dec.PeekKind() != '{' {
+		var raw any
+		return jsonv2.UnmarshalDecode(dec, &raw)
+	}
+	v.object = true
+	if _, err := dec.ReadToken(); err != nil {
 		return err
 	}
-	v.decoded = decoded
-	v.present = true
-	return nil
+	for dec.PeekKind() != '}' {
+		name, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		var target *any
+		switch name.String() {
+		case reqcommon.FieldInputTokens:
+			target = &v.input
+		case reqcommon.FieldOutputTokens:
+			target = &v.output
+		case reqcommon.FieldCacheReadInputTokens:
+			target = &v.cacheRead
+		case reqcommon.FieldCacheCreationInputTokens:
+			target = &v.cacheCreation
+		default:
+			var raw any
+			target = &raw
+		}
+		*target = nil
+		if err := jsonv2.UnmarshalDecode(dec, target); err != nil {
+			return err
+		}
+	}
+	_, err := dec.ReadToken()
+	return err
 }
 
 // usageEnvelope captures only the usage block of a Messages response, so
 // extracting it does not decode (and allocate for) the whole response body.
 type usageEnvelope struct {
-	Usage usageValue `json:"usage"`
+	Usage usageCounts `json:"usage"`
 }
 
 func extractUsage(responseBytes []byte) (*request.Usage, error) {
@@ -213,20 +254,15 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 	if err := request.UnmarshalExactCase(responseBytes, &envelope); err != nil {
 		return nil, err
 	}
-	if !envelope.Usage.present {
-		return nil, nil //nolint:nilnil
-	}
-
-	usg, ok := envelope.Usage.decoded.(map[string]any)
-	if !ok {
+	if !envelope.Usage.present || !envelope.Usage.object {
 		return nil, nil //nolint:nilnil
 	}
 
 	var tokens inputTokens
-	tokens.add(usg)
+	tokens.addCounts(envelope.Usage.input, envelope.Usage.cacheRead, envelope.Usage.cacheCreation)
 	var usage request.Usage
 	tokens.apply(&usage)
-	usage.CompletionTokens, _ = usagecommon.Count(usg[reqcommon.FieldOutputTokens])
+	usage.CompletionTokens, _ = usagecommon.Count(envelope.Usage.output)
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 
 	return &usage, nil
@@ -247,16 +283,20 @@ type inputTokens struct {
 }
 
 func (t *inputTokens) add(usg map[string]any) {
-	if input, _ := usagecommon.Count(usg[reqcommon.FieldInputTokens]); input > 0 {
-		t.input = input
+	t.addCounts(usg[reqcommon.FieldInputTokens], usg[reqcommon.FieldCacheReadInputTokens], usg[reqcommon.FieldCacheCreationInputTokens])
+}
+
+func (t *inputTokens) addCounts(input, cacheRead, cacheCreation any) {
+	if n, _ := usagecommon.Count(input); n > 0 {
+		t.input = n
 	}
-	if read, ok := usagecommon.Count(usg[reqcommon.FieldCacheReadInputTokens]); ok {
+	if read, ok := usagecommon.Count(cacheRead); ok {
 		t.hasRead = true
 		if read > 0 {
 			t.cacheRead = read
 		}
 	}
-	if creation, _ := usagecommon.Count(usg[reqcommon.FieldCacheCreationInputTokens]); creation > 0 {
+	if creation, _ := usagecommon.Count(cacheCreation); creation > 0 {
 		t.cacheCreation = creation
 	}
 }
