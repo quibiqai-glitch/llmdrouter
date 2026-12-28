@@ -594,7 +594,15 @@ func (v *plainValue) Clone() fwkdl.Cloneable {
 
 func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
-	live := &plainValue{Requests: 5, Values: []int64{1, 2}}
+	// A large slice makes the encoded form big enough that encoding it
+	// again would allocate far more than the unchanged check below, so
+	// the allocation bound can tell a skipped encode from an encode
+	// whose bytes merely compare equal.
+	values := make([]int64, 8192)
+	for i := range values {
+		values[i] = 1<<40 | int64(i)
+	}
+	live := &plainValue{Requests: 5, Values: values}
 	spec := newLoads().spec()
 	// Read returns the same live value every time: the syncer must clone
 	// what it sent, or the mutations below would look unchanged. A shallow
@@ -606,9 +614,15 @@ func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 	require.NotNil(t, sent)
 	firstData := sent.data
 
+	require.Greater(t, len(firstData), 8192, "encoded form must dwarf the unchanged check")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	runtime.ReadMemStats(&after)
 	assert.Same(t, sent, s.sent[spec.StateKey][testEndpointID],
 		"unchanged value inside the refresh interval must not be resent")
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(firstData))/2,
+		"unchanged value inside the refresh interval must not be re-encoded")
 
 	live.Values[0] = 9
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
