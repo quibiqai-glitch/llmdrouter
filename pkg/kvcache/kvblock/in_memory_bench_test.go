@@ -634,3 +634,148 @@ func startEvictingWriters(ctx context.Context, idx *kvblock.InMemoryIndex, write
 		wg.Wait()
 	}, batches
 }
+
+// BenchmarkInMemoryHeapCells calibrates Stats().ResidentBytes against
+// live heap at the pods-per-key operating points the byte budget must
+// size, 1 and 10, each with and without 1:1 engine mappings. It is
+// report-only: heap-B/key is the measured density, est-B/key the
+// residentBytes estimate for the same population, heap/est their ratio.
+// A ratio outside [0.8, 1.25] in any cell means the per-key, per-slot,
+// or per-engine constants need recalibration before MaxBytes can carry
+// a default. Runs only under KVINDEXER_SCALE_BENCH=1; pin -benchtime=1x.
+func BenchmarkInMemoryHeapCells(b *testing.B) {
+	if os.Getenv("KVINDEXER_SCALE_BENCH") != "1" {
+		b.Skip("set KVINDEXER_SCALE_BENCH=1 to run the operating-point benches")
+	}
+	const numKeys = 1 << 18
+	const batchSize = 64
+	for _, tc := range []struct {
+		name   string
+		pods   int
+		engine bool
+	}{
+		{name: "pods=1/engine=false", pods: 1, engine: false},
+		{name: "pods=1/engine=true", pods: 1, engine: true},
+		{name: "pods=10/engine=false", pods: 10, engine: false},
+		{name: "pods=10/engine=true", pods: 10, engine: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			entries := make([]kvblock.PodEntry, tc.pods)
+			for p := range entries {
+				entries[p] = kvblock.PodEntry{PodIdentifier: fmt.Sprintf("10.0.0.%d:8000", p+1), DeviceTier: "gpu"}
+			}
+			keys := make([]kvblock.BlockHash, batchSize)
+			for i := 0; i < b.N; i++ {
+				before := workload.ReadHeap()
+				idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: numKeys * 2, PodCacheSize: 16})
+				if err != nil {
+					b.Fatal(err)
+				}
+				ctx := context.Background()
+				var eng []kvblock.BlockHash
+				if tc.engine {
+					eng = keys
+				}
+				for base := uint64(1); base <= numKeys; base += batchSize {
+					for j := range keys {
+						keys[j] = kvblock.BlockHash(base + uint64(j))
+					}
+					if err := idx.Add(ctx, eng, keys, entries); err != nil {
+						b.Fatal(err)
+					}
+				}
+				after := workload.ReadHeap()
+				// Keep the index live across the snapshot's GC, as in
+				// BenchmarkInMemoryResidencyAttribution.
+				runtime.KeepAlive(idx)
+				stats := idx.Stats()
+				if stats.ResidentKeys != numKeys {
+					b.Fatalf("resident keys %d, want %d", stats.ResidentKeys, numKeys)
+				}
+				heapPerKey := float64(workload.Delta(after.HeapAlloc, before.HeapAlloc)) / numKeys
+				estPerKey := float64(stats.ResidentBytes) / numKeys
+				b.ReportMetric(heapPerKey, "heap-B/key")
+				b.ReportMetric(estPerKey, "est-B/key")
+				b.ReportMetric(heapPerKey/estPerKey, "heap/est")
+				b.ReportMetric(float64(stats.EngineMappings)/numKeys, "mappings/key")
+			}
+		})
+	}
+}
+
+// BenchmarkByteBudgetBackends compares the two byte-budget backends on one
+// workload at one budget: the in-memory index with MaxBytes against the
+// cost-aware index with the same byte size. Both admit 1<<18 keys at one
+// pod per key under a 16MiB budget, then report live heap and the share
+// of admitted keys still resident. Report-only; the budget is the same
+// number for both, but each backend prices a key with its own estimate,
+// so heap-B and resident share are the comparable outputs. Runs only
+// under KVINDEXER_SCALE_BENCH=1; pin -benchtime=1x and take the median of
+// three runs.
+func BenchmarkByteBudgetBackends(b *testing.B) {
+	if os.Getenv("KVINDEXER_SCALE_BENCH") != "1" {
+		b.Skip("set KVINDEXER_SCALE_BENCH=1 to run the operating-point benches")
+	}
+	const (
+		numKeys   = 1 << 18
+		batchSize = 64
+		budget    = 16 << 20
+	)
+	entries := []kvblock.PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}}
+	for _, tc := range []struct {
+		name string
+		new  func() (kvblock.Index, error)
+	}{
+		{
+			name: "in-memory-maxbytes",
+			new: func() (kvblock.Index, error) {
+				return kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{
+					Size: numKeys * 2, PodCacheSize: 16, MaxBytes: budget,
+				})
+			},
+		},
+		{
+			name: "cost-aware",
+			new: func() (kvblock.Index, error) {
+				return kvblock.NewCostAwareMemoryIndex(&kvblock.CostAwareMemoryIndexConfig{
+					Size: "16MiB", // budget above, in the config's human format
+				})
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			keys := make([]kvblock.BlockHash, batchSize)
+			for i := 0; i < b.N; i++ {
+				before := workload.ReadHeap()
+				idx, err := tc.new()
+				if err != nil {
+					b.Fatal(err)
+				}
+				ctx := context.Background()
+				for base := uint64(1); base <= numKeys; base += batchSize {
+					for j := range keys {
+						keys[j] = kvblock.BlockHash(base + uint64(j))
+					}
+					if err := idx.Add(ctx, nil, keys, entries); err != nil {
+						b.Fatal(err)
+					}
+				}
+				after := workload.ReadHeap()
+				runtime.KeepAlive(idx)
+				resident := 0
+				for k := uint64(1); k <= numKeys; k++ {
+					got, err := idx.Lookup(ctx, []kvblock.BlockHash{kvblock.BlockHash(k)}, nil)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if len(got) == 1 {
+						resident++
+					}
+				}
+				b.ReportMetric(float64(workload.Delta(after.HeapAlloc, before.HeapAlloc)), "heap-B")
+				b.ReportMetric(float64(resident)/numKeys, "resident-share")
+				b.ReportMetric(float64(resident), "resident-keys")
+			}
+		})
+	}
+}
