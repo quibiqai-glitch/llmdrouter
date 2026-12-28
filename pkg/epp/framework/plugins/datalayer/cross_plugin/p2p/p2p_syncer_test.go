@@ -2639,3 +2639,77 @@ func TestMaxEntriesPerKeyPeaksAtOneMessage(t *testing.T) {
 		})
 	}
 }
+
+// The peer aggregate receives values in sorted replica order, skipping a
+// replica whose stored value is nil. A refresh with values present always
+// advances the version; only a refresh that stays empty is a cache hit.
+func TestRefreshAggregateReplicaOrder(t *testing.T) {
+	f := newAllocBenchFixture(t, 1)
+	s := f.syncer
+	endpointID := f.ids[0]
+
+	var recorded []any
+	ks := s.specs[testStateKey]
+	require.NotNil(t, ks)
+	ks.aggregate = func(values []any) any {
+		recorded = append([]any(nil), values...)
+		return values
+	}
+
+	// Eight replicas, seeded out of order with distinguishable values, plus
+	// one replica holding a nil value.
+	byReplica := map[string]*receivedValue{"peer-nil": {value: nil}}
+	want := make([]any, 0, 8)
+	for i := 7; i >= 0; i-- {
+		replica := fmt.Sprintf("peer-%d", i)
+		byReplica[replica] = &receivedValue{value: replica}
+	}
+	for i := range 8 {
+		want = append(want, fmt.Sprintf("peer-%d", i))
+	}
+
+	refresh := func() *aggregateCacheEntry {
+		s.recvMu.Lock()
+		defer s.recvMu.Unlock()
+		s.refreshAggregateLocked(testStateKey, endpointID)
+		cached, ok := s.cache.Load(s.cacheKey(testStateKey, endpointID))
+		require.True(t, ok)
+		return cached.(*aggregateCacheEntry)
+	}
+
+	s.recvMu.Lock()
+	if s.received[testStateKey] == nil {
+		s.received[testStateKey] = map[string]receivedEndpoint{}
+	}
+	s.received[testStateKey][endpointID] = receivedEndpoint{byReplica: byReplica}
+	before := s.version
+	s.recvMu.Unlock()
+
+	entry := refresh()
+	assert.Equal(t, want, recorded, "aggregate must receive values in sorted replica order")
+	assert.Equal(t, 8, entry.peers, "the nil-value replica must not count as a peer")
+	assert.Equal(t, before+1, entry.version)
+
+	// Refreshing again with the same values present has no cache-hit path:
+	// the version advances again.
+	entry = refresh()
+	assert.Equal(t, want, recorded)
+	assert.Equal(t, 8, entry.peers)
+	assert.Equal(t, before+2, entry.version)
+
+	// With every value nil, the refresh stores an empty entry and still
+	// advances the version.
+	s.recvMu.Lock()
+	for _, rv := range byReplica {
+		rv.value = nil
+	}
+	s.recvMu.Unlock()
+	entry = refresh()
+	assert.Equal(t, 0, entry.peers)
+	assert.Equal(t, before+3, entry.version)
+
+	// A further refresh that stays empty is a cache hit: version unchanged.
+	entry = refresh()
+	assert.Equal(t, 0, entry.peers)
+	assert.Equal(t, before+3, entry.version)
+}
