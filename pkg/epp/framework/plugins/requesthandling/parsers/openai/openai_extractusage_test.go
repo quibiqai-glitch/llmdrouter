@@ -387,6 +387,9 @@ func TestExtractUsageStreaming_Corpus(t *testing.T) {
 		{"fold_duplicate_last_wins", `data: {"usage":{"prompt_tokens":2,"Prompt_Tokens":1}}`, u(1, 0, 0, -1)},
 		{"exact_max_int", `data: {"usage":{"prompt_tokens":9223372036854775807}}`, u(9223372036854775807, 0, 0, -1)},
 		{"overflow_digit_run_preserves_rest", `data: {"usage":{"prompt_tokens":9223372036854775808,"completion_tokens":3}}`, u(0, 3, 0, -1)},
+		{"overflow_digit_run_exponent_scales_back", `data: {"usage":{"prompt_tokens":10000000000000000000e-10,"completion_tokens":10000000000000000000e-1,"total_tokens":"10000000000000000000e-10"}}`, u(1000000000, 1000000000000000000, 1000000000, -1)},
+		{"exponent_overflow_reads_zero", `data: {"usage":{"prompt_tokens":1e19,"completion_tokens":3}}`, u(0, 3, 0, -1)},
+		{"malformed_scaled_exponent_reads_zero", `data: {"usage":{"prompt_tokens":10000000000000000000e-100,"completion_tokens":"10000000000000000000e-10x"}}`, u(0, 0, 0, -1)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -400,7 +403,7 @@ func TestExtractUsageStreaming_Corpus(t *testing.T) {
 // Differential check against the map-based decode, over exact-case keys
 // and counts the float64 decode reads exactly: all must agree field for field.
 var usageDiffFields = []string{"prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens", "prompt_tokens_details", "input_tokens_details", "cached_tokens", "unknown"}
-var usageDiffValues = []string{`null`, `0`, `7`, `-1`, `1.5`, `100.0`, `1e3`, `1e100`, `"1024"`, `"1e3"`, `"x"`, `""`, `" 7"`, `true`, `{}`, `[]`, `{"cached_tokens":9}`, `{"cached_tokens":null}`, `{"cached_tokens":"9"}`, `{"cached_tokens":"x"}`, `{"other":[1,{"b":"}"}]}`, `[1,{"cached_tokens":9}]`}
+var usageDiffValues = []string{`null`, `0`, `7`, `-1`, `1.5`, `100.0`, `1e3`, `1e100`, `10000000000000000000e-10`, `1e19`, `"1024"`, `"1e3"`, `"x"`, `""`, `" 7"`, `true`, `{}`, `[]`, `{"cached_tokens":9}`, `{"cached_tokens":null}`, `{"cached_tokens":"9"}`, `{"cached_tokens":"x"}`, `{"other":[1,{"b":"}"}]}`, `[1,{"cached_tokens":9}]`}
 
 func usageDiffObject(pairs [][2]int) string {
 	parts := make([]string, len(pairs))
