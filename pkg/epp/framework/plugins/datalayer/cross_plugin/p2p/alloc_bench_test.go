@@ -146,6 +146,7 @@ func TestSentCloneRetention(t *testing.T) {
 	dataBytes := 0
 	for _, prev := range sent {
 		require.NotNil(t, prev.value, "every sent value keeps its clone")
+		require.NotEmpty(t, prev.data, "every sent value keeps its encoded copy for the byte-compare fallback")
 		dataBytes += len(prev.data)
 	}
 	t.Logf("retained clones=32 encodedBytes=%d perEndpoint=%d", dataBytes, dataBytes/32)
