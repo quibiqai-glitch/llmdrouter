@@ -17,6 +17,7 @@ limitations under the License.
 package p2p
 
 import (
+	"encoding"
 	"encoding/gob"
 	"math"
 	"reflect"
@@ -25,9 +26,51 @@ import (
 )
 
 var (
-	gobEncoderType   = reflect.TypeFor[gob.GobEncoder]()
-	encodedValueType = reflect.TypeFor[fwkdl.EncodedValue]()
+	gobEncoderType      = reflect.TypeFor[gob.GobEncoder]()
+	binaryMarshalerType = reflect.TypeFor[encoding.BinaryMarshaler]()
+	encodedValueType    = reflect.TypeFor[fwkdl.EncodedValue]()
 )
+
+// opaqueEncoder reports whether gob encodes values of type t as opaque
+// bytes from a GobEncoder or BinaryMarshaler implementation, which can
+// carry state DeepEqual does not see.
+func opaqueEncoder(t reflect.Type) bool {
+	return t.Implements(gobEncoderType) || reflect.PointerTo(t).Implements(gobEncoderType) ||
+		t.Implements(binaryMarshalerType) || reflect.PointerTo(t).Implements(binaryMarshalerType)
+}
+
+// mapKeyDeterministic reports whether DeepEqual predicts the gob encoding
+// of map keys of type t. Keys are never walked value by value, so a key
+// type that can carry a float or complex sign bit, an opaque encoding, or
+// a dynamic type is rejected outright.
+func mapKeyDeterministic(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if opaqueEncoder(t) {
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Struct, reflect.Array, reflect.Pointer:
+		if seen[t] {
+			return true
+		}
+		if seen == nil {
+			seen = map[reflect.Type]bool{}
+		}
+		seen[t] = true
+		if t.Kind() != reflect.Struct {
+			return mapKeyDeterministic(t.Elem(), seen)
+		}
+		for i := range t.NumField() {
+			if !mapKeyDeterministic(t.Field(i).Type, seen) {
+				return false
+			}
+		}
+	case reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128,
+		reflect.Interface, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice,
+		reflect.UnsafePointer:
+		return false
+	}
+	return true
+}
 
 // unchangedSinceSent reports whether value is equal to the clone of the
 // value last sent and gob would encode both to the same bytes.
@@ -45,7 +88,7 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 	if depth > 32 || !a.IsValid() || !b.IsValid() {
 		return false
 	}
-	if a.Type().Implements(gobEncoderType) || reflect.PointerTo(a.Type()).Implements(gobEncoderType) ||
+	if opaqueEncoder(a.Type()) ||
 		a.Type().Implements(encodedValueType) || reflect.PointerTo(a.Type()).Implements(encodedValueType) {
 		return false
 	}
@@ -68,11 +111,13 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 		// DeepEqual already compared primitive elements; only float
 		// sign and encoder shapes below need the walk. Walking a large
 		// []byte element by element would dwarf the encode it skips.
-		switch a.Type().Elem().Kind() {
-		case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-			reflect.String:
-			return true
+		if !opaqueEncoder(a.Type().Elem()) {
+			switch a.Type().Elem().Kind() {
+			case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+				reflect.String:
+				return true
+			}
 		}
 		for i := range a.Len() {
 			if !gobDeterministic(a.Index(i), b.Index(i), depth+1) {
@@ -80,7 +125,7 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 			}
 		}
 	case reflect.Map:
-		if a.Len() != b.Len() {
+		if a.Len() != b.Len() || !mapKeyDeterministic(a.Type().Key(), nil) {
 			return false
 		}
 		iter := a.MapRange()
@@ -92,22 +137,26 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 		}
 	case reflect.Float32, reflect.Float64:
 		return math.Signbit(a.Float()) == math.Signbit(b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		ac, bc := a.Complex(), b.Complex()
+		return math.Signbit(real(ac)) == math.Signbit(real(bc)) &&
+			math.Signbit(imag(ac)) == math.Signbit(imag(bc))
 	}
 	return true
 }
 
-// cloneSentValues clones the values that will be recorded as sent, so a
-// contributor that returns a live, later-mutated value cannot make a
-// changed value look unchanged. Values that failed to encode or fit are
-// not cloned.
-func cloneSentValues(live map[string]fwkdl.Cloneable, failures map[string]error) map[string]fwkdl.Cloneable {
-	clones := make(map[string]fwkdl.Cloneable, len(live))
-	for endpointID, value := range live {
+// sentClones drops the clones of values that failed to encode or fit.
+// Each clone was taken in SetBatch immediately after its value was
+// encoded, so a contributor that returns a live, later-mutated value
+// cannot make a changed value look unchanged.
+func sentClones(clones map[string]fwkdl.Cloneable, failures map[string]error) map[string]fwkdl.Cloneable {
+	kept := make(map[string]fwkdl.Cloneable, len(clones))
+	for endpointID, clone := range clones {
 		if _, failed := failures[endpointID]; !failed {
-			clones[endpointID] = value.Clone()
+			kept[endpointID] = clone
 		}
 	}
-	return clones
+	return kept
 }
 
 // refreshSentClone replaces the retained clone for a value whose encoded

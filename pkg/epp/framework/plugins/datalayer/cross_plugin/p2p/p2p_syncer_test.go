@@ -667,6 +667,224 @@ func TestSetBatchReencodesGobEncoderValue(t *testing.T) {
 	assert.Equal(t, 2, encodes, "GobEncoder value must not skip encoding")
 }
 
+// complexValue carries complex fields whose zero parts can change sign
+// without changing DeepEqual equality.
+type complexValue struct {
+	Z complex128
+	W complex64
+}
+
+func (v *complexValue) Clone() fwkdl.Cloneable { return &complexValue{Z: v.Z, W: v.W} }
+
+func TestSetBatchReencodesComplexSignOfZero(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	negZero := math.Copysign(0, -1)
+	live := &complexValue{Z: complex(negZero, 1), W: complex64(complex(1, negZero))}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstData := s.sent[spec.StateKey][testEndpointID].data
+
+	// DeepEqual equates -0 and +0 in each part, but gob preserves the
+	// sign bits when the other part is non-zero, so the sign change
+	// must be encoded and sent.
+	live.Z = complex(0, 1)
+	live.W = complex64(complex(1, 0))
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotEqual(t, firstData, s.sent[spec.StateKey][testEndpointID].data,
+		"complex sign-of-zero change must be encoded and sent")
+
+	// A wholly zero complex field is omitted from the wire form, so a
+	// sign change there encodes to the same bytes; the retained clone
+	// must still be refreshed or every republication would re-encode.
+	live.Z = complex(negZero, negZero)
+	live.W = complex64(complex(negZero, negZero))
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	live.Z = complex(0, 0)
+	live.W = complex64(complex(0, 0))
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	clone, ok := s.sent[spec.StateKey][testEndpointID].value.(*complexValue)
+	require.True(t, ok)
+	assert.False(t, math.Signbit(real(clone.Z)), "positive zero must replace the sent clone")
+	assert.False(t, math.Signbit(imag(clone.Z)), "positive zero must replace the sent clone")
+}
+
+// floatKeyValue keys a map by float, whose sign DeepEqual does not see.
+type floatKeyValue struct {
+	M map[float64]int64
+}
+
+func (v *floatKeyValue) Clone() fwkdl.Cloneable { return &floatKeyValue{M: maps.Clone(v.M)} }
+
+func TestSetBatchReencodesFloatMapKeySignOfZero(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	live := &floatKeyValue{M: map[float64]int64{math.Copysign(0, -1): 1}}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstData := s.sent[spec.StateKey][testEndpointID].data
+
+	// MapIndex matches the +0 key against the -0 entry, so only
+	// rejecting float keys outright keeps the sign change visible.
+	live.M = map[float64]int64{0: 1}
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotEqual(t, firstData, s.sent[spec.StateKey][testEndpointID].data,
+		"float map key sign-of-zero change must be encoded and sent")
+}
+
+// countedKey is a map key type that encodes state DeepEqual does not see.
+type countedKey struct {
+	Name    string
+	encodes *int
+}
+
+func (k countedKey) GobEncode() ([]byte, error) {
+	*k.encodes++
+	return append([]byte(k.Name), byte(*k.encodes)), nil
+}
+
+type keyValue struct {
+	M map[countedKey]int64
+}
+
+func (v *keyValue) Clone() fwkdl.Cloneable { return &keyValue{M: maps.Clone(v.M)} }
+
+func TestSetBatchReencodesEncoderMapKey(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &keyValue{M: map[countedKey]int64{{Name: "a", encodes: &encodes}: 1}}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstEncodes := encodes
+	require.Greater(t, firstEncodes, 0)
+	// The key is never walked value by value, so an encoder key type
+	// must take the encode path on every republication.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Greater(t, encodes, firstEncodes, "encoder map key must not skip encoding")
+}
+
+var countedStringEncodes int
+
+// countedString is a named string whose gob encoding carries state
+// DeepEqual does not see.
+type countedString string
+
+func (v countedString) GobEncode() ([]byte, error) {
+	countedStringEncodes++
+	return append([]byte(v), byte(countedStringEncodes)), nil
+}
+
+type stringSliceValue struct {
+	Items []countedString
+}
+
+func (v *stringSliceValue) Clone() fwkdl.Cloneable {
+	return &stringSliceValue{Items: slices.Clone(v.Items)}
+}
+
+func TestSetBatchReencodesEncoderSliceElement(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	live := &stringSliceValue{Items: []countedString{"a"}}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstEncodes := countedStringEncodes
+	// Primitive slice elements skip the walk only when the element
+	// type has no encoder of its own.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Greater(t, countedStringEncodes, firstEncodes,
+		"encoder slice element must not skip encoding")
+}
+
+// countedBinaryValue encodes through BinaryMarshaler, which gob treats
+// as opaque bytes like GobEncoder.
+type countedBinaryValue struct {
+	Requests int64
+	encodes  *int
+}
+
+func (v *countedBinaryValue) Clone() fwkdl.Cloneable {
+	return &countedBinaryValue{Requests: v.Requests, encodes: v.encodes}
+}
+
+func (v *countedBinaryValue) MarshalBinary() ([]byte, error) {
+	*v.encodes++
+	return []byte{byte(v.Requests), byte(*v.encodes)}, nil
+}
+
+func TestSetBatchReencodesBinaryMarshalerValue(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &countedBinaryValue{Requests: 5, encodes: &encodes}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	require.Equal(t, 1, encodes)
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 2, encodes, "BinaryMarshaler value must not skip encoding")
+}
+
+var countedBinaryIntEncodes int
+
+// countedBinaryInt is a named integer whose binary encoding carries
+// state DeepEqual does not see.
+type countedBinaryInt int64
+
+func (v countedBinaryInt) MarshalBinary() ([]byte, error) {
+	countedBinaryIntEncodes++
+	return []byte{byte(v), byte(countedBinaryIntEncodes)}, nil
+}
+
+type binarySliceValue struct {
+	Items []countedBinaryInt
+}
+
+func (v *binarySliceValue) Clone() fwkdl.Cloneable {
+	return &binarySliceValue{Items: slices.Clone(v.Items)}
+}
+
+func TestSetBatchReencodesBinaryMarshalerSliceElement(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	live := &binarySliceValue{Items: []countedBinaryInt{7}}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstEncodes := countedBinaryIntEncodes
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Greater(t, countedBinaryIntEncodes, firstEncodes,
+		"BinaryMarshaler slice element must not skip encoding")
+}
+
+func TestSetBatchClonesValueAsEncoded(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	live := &plainValue{Requests: 5}
+	spec := newLoads().spec()
+	// Reading the second endpoint mutates the first endpoint's live
+	// value after it was encoded. The retained clone must be the
+	// value as encoded, or the mutation would look already sent.
+	spec.Read = func(endpointID string) fwkdl.Cloneable {
+		if endpointID == testEndpointID {
+			return live
+		}
+		live.Requests = 9
+		return &plainValue{Requests: 1}
+	}
+
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{testEndpointID, "vortex/backend-rank-1"}, time.Second))
+	firstData := s.sent[spec.StateKey][testEndpointID].data
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotEqual(t, firstData, s.sent[spec.StateKey][testEndpointID].data,
+		"value mutated after encoding must be encoded and sent on the next publish")
+}
+
 func TestApplyDoesNotWaitForSendLock(t *testing.T) {
 	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
 	spec := newLoads().spec()
