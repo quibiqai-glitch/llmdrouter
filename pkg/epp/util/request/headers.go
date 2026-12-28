@@ -123,7 +123,27 @@ var (
 )
 
 func IsSystemOwnedHeader(key string) bool {
-	return systemOwnedHeaders.Has(strings.ToLower(key))
+	if len(key) > 64 {
+		return systemOwnedHeaders.Has(strings.ToLower(key))
+	}
+	var buf [64]byte
+	changed := false
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 0x80 {
+			return systemOwnedHeaders.Has(strings.ToLower(key))
+		}
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+			changed = true
+		}
+		buf[i] = c
+	}
+	if !changed {
+		return systemOwnedHeaders.Has(key)
+	}
+	_, ok := systemOwnedHeaders[string(buf[:len(key)])]
+	return ok
 }
 
 func lowerHeaderNames(keys ...string) sets.Set[string] {
