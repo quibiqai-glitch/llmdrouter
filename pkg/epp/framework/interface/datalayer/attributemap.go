@@ -33,7 +33,10 @@ import (
 // clone makes a changed value look unchanged. DynamicAttribute is the
 // exception: it is a live getter, not a snapshot, and its clone shares the
 // getter (and therefore the state the getter captures) by design; resolve
-// it before retaining or comparing a value.
+// it before retaining or comparing a value. EncodedValue implementations
+// such as the metrics scrape are the other exception: Clone returns the
+// receiver, which is safe only because syncers publish Encoded bytes for
+// them and never compare a retained clone against a later value.
 type Cloneable interface {
 	Clone() Cloneable
 }
