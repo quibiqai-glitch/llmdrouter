@@ -391,6 +391,9 @@ func rawCompletionsArrayShape(raw json.RawMessage) (completionsArrayShape, strin
 		return errors.New("first element")
 	})
 	i := reqcommon.SkipJSONSpace(first, 0)
+	if i >= len(first) {
+		return completionsArrayInvalid, reqcommon.RawJSONTypeName(first), n
+	}
 	switch c := first[i]; {
 	case c == '-' || (c >= '0' && c <= '9'):
 		return completionsArrayTokens, "", n

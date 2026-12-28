@@ -110,12 +110,41 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 		`[9007199254740992]`, `[9007199254740993]`,
 		`[10000000000e-9]`, `[12345.000]`, `[0.0]`,
 		`[2147483648]`, `[3000000000]`,
+		// Float-form boundary set: exact-validator accepts (12345.0,
+		// 1.2345e4, 1200.0, 0.001e5, 15-digit 999999999999999.0) and
+		// fallback rounding parity (2^53, 2^63, subnormal, integral by
+		// rounding, 16-digit, k' sign, trailing-zero counts). A
+		// validator accepting a non-zero fraction, flipping the k'
+		// sign, miscounting trailing zeros or fraction digits, dropping
+		// the sign, or overflowing its accumulator fails here.
+		`[12345.0]`, `[1.2345e4]`, `[-0.0]`, `[0e999]`, `[0e-999]`,
+		`[-0e999]`, `[123450e-1]`, `[12345e-1]`, `[0.001e5]`,
+		`[0.0001e3]`, `[1200.0]`, `[1.200e3]`, `[4294967295.0]`,
+		`[4294967296.0]`, `[4294967295.5]`, `[9007199254740992.0]`,
+		`[9007199254740993.0]`, `[999999999999999.0]`,
+		`[9999999999999999.0]`, `[0.9999999999999999]`,
+		`[0.99999999999999999]`, `[1.0000000000000001]`,
+		`[4503599627370496.5]`, `[9223372036854775807]`,
+		`[9223372036854775296]`, `[9223372036854775808]`,
+		`[9.223372036854776e18]`, `[1e18]`, `[1e308]`,
+		`[1.7976931348623157e308]`, `[5e-324]`, `[1e-323]`,
+		`[2.5e-324]`, `[-5e-324]`, `[-12345.0]`,
+		`[123456789012345678901234567890.0]`, `[ 12345.0 , 1e2 ]`,
+		`[0e99999999999999999999]`,
+		// Numbers the decoded oracle cannot unmarshal at all.
+		`[1e999]`, `[1e-999]`, `[-1e-999]`, `[1e309]`,
 	}
 	for i, input := range corpus {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			var decoded []any
 			if err := json.Unmarshal([]byte(input), &decoded); err != nil {
-				t.Fatalf("oracle decode %s: %v", input, err)
+				// The oracle cannot hold this number; the raw parse
+				// must reject it with the same unmarshal text.
+				_, gotErr := ParseTokenIDList([]byte(input))
+				if gotErr == nil || !strings.Contains(gotErr.Error(), "cannot unmarshal number") {
+					t.Fatalf("ParseTokenIDList(%s) err = %v, want cannot-unmarshal rejection", input, gotErr)
+				}
+				return
 			}
 			want, wantErr := ParseTokenIDs(decoded)
 			got, gotErr := ParseTokenIDList([]byte(input))
@@ -144,11 +173,21 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 			t.Fatalf("ParseTokenIDList(%q) accepted, want error", input)
 		}
 	}
-	// The overflow element error names its index and the number.
-	_, err := ParseTokenIDList([]byte(`[1e999]`))
-	if err == nil || !strings.Contains(err.Error(), "token id at index 0:") ||
-		!strings.Contains(err.Error(), "cannot unmarshal number 1e999") {
-		t.Fatalf("ParseTokenIDList([1e999]) err = %v, want index 0 overflow error", err)
+	// Exact error text on the float-form paths, including the
+	// synthesized cannot-unmarshal text for out-of-range numbers.
+	for input, want := range map[string]string{
+		`[1e999]`:               "token id at index 0: json: cannot unmarshal number 1e999 into Go value of type interface {}",
+		`[1e-999]`:              "token id at index 0: json: cannot unmarshal number 1e-999 into Go value of type interface {}",
+		`[1.5]`:                 "token id at index 0: expected non-negative integer, got 1.5",
+		`[-1.0]`:                "token id at index 0: expected non-negative integer, got -1",
+		`[9223372036854775807]`: "token id at index 0: expected non-negative integer, got 9.223372036854776e+18",
+		`[9007199254740993]`:    "token id at index 0 is above the uint32 range: 9007199254740992",
+		`[4294967296.0]`:        "token id at index 0 is above the uint32 range: 4294967296",
+	} {
+		_, err := ParseTokenIDList([]byte(input))
+		if err == nil || err.Error() != want {
+			t.Fatalf("ParseTokenIDList(%s) err = %v, want %q", input, err, want)
+		}
 	}
 	// Trailing data after the closing bracket is rejected; trailing
 	// whitespace is not.
@@ -231,12 +270,22 @@ func TestRawPromptClassificationParity(t *testing.T) {
 		`["a",1]`, `[1.5]`, `[-1]`, `[-0]`, `[1e3]`, `[100.0]`,
 		`[4294967296]`, `[9007199254740993]`, `[9223372036854775807]`,
 		`[true]`, `[null]`, `[{}]`, `null`, `123`, `{}`, `true`,
+		// Float-form classification parity, batched float forms, and
+		// numbers the decoded oracle cannot unmarshal (never a token
+		// array, so external-text routing applies).
+		`[12345.0]`, `[1.2345e4]`, `[1200.0]`, `[0.001e5]`, `[-12345.0]`,
+		`[4294967295.5]`, `[9223372036854775296]`, `[5e-324]`,
+		`[[12345.0],[1e2]]`, `[0e99999999999999999999]`,
+		`[1e999]`, `[1e-999]`, `[-1e-999]`, `[1e309]`,
 	}
 	for i, input := range corpus {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			var decoded any
 			if err := json.Unmarshal([]byte(input), &decoded); err != nil {
-				t.Fatalf("oracle decode %s: %v", input, err)
+				if got := IsExternalTextRoute(APITypeCompletions, json.RawMessage(input)); !got {
+					t.Fatalf("raw classification of %s = %v, want external text (oracle cannot decode)", input, got)
+				}
+				return
 			}
 			want := IsExternalTextRoute(APITypeCompletions, decoded)
 			got := IsExternalTextRoute(APITypeCompletions, json.RawMessage(input))
@@ -337,6 +386,37 @@ func TestParseTokenIDListAllocationsAndAliasing(t *testing.T) {
 	}
 	if ids[0] != 12345 || ids[32767] != 12345 {
 		t.Fatal("result aliases the input buffer")
+	}
+	// Float-form elements allocate per element on neither path: a
+	// 32K float-form array classifies and parses at the plain-int
+	// allocation bound, and its result does not alias the input.
+	for _, elem := range []string{"12345.0", "1.2345e4"} {
+		floatData := []byte("[" + strings.Repeat(elem+",", 32767) + elem + "]")
+		if allocs := testing.AllocsPerRun(10, func() {
+			if !isRawTokenArrayCompletionsPrompt(json.RawMessage(floatData)) {
+				t.Fatal("float-form array not classified as token array")
+			}
+		}); allocs > 1 {
+			t.Fatalf("classify float-form 32K (%s) allocs/run = %v, want <= 1", elem, allocs)
+		}
+		if allocs := testing.AllocsPerRun(10, func() {
+			ids, err := ParseTokenIDList(floatData)
+			if err != nil || len(ids) != 32768 {
+				t.Fatalf("ids=%d err=%v", len(ids), err)
+			}
+		}); allocs > 2 {
+			t.Fatalf("ParseTokenIDList float-form 32K (%s) allocs/run = %v, want <= 2", elem, allocs)
+		}
+		ids, err := ParseTokenIDList(floatData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range floatData {
+			floatData[i] = '9'
+		}
+		if ids[0] != 12345 || ids[32767] != 12345 {
+			t.Fatal("float-form result aliases the input buffer")
+		}
 	}
 }
 

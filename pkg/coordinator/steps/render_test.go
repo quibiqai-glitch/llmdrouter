@@ -1016,6 +1016,7 @@ func TestRenderStep_RawPromptAndTokenIDs(t *testing.T) {
 		{name: "raw_token_ids", tokenIDs: `[1,2]`},
 		{name: "null_token_ids", tokenIDs: `null`, wantErr: "token_ids is required"},
 		{name: "string_token_ids", tokenIDs: `"x"`, wantErr: "token_ids must be an array, got string"},
+		{name: "overflow_scalar_token_ids", tokenIDs: `1e999`, wantErr: "token_ids must be an array, got float64"},
 		{name: "empty_token_ids", tokenIDs: `[]`, wantErr: "token_ids must not be empty"},
 		{name: "over_limit", tokenIDs: `[1,2,3]`, maxTokens: 2, wantErr: "too many total tokens: got 3, max 2"},
 	}
@@ -2118,5 +2119,28 @@ func TestRenderStepRejectsRedirect(t *testing.T) {
 	var upstream *pipeline.UpstreamError
 	if !errors.As(err, &upstream) || upstream.StatusCode != http.StatusTemporaryRedirect {
 		t.Fatalf("expected upstream redirect error, got %v", err)
+	}
+}
+
+// TestRawCompletionsArrayShapeContrivedInputs pins the shape classifier
+// against raw values no valid body produces: it must classify, not panic.
+func TestRawCompletionsArrayShapeContrivedInputs(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		shape completionsArrayShape
+	}{
+		{raw: ``, shape: completionsArrayEmpty},
+		{raw: ` `, shape: completionsArrayEmpty},
+		{raw: `[]`, shape: completionsArrayEmpty},
+		{raw: `[ ]`, shape: completionsArrayEmpty},
+		{raw: `[1,2]`, shape: completionsArrayTokens},
+		{raw: `["a"]`, shape: completionsArrayStrings},
+		{raw: `[[1]]`, shape: completionsArrayBatchedTokens},
+		{raw: `[true]`, shape: completionsArrayInvalid},
+	} {
+		shape, _, _ := rawCompletionsArrayShape(json.RawMessage(tc.raw))
+		if shape != tc.shape {
+			t.Fatalf("rawCompletionsArrayShape(%q) = %v, want %v", tc.raw, shape, tc.shape)
+		}
 	}
 }

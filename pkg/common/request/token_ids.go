@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"unsafe"
 )
 
 // ParseTokenIDs converts a JSON-decoded array of numbers into token IDs.
@@ -114,8 +115,9 @@ const maxFastTokenID = min(math.MaxInt, math.MaxUint32)
 
 // parseRawTokenID reads the element at data[i] as a token ID, returning the
 // offset just past it. Plain decimal integers are scanned digit by digit;
-// every other element is decoded on its own and read by NonNegativeInt,
-// which keeps values and error text identical to ParseTokenIDs.
+// every other element is read by parseRawNumber and NonNegativeInt, which
+// keeps values and error text identical to ParseTokenIDs without decoding
+// the element into a boxed value.
 func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 	if i < len(data) && data[i] >= '0' && data[i] <= '9' {
 		value := uint64(0)
@@ -148,11 +150,15 @@ func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 	case '"', '[', '{', 't', 'f', 'n':
 		return 0, 0, fmt.Errorf("token id at index %d: expected number, got %s", index, RawJSONTypeName(data[i:end]))
 	}
-	var v any
-	if err := json.Unmarshal(data[i:end], &v); err != nil {
-		return 0, 0, fmt.Errorf("token id at index %d: %w", index, err)
+	f, err := parseRawNumber(data[i:end])
+	if err != nil {
+		// The scan above validated the element and the switch excluded
+		// non-numbers, so the only failure left is a number outside
+		// float64 range. The decoded read reports that with
+		// encoding/json's unmarshal text, reproduced here exactly.
+		return 0, 0, fmt.Errorf("token id at index %d: json: cannot unmarshal number %s into Go value of type interface {}", index, data[i:end])
 	}
-	n, err := NonNegativeInt(v)
+	n, err := NonNegativeInt(f)
 	if err != nil {
 		return 0, 0, fmt.Errorf("token id at index %d: %w", index, err)
 	}
@@ -237,10 +243,146 @@ func rawNonNegativeInt(data []byte) bool {
 			return true
 		}
 	}
-	f, err := strconv.ParseFloat(string(bytes.TrimSpace(data)), 64)
+	f, err := parseRawNumber(data)
 	if err != nil {
 		return false
 	}
 	_, err = NonNegativeInt(f)
 	return err == nil
+}
+
+// parseRawNumber reads a raw JSON number element as the float64 the decoded
+// read would hold, without allocating. The fast path proves the value is an
+// exactly representable non-negative integer, so float64 rounding is the
+// identity; everything else falls back to ParseFloat over a zero-copy view
+// of the bytes, which keeps value, rounding and range errors identical to
+// the decoded oracle.
+func parseRawNumber(data []byte) (float64, error) {
+	b := bytes.TrimSpace(data)
+	if n, ok := exactRawNonNegativeInt(b); ok {
+		return float64(n), nil
+	}
+	if len(b) == 0 {
+		return 0, strconv.ErrSyntax
+	}
+	// #nosec G103 -- view only: ParseFloat neither mutates nor retains the
+	// string, b outlives the call, and the result never aliases b.
+	return strconv.ParseFloat(unsafe.String(&b[0], len(b)), 64)
+}
+
+// exactRawNonNegativeInt reports the value of b when b is a JSON number
+// whose value is a non-negative integer below 10^15, hence exact in
+// float64. It is an accelerator only: any doubt returns ok=false and the
+// caller falls back to ParseFloat, so parity never depends on it.
+//
+// Writing the mantissa digits as D and stripping trailing zeros gives
+// D = D' * 10^tz and value = D' * 10^k' with k' = exp - fracDigits + tz,
+// where D' has m digits. The value is an exact integer below 10^15 iff
+// m <= 15, k' >= 0 and m+k' <= 15. A zero mantissa is exact at any
+// exponent within the cap; beyond it ParseFloat decides, which keeps
+// overflow-exponent forms such as 0e99999999999999999999 on the oracle
+// path. A negative non-zero value is never accepted here.
+func exactRawNonNegativeInt(b []byte) (uint64, bool) {
+	i := 0
+	negative := false
+	if i < len(b) && b[i] == '-' {
+		negative = true
+		i++
+	}
+	// Integer part: 0, or a non-zero digit followed by digits.
+	if i >= len(b) || b[i] < '0' || b[i] > '9' {
+		return 0, false
+	}
+	intStart := i
+	if b[i] == '0' {
+		i++
+	} else {
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	fracStart, fracEnd := i, i
+	if i < len(b) && b[i] == '.' {
+		i++
+		fracStart = i
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+		fracEnd = i
+		if fracEnd == fracStart {
+			return 0, false
+		}
+	}
+	exp := 0
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		expSign := 1
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			if b[i] == '-' {
+				expSign = -1
+			}
+			i++
+		}
+		expStart := i
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			exp = exp*10 + int(b[i]-'0')
+			if exp > 400 {
+				// Cap before any accept, zero mantissa included: the
+				// fallback decides range behaviour for huge exponents.
+				return 0, false
+			}
+			i++
+		}
+		if i == expStart {
+			return 0, false
+		}
+		exp *= expSign
+	}
+	if i != len(b) {
+		return 0, false
+	}
+	// Locate the non-zero mantissa digits. The integer and fraction
+	// digits are contiguous in b apart from the decimal point.
+	first, last, pos := -1, -1, 0
+	for j := intStart; j < fracEnd; j++ {
+		if b[j] == '.' {
+			continue
+		}
+		if b[j] != '0' {
+			if first < 0 {
+				first = pos
+			}
+			last = pos
+		}
+		pos++
+	}
+	if first < 0 {
+		return 0, true
+	}
+	if negative {
+		return 0, false
+	}
+	m := last - first + 1
+	if m > 15 {
+		return 0, false
+	}
+	k := exp - (fracEnd - fracStart) + (pos - 1 - last)
+	if k < 0 || m+k > 15 {
+		return 0, false
+	}
+	var n uint64
+	pos = 0
+	for j := intStart; j < fracEnd; j++ {
+		if b[j] == '.' {
+			continue
+		}
+		if pos >= first && pos <= last {
+			n = n*10 + uint64(b[j]-'0')
+		}
+		pos++
+	}
+	for ; k > 0; k-- {
+		n *= 10
+	}
+	return n, true
 }
