@@ -657,6 +657,49 @@ func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 		"unchanged value past the refresh interval must be resent")
 }
 
+// nilReceiverValue encodes successfully even on a nil receiver, but its
+// Clone dereferences the receiver and panics on a typed nil. It is the
+// mutant shape for the typed-nil guard: without the guard, SetBatch
+// encodes the typed nil, calls Clone to retain it, and panics.
+type nilReceiverValue struct {
+	Requests int64
+}
+
+func (v *nilReceiverValue) Clone() fwkdl.Cloneable {
+	return &nilReceiverValue{Requests: v.Requests}
+}
+
+func (v *nilReceiverValue) Encoded() ([]byte, error) {
+	// Deliberately does not dereference v, so encoding a typed nil
+	// succeeds and only the Clone call would panic.
+	return []byte{1}, nil
+}
+
+func TestSetBatchTypedNilValueDoesNotPanic(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	spec := newLoads().spec()
+	var typedNil *nilReceiverValue
+	spec.Read = func(string) fwkdl.Cloneable { return typedNil }
+
+	// Per-replica ownership: a typed nil is an encode failure, reported
+	// per endpoint, never a panic and never a retained clone.
+	err := s.Set(t.Context(), spec, testEndpointID)
+	require.ErrorContains(t, err, "cannot encode nil value")
+	assert.Nil(t, s.sent[spec.StateKey][testEndpointID])
+
+	// Single-owner: a typed nil means this replica holds no value, the
+	// same as an untyped nil, so it is not an error.
+	spec.Ownership = fwkdl.OwnershipSingleOwner
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Nil(t, s.sent[spec.StateKey][testEndpointID])
+
+	// A plain gob value as a typed nil takes the same path.
+	spec.Ownership = fwkdl.OwnershipPerReplica
+	var plainNil *plainValue
+	spec.Read = func(string) fwkdl.Cloneable { return plainNil }
+	require.ErrorContains(t, s.Set(t.Context(), spec, testEndpointID), "cannot encode nil value")
+}
+
 func TestSetBatchReencodesGobEncoderValue(t *testing.T) {
 	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
 	encodes := 0

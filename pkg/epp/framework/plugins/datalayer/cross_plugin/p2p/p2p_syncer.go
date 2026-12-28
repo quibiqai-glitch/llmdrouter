@@ -650,7 +650,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	hasFirst := false
 	if s.protocolVersion == protocolVersionV2 && !singleOwner && ctx.Err() == nil {
 		firstVal = spec.Read(endpointIDs[0])
-		if seqVal, ok := firstVal.(fwkdl.SequencedValue); ok {
+		if seqVal, ok := firstVal.(fwkdl.SequencedValue); ok && !nilPointerValue(firstVal) {
 			return s.setBatchSequencedV2(ctx, spec, endpointIDs, seqVal, failures)
 		}
 		hasFirst = true
@@ -695,6 +695,19 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		}
 		if value == nil && singleOwner {
 			unheld = append(unheld, endpointID)
+			continue
+		}
+		if nilPointerValue(value) {
+			// A typed nil pointer is not caught by the check above, and
+			// its Encode or Clone may dereference the nil receiver.
+			// Treat it as the nil value it is: unheld for a single
+			// owner, an encode failure otherwise, and never call a
+			// method on it.
+			if singleOwner {
+				unheld = append(unheld, endpointID)
+			} else {
+				failures[endpointID] = errors.New("p2p-syncer: encode: cannot encode nil value")
+			}
 			continue
 		}
 		// A value equal to the one last sent needs no re-encode when
