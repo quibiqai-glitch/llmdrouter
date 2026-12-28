@@ -1285,20 +1285,28 @@ func (c *usageCount) UnmarshalJSON(data []byte) error {
 }
 
 // countRaw reads a raw JSON count: digit runs parse in place, other forms
-// go through usagecommon.Count, which owns the coercion rules.
+// go through usagecommon.Count, which owns the coercion rules. A digit run
+// past MaxInt also goes through Count, because an exponent can scale it
+// back into range (10000000000000000000e-10 reads 1000000000, as the string
+// form and the map decode read it); a pure digit run past MaxInt and an
+// exponent form past MaxInt (1e19) read as a malformed count, zero.
 func countRaw(data []byte) int {
-	digits, n := len(data) > 0, 0
+	digits, overflow, n := len(data) > 0, false, 0
 	for _, b := range data {
 		if b < '0' || b > '9' {
 			digits = false
 			break
 		}
+		if overflow {
+			continue
+		}
 		if n > (math.MaxInt-int(b-'0'))/10 {
-			return 0
+			overflow = true
+			continue
 		}
 		n = n*10 + int(b-'0')
 	}
-	if digits {
+	if digits && !overflow {
 		return n
 	}
 	if len(data) > 0 && data[0] == '"' {
