@@ -58,7 +58,7 @@ var maxObserveBytes = 32 << 20
 // small body (or a WriterTo source that never touches it) does not pay an
 // 8 KiB allocation per response.
 var readFromScratchPool = sync.Pool{
-	New: func() any { return make([]byte, 8<<10) },
+	New: func() any { b := make([]byte, 8<<10); return &b },
 }
 
 // Options selects what the response writer does with the usage blocks it sees.
@@ -219,12 +219,12 @@ func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Re
 	// ReadFrom. Direct Write callers can retry that remainder: spill returns
 	// the downstream count and error faithfully there.
 	prefix := len(r.jsonBuffer)
-	scratch := readFromScratchPool.Get().([]byte)
+	scratch := readFromScratchPool.Get().(*[]byte)
 	defer func() {
-		clear(scratch)
+		clear(*scratch)
 		readFromScratchPool.Put(scratch)
 	}()
-	n, err := io.CopyBuffer(cachedTokensStreamWriter{write: r.write, forward: next}, src, scratch)
+	n, err := io.CopyBuffer(cachedTokensStreamWriter{write: r.write, forward: next}, src, *scratch)
 	if err != nil {
 		if !r.rewriteOverflow {
 			// Nothing forwarded yet; keep pre-call bytes, as the whole-body read did.

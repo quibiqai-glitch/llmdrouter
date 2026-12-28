@@ -1286,10 +1286,10 @@ const testMaxObserveBytes = 128
 // withTestMaxObserveBytes lowers the collect cap for one test and restores
 // it afterwards. Tests using it must not run in parallel: the cap is a
 // package variable.
-func withTestMaxObserveBytes(t *testing.T, capBytes int) {
+func withTestMaxObserveBytes(t *testing.T) {
 	t.Helper()
 	oldCap := maxObserveBytes
-	maxObserveBytes = capBytes
+	maxObserveBytes = testMaxObserveBytes
 	t.Cleanup(func() { maxObserveBytes = oldCap })
 }
 
@@ -1307,7 +1307,7 @@ func paddedUsageBody(size int) string {
 // later byte are forwarded unchanged before the flush, no count is injected,
 // and the observer is not called.
 func TestResponseWriter_NonStreamingRewriteCap(t *testing.T) {
-	withTestMaxObserveBytes(t, testMaxObserveBytes)
+	withTestMaxObserveBytes(t)
 
 	tests := []struct {
 		name  string
@@ -1409,7 +1409,7 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 }
 
 func TestResponseWriter_NonStreamingRewriteCapReadFrom(t *testing.T) {
-	withTestMaxObserveBytes(t, testMaxObserveBytes)
+	withTestMaxObserveBytes(t)
 
 	for _, size := range []int{maxObserveBytes, maxObserveBytes + 1, 4 * maxObserveBytes} {
 		body := paddedUsageBody(size)
@@ -1461,7 +1461,7 @@ func (r *failingReader) Read(p []byte) (int, error) {
 // Below the cap a read error forwards nothing, as the whole-body read did.
 // Past the cap the spilled bytes are already committed and stay verbatim.
 func TestResponseWriter_NonStreamingRewriteCapReadError(t *testing.T) {
-	withTestMaxObserveBytes(t, testMaxObserveBytes)
+	withTestMaxObserveBytes(t)
 
 	for _, test := range []struct {
 		name string
@@ -1497,7 +1497,7 @@ func TestResponseWriter_NonStreamingRewriteCapReadError(t *testing.T) {
 // deleted; an explicit WriteHeader before spill keeps its status, and rewrite
 // mode deleted Content-Length there. At the cap the 201 body still rewrites.
 func TestResponseWriter_NonStreamingRewriteCapHeaders(t *testing.T) {
-	withTestMaxObserveBytes(t, testMaxObserveBytes)
+	withTestMaxObserveBytes(t)
 
 	for _, test := range []struct {
 		name   string
@@ -1557,7 +1557,7 @@ func TestResponseWriter_NonStreamingRewriteCapHeaders(t *testing.T) {
 // The cap is gated on rewrite mode, not on one trigger: each option that can
 // change a byte buffers up to the cap and spills past it, alone or combined.
 func TestResponseWriter_NonStreamingRewriteCapTriggers(t *testing.T) {
-	withTestMaxObserveBytes(t, testMaxObserveBytes)
+	withTestMaxObserveBytes(t)
 
 	observed := 0
 	onUsage := func(map[string]any) { observed++ }
@@ -1658,7 +1658,7 @@ func (w *spillFailWriter) ReadFrom(src io.Reader) (int64, error) {
 // before the next Write or by the flush. ReadFrom counts the crossing chunk
 // as read even when its forward fails.
 func TestResponseWriter_NonStreamingRewriteCapSpillWriteError(t *testing.T) {
-	withTestMaxObserveBytes(t, testMaxObserveBytes)
+	withTestMaxObserveBytes(t)
 
 	body := paddedUsageBody(200)
 	t.Run("prefix_short_write_next_write_drains", func(t *testing.T) {
@@ -1801,7 +1801,7 @@ func TestResponseWriter_NonStreamingRewriteCapSpillWriteError(t *testing.T) {
 			jsonBuffer: append([]byte(nil), body[:100]...),
 		}
 		var downstream bytes.Buffer
-		next := func(b []byte) (int, error) { return downstream.Write(b) }
+		next := downstream.Write
 		n, err := rewriter.spillJSONBuffer(next, []byte(body[100:]))
 		if n != 100 || err != nil {
 			t.Fatalf("spillJSONBuffer() = %d, %v; want 100, nil", n, err)
