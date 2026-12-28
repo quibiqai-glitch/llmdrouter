@@ -287,7 +287,7 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 // correlation headers while still capping a flood. Oversized headers are
 // dropped whole, never truncated.
 const (
-	maxErrorHeaders          = 16
+	maxErrorHeaders = 16
 	// Above this many input headers only the contract headers are kept:
 	// sorting a flood to pick 16 would cost more than the reply it bounds.
 	maxErrorHeaderScan       = 1024
