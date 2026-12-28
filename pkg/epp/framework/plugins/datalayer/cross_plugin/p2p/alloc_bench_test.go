@@ -106,16 +106,14 @@ func BenchmarkSetBatchUnchanged(b *testing.B) {
 	})
 }
 
-// BenchmarkSendHeartbeat encodes and enqueues a heartbeat with no links:
-// the per-refresh-interval cost paid even with nothing to say.
 // BenchmarkSetBatchChanged is the negative control for
 // BenchmarkSetBatchUnchanged: every value changes on every cycle, so the
 // unchanged check must not add material cost to the encode-and-send path.
-// BenchmarkSetBatchMixed changes half the endpoints per cycle.
 func BenchmarkSetBatchChanged(b *testing.B) {
 	benchmarkSetBatchChurn(b, 32)
 }
 
+// BenchmarkSetBatchMixed changes half the endpoints per cycle.
 func BenchmarkSetBatchMixed(b *testing.B) {
 	benchmarkSetBatchChurn(b, 16)
 }
@@ -135,10 +133,12 @@ func benchmarkSetBatchChurn(b *testing.B, changing int) {
 		b.ReportAllocs()
 		requests := int64(5)
 		for b.Loop() {
+			b.StopTimer()
 			requests = 11 - requests
 			for _, id := range ids[:changing] {
 				loads.set(id, requests)
 			}
+			b.StartTimer()
 			allocBenchSink = s.SetBatch(context.Background(), spec, ids, time.Second)
 		}
 	})
@@ -159,6 +159,8 @@ func TestSentCloneRetention(t *testing.T) {
 	require.Less(t, dataBytes, 32*256)
 }
 
+// BenchmarkSendHeartbeat encodes and enqueues a heartbeat with no links:
+// the per-refresh-interval cost paid even with nothing to say.
 func BenchmarkSendHeartbeat(b *testing.B) {
 	f := newAllocBenchFixture(b, 1)
 	b.ReportAllocs()
