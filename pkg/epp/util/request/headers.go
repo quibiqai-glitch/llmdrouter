@@ -122,7 +122,15 @@ var (
 				Union(ProtocolHeaders)
 )
 
+// IsSystemOwnedHeader reports whether key names a system-owned header,
+// comparing case-insensitively. Header keys from Envoy and the standalone
+// proxy are lowercase, matching the set entries, so the exact lookup hits
+// without scanning the key to lowercase it. Mixed-case keys from direct
+// callers match through the fallback.
 func IsSystemOwnedHeader(key string) bool {
+	if systemOwnedHeaders.Has(key) {
+		return true
+	}
 	return systemOwnedHeaders.Has(strings.ToLower(key))
 }
 
