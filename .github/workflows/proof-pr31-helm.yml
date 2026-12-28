@@ -1,0 +1,133 @@
+name: PR31 Helm NetworkPolicy Matrix Proof
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f56682f175ba1cd6203e129e3200bed68b881695
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          ref: 108ed65b6a487c8afa2af08f1951eadc74ee7e2d
+          path: base
+      - uses: azure/setup-helm@v4
+      - run: pip install --quiet pyyaml && helm version
+      - name: Render matrix (3 charts x p2p on/off x networkPolicy on/off) + diff vs main
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys, json
+          import yaml
+
+          CHARTS = ["linked", "gateway", "standalone"]
+          EXPECT_ANY = {"linked": [8080, 9090], "gateway": [9002, 9003, 9090],
+                        "standalone": [8081, 9090, 19001]}
+          EXPECT_SCOPED = {"linked": [], "gateway": [], "standalone": [9002, 9003]}
+          EXPECT_BASE_NP = {"linked": 1, "gateway": 0, "standalone": 0}
+          P2P_PORT = 9005
+
+          def render(root, chart, p2p, np_enabled):
+              path = f"{root}/config/charts/llm-d-router-{chart}"
+              cmd = ["helm", "template", "rel", path, "--namespace", "np-ns",
+                     "--set", "router.modelServers.matchLabels.app=x"]
+              if p2p:
+                  cmd += ["--set", "router.epp.crossReplica.enabled=true",
+                          "--set", "router.epp.crossReplica.type=p2p"]
+              if not np_enabled:
+                  cmd += ["--set",
+                          "router.epp.crossReplica.p2p.networkPolicy.enabled=false"]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              if r.returncode != 0:
+                  print(f"RENDER FAIL {root} {chart} p2p={p2p} np={np_enabled}\n{r.stderr}")
+                  sys.exit(1)
+              return [d for d in yaml.safe_load_all(r.stdout) if d]
+
+          for root in ("head", "base"):
+              for chart in CHARTS:
+                  subprocess.run(["helm", "dependency", "update",
+                                  f"{root}/config/charts/llm-d-router-{chart}"],
+                                 check=True, capture_output=True, text=True)
+
+          def summarize(docs):
+              nps = [d for d in docs if d.get("kind") == "NetworkPolicy"]
+              any_ports, scoped_ports, peer_ports = [], [], []
+              sel = peer_sel = None
+              for np in nps:
+                  sel = np["spec"]["podSelector"]["matchLabels"]
+                  for rule in np["spec"].get("ingress", []):
+                      ports = [p["port"] for p in rule.get("ports", [])]
+                      frm = rule.get("from")
+                      if not frm:
+                          any_ports += ports
+                      elif P2P_PORT in ports:
+                          peer_ports += ports
+                          peer_sel = frm[0]["podSelector"]["matchLabels"]
+                      else:
+                          scoped_ports += ports
+              return nps, sorted(any_ports), sorted(scoped_ports), peer_ports, sel, peer_sel
+
+          failures = []
+          print("| chart | p2p | networkPolicy | render | NP count | any-source ports | scoped ports | p2p peer rule |")
+          print("|---|---|---|---|---|---|---|---|")
+          head_p2p_docs, base_p2p_docs = {}, {}
+          for chart in CHARTS:
+              for p2p in (False, True):
+                  for np_enabled in (True, False):
+                      docs = render("head", chart, p2p, np_enabled)
+                      nps, anyp, scoped, peerp, sel, peersel = summarize(docs)
+                      want_np = 1 if (p2p and np_enabled) else 0
+                      ok = len(nps) == want_np
+                      if want_np:
+                          ok = ok and anyp == EXPECT_ANY[chart] and scoped == EXPECT_SCOPED[chart]
+                          ok = ok and peerp == [P2P_PORT] and sel == peersel
+                          np = nps[0]
+                          ok = ok and np["spec"]["policyTypes"] == ["Ingress"]
+                          ok = ok and np["metadata"]["namespace"] == "np-ns"
+                          protos = {p.get("protocol") for r in np["spec"]["ingress"]
+                                    for p in r.get("ports", [])}
+                          ok = ok and protos == {"TCP"}
+                      if not ok:
+                          failures.append(f"{chart} p2p={p2p} np={np_enabled}")
+                      print(f"| {chart} | {'on' if p2p else 'off'} | "
+                            f"{'on' if np_enabled else 'off'} | ok ({len(docs)} docs) | "
+                            f"{len(nps)} | {','.join(map(str, anyp)) or '-'} | "
+                            f"{','.join(map(str, scoped)) or '-'} | "
+                            f"{'9005 peer=selector' if peerp else '-'} |")
+                      if p2p and np_enabled:
+                          head_p2p_docs[chart] = docs
+              # base (main) p2p render for diff
+              docs = render("base", chart, True, True)
+              base_p2p_docs[chart] = docs
+              nps, anyp, scoped, peerp, sel, peersel = summarize(docs)
+              print(f"BASE main {chart} p2p=on: NP={len(nps)} any={anyp} scoped={scoped} peer={peerp}")
+              if len(nps) != EXPECT_BASE_NP[chart]:
+                  failures.append(f"base {chart} NP={len(nps)} want {EXPECT_BASE_NP[chart]}")
+
+          def canon(docs):
+              return sorted(json.dumps(d, sort_keys=True, default=str)
+                            for d in docs if d.get("kind") != "NetworkPolicy")
+          for chart in CHARTS:
+              same = canon(head_p2p_docs[chart]) == canon(base_p2p_docs[chart])
+              print(f"DIFF vs main {chart} p2p=on: non-NP docs identical={same} "
+                    f"(head {len(head_p2p_docs[chart])} docs, base {len(base_p2p_docs[chart])} docs)")
+              if not same:
+                  failures.append(f"non-NP diff {chart}")
+                  h = {json.dumps(d, sort_keys=True, default=str) for d in head_p2p_docs[chart]
+                       if d.get("kind") != "NetworkPolicy"}
+                  b = {json.dumps(d, sort_keys=True, default=str) for d in base_p2p_docs[chart]
+                       if d.get("kind") != "NetworkPolicy"}
+                  for d in list(h - b)[:2]:
+                      print("HEAD-ONLY", d[:600])
+                  for d in list(b - h)[:2]:
+                      print("BASE-ONLY", d[:600])
+
+          if failures:
+              print("MATRIX FAIL:", failures)
+              sys.exit(1)
+          print("MATRIX PASS: 12/12 head cells + 3/3 base cells")
+          PY
