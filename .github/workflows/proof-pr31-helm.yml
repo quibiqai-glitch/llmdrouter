@@ -38,8 +38,9 @@ jobs:
               cmd = ["helm", "template", "rel", path, "--namespace", "np-ns",
                      "--set", "router.modelServers.matchLabels.app=x"]
               if p2p:
-                  cmd += ["--set", "router.epp.haMode=all-active",
-                          "--set", "router.epp.crossReplica.enabled=true",
+                  if chart != "linked":
+                      cmd += ["--set", "router.epp.haMode=all-active"]
+                  cmd += ["--set", "router.epp.crossReplica.enabled=true",
                           "--set", "router.epp.crossReplica.type=p2p"]
               if not np_enabled:
                   cmd += ["--set",
