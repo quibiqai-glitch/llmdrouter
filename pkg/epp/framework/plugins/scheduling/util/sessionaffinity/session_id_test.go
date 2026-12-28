@@ -938,3 +938,23 @@ func TestSessionIDHeader_Consumes(t *testing.T) {
 		})
 	}
 }
+
+var resolveSessionIDSink string
+
+func BenchmarkResolveSessionID(b *testing.B) {
+	sources := []SessionIDSource{{Header: DefaultHeader}}
+	for _, tc := range []struct{ name, id string }{
+		{"short_36", strings.Repeat("a", 36)},
+		{"exact_128", strings.Repeat("a", 128)},
+		{"long_1024", strings.Repeat("a", 1024)},
+		{"long_8192", strings.Repeat("a", 8192)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := &scheduling.InferenceRequest{Headers: map[string]string{DefaultHeader: tc.id}}
+			b.ReportAllocs()
+			for b.Loop() {
+				resolveSessionIDSink = ResolveSessionID(context.Background(), req, sources)
+			}
+		})
+	}
+}
