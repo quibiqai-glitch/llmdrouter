@@ -629,8 +629,11 @@ func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 	sent = s.sent[spec.StateKey][testEndpointID]
 	assert.NotEqual(t, firstData, sent.data, "mutated slice element must be encoded and sent")
 
-	// DeepEqual equates +0 and -0, but gob preserves the sign bit, so the
-	// sign change must take the encode path and be sent.
+	// DeepEqual equates +0 and -0, but gob can preserve the sign bit, so
+	// the sign change must take the encode path. A zero struct field is
+	// omitted from the wire form, so the bytes match and nothing is
+	// resent; the retained clone must still be refreshed, or every later
+	// republication would re-encode.
 	live.Rate = math.Copysign(0, -1)
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
 	sent = s.sent[spec.StateKey][testEndpointID]
