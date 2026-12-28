@@ -18,6 +18,7 @@ package kvblock
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -285,4 +286,25 @@ func TestInMemoryIndexAddKeepsItsOwnChain(t *testing.T) {
 	found, err := idx.Lookup(ctx, []BlockHash{5, 6}, nil)
 	require.NoError(t, err)
 	assert.Len(t, found, 2)
+}
+
+// The operator path is plugin JSON: indexerConfig.kvBlockIndexConfig.
+// inMemoryConfig.maxBytes must reach the index, not just the Go struct.
+func TestInMemoryMaxBytesFromIndexConfigJSON(t *testing.T) {
+	var cfg IndexConfig
+	if err := json.Unmarshal([]byte(
+		`{"inMemoryConfig":{"size":1000,"podCacheSize":4,"maxBytes":12345}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.InMemoryConfig == nil || cfg.InMemoryConfig.MaxBytes != 12345 {
+		t.Fatalf("decoded config = %+v, want maxBytes 12345", cfg.InMemoryConfig)
+	}
+	idx, err := NewIndex(t.Context(), &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, ok := idx.(*InMemoryIndex)
+	if !ok || mem.maxBytes != 12345 {
+		t.Fatalf("index = %T maxBytes %v, want InMemoryIndex with 12345", idx, mem)
+	}
 }
