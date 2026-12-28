@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -194,7 +195,6 @@ func TestDCGMDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
 		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
 		`{"sharedScrapeTTL":"500ms"}`,
-		`{"interval":"1s","sharedScrapeTTL":"auto"}`,
 	} {
 		_, err := DCGMDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.Error(t, err, params)
@@ -269,4 +269,95 @@ func BenchmarkDCGMPoll(b *testing.B) {
 	b.Run("full", poll)
 	require.NoError(b, src.AppendExtractor(extdcgm.NewDCGMExtractor()))
 	b.Run("filtered", poll)
+}
+
+// Default ("auto") sharing, parity with metrics: 8 ranks behind one DCGM
+// URL fetch once per scrape slot (3 GETs over 3 slots, was 24), while the
+// "" / "0s" escape keeps every rank fetching (24). Polls carry the
+// runtime's ScrapeSlot, so counts are exact, not timed. Only "port" is
+// overridden from the defaults, to reach the counting server.
+func TestDCGMDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
+	var hits atomic.Int32
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	require.NoError(t, err)
+	srv := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "# TYPE DCGM_FI_DEV_GPU_UTIL gauge\n"+
+			"DCGM_FI_DEV_GPU_UTIL{pod=\"a\"} 1\nDCGM_FI_DEV_GPU_UTIL{pod=\"b\"} 2\n")
+	}))
+	srv.Listener = ln // all loopback: two-host case uses 127.0.0.1 + 127.0.0.2
+	srv.Start()
+	defer srv.Close()
+	host, port := "127.0.0.1", fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+
+	ranks := func(host string, n int) []*fwkdl.EndpointMetadata {
+		metas := make([]*fwkdl.EndpointMetadata, n)
+		for i := range metas {
+			metas[i] = &fwkdl.EndpointMetadata{
+				ID:           types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("%s-rank-%d", host, i)},
+				Address:      host,
+				NodeAddress:  host,
+				RankIndex:    i,
+				RankByHeader: true,
+			}
+		}
+		return metas
+	}
+	pollSlots := func(src *http.HTTPDataSource[metrics.PrometheusMetricMap], metas []*fwkdl.EndpointMetadata, slots int) int32 {
+		t.Helper()
+		before := hits.Load()
+		for slot := range slots {
+			for _, meta := range metas {
+				ctx := fwkdl.WithScrapeSlot(t.Context(), fwkdl.ScrapeSlot{
+					Index: int64(slot), End: time.Now().Add(time.Hour), Metadata: meta,
+				})
+				got, err := src.Poll(ctx, fwkdl.NewEndpoint(meta, nil))
+				require.NoError(t, err)
+				// The shared payload reaches every rank intact (both pods'
+				// series); per-pod filtering is the extractor's, unchanged.
+				require.Len(t, got["DCGM_FI_DEV_GPU_UTIL"].GetMetric(), 2)
+			}
+		}
+		return hits.Load() - before
+	}
+	mk := func(params string) *http.HTTPDataSource[metrics.PrometheusMetricMap] {
+		t.Helper()
+		p, err := DCGMDataSourceFactory("counts", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		require.NoError(t, err, params)
+		return p.(*http.HTTPDataSource[metrics.PrometheusMetricMap])
+	}
+	withPort := func(extra string) string {
+		if extra == "" {
+			return `{"port":` + port + `}`
+		}
+		return `{"port":` + port + `,` + extra + `}`
+	}
+
+	metas8 := ranks(host, 8)
+	def := mk(withPort(""))
+	_, ok := def.ScrapeHost(metas8[0])
+	assert.True(t, ok, "default source must report its scrape host so the runtime polls ranks together")
+	assert.Equal(t, int32(3), pollSlots(def, metas8, 3), "default: 8 ranks x 3 slots share one fetch per slot")
+	assert.Equal(t, int32(3), pollSlots(mk(withPort(`"sharedScrapeTTL":"auto"`)), metas8, 3), "explicit auto")
+	assert.Equal(t, int32(3), pollSlots(mk(withPort(`"interval":"200ms"`)), metas8, 3), "interval only: default still auto")
+	for _, escape := range []string{`"sharedScrapeTTL":"0s"`, `"sharedScrapeTTL":""`} {
+		src := mk(withPort(escape))
+		_, ok := src.ScrapeHost(metas8[0])
+		assert.False(t, ok, escape)
+		assert.Equal(t, int32(24), pollSlots(src, metas8, 3), escape+": escape restores per-rank fetches")
+	}
+	assert.Equal(t, int32(1), pollSlots(mk(withPort(`"interval":"200ms","sharedScrapeTTL":"100ms"`)), metas8, 1),
+		"explicit TTL honoured, not upgraded to auto")
+	assert.Equal(t, int32(3), pollSlots(mk(withPort("")), metas8[:1], 3), "lone rank fetches per slot, as without sharing")
+	twoHosts := append(ranks("127.0.0.1", 4), ranks("127.0.0.2", 4)...)
+	assert.Equal(t, int32(6), pollSlots(mk(withPort("")), twoHosts, 3), "two hosts x 4 ranks: one fetch per host per slot")
+
+	// useNodeAddress: pods on one node resolve to the same node URL and
+	// share it, whatever their pod addresses are.
+	nodePods := ranks("127.0.0.1", 8)
+	for i, meta := range nodePods {
+		meta.Address = fmt.Sprintf("10.0.0.%d", i+1)
+	}
+	assert.Equal(t, int32(3), pollSlots(mk(withPort(`"useNodeAddress":true`)), nodePods, 3),
+		"useNodeAddress: 8 pods on one node share one fetch per slot")
 }

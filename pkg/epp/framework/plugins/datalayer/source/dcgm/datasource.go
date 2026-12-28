@@ -34,6 +34,9 @@ const (
 	defaultDCGMInsecureSkipVerify = true
 )
 
+// sharedScrapeAuto shares the scrape of each effective interval.
+const sharedScrapeAuto = "auto"
+
 type dcgmDatasourceParams struct {
 	Scheme             string `json:"scheme"`
 	Path               string `json:"path"`
@@ -44,10 +47,12 @@ type dcgmDatasourceParams struct {
 	// Interval is the scrape period (e.g. "1s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
-	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
-	// DCGM URL, such as the data-parallel ranks of one model server or the pods
-	// of one node with UseNodeAddress, share one scrape per TTL. Must be shorter
-	// than Interval. Empty disables sharing.
+	// SharedScrapeTTL lets endpoints that resolve to the same DCGM URL, such
+	// as the data-parallel ranks of one model server or the pods of one node
+	// with UseNodeAddress, share one scrape. "auto", the default, shares the
+	// scrape of each effective interval. A duration (e.g. "500ms") shares one
+	// per TTL; it needs Interval and must be shorter. Empty or "0s" disables
+	// sharing.
 	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
@@ -80,9 +85,11 @@ func DCGMDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Handl
 	if err != nil {
 		return nil, err
 	}
-	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
-	if err != nil {
-		return nil, err
+	sharedOpt := http.WithAutoSharedScrape()
+	if cfg.SharedScrapeTTL != sharedScrapeAuto {
+		if sharedOpt, err = http.ParseSharedScrapeOption(cfg.SharedScrapeTTL); err != nil {
+			return nil, err
+		}
 	}
 	parser, observer := metrics.NewFilteringParser()
 	opts = append(opts, intervalOpt, sharedOpt, observer)
@@ -101,5 +108,6 @@ func defaultDCGMConfigParams() *dcgmDatasourceParams {
 		Path:               defaultDCGMPath,
 		Port:               defaultDCGMPort,
 		InsecureSkipVerify: defaultDCGMInsecureSkipVerify,
+		SharedScrapeTTL:    sharedScrapeAuto,
 	}
 }

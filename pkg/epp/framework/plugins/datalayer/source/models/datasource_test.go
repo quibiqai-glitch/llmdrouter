@@ -172,9 +172,102 @@ func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
 		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
 		`{"sharedScrapeTTL":"500ms"}`,
-		`{"interval":"1s","sharedScrapeTTL":"auto"}`,
 	} {
 		_, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.Error(t, err, params)
 	}
+}
+
+// Default ("auto") sharing, parity with metrics: 8 ranks behind one models
+// URL fetch once per scrape slot (3 GETs over 3 slots, was 24), while the
+// "" / "0s" escape and one-port-per-rank keep every rank fetching (24).
+// Polls carry the runtime's ScrapeSlot, so counts are exact, not timed.
+func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
+	var hits atomic.Int32
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	require.NoError(t, err)
+	srv := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
+	}))
+	srv.Listener = ln // all loopback: two-host case uses 127.0.0.1 + 127.0.0.2
+	srv.Start()
+	defer srv.Close()
+	host, port := "127.0.0.1", fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+
+	ranks := func(host, port string, n int) []*fwkdl.EndpointMetadata {
+		metas := make([]*fwkdl.EndpointMetadata, n)
+		for i := range metas {
+			metas[i] = &fwkdl.EndpointMetadata{
+				ID:           types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("%s-rank-%d", host, i)},
+				Address:      host,
+				Port:         port,
+				MetricsHost:  net.JoinHostPort(host, port),
+				RankIndex:    i,
+				RankByHeader: true,
+			}
+		}
+		return metas
+	}
+	pollSlots := func(src *http.HTTPDataSource[*extmodels.ModelResponse], metas []*fwkdl.EndpointMetadata, slots int) int32 {
+		t.Helper()
+		before := hits.Load()
+		for slot := range slots {
+			for _, meta := range metas {
+				ctx := fwkdl.WithScrapeSlot(t.Context(), fwkdl.ScrapeSlot{
+					Index: int64(slot), End: time.Now().Add(time.Hour), Metadata: meta,
+				})
+				got, err := src.Poll(ctx, fwkdl.NewEndpoint(meta, nil))
+				require.NoError(t, err)
+				require.Len(t, got.Data, 1, "every rank reads the shared list")
+				assert.Equal(t, "m", got.Data[0].ID)
+			}
+		}
+		return hits.Load() - before
+	}
+	mk := func(params string) *http.HTTPDataSource[*extmodels.ModelResponse] {
+		t.Helper()
+		p, err := ModelDataSourceFactory("counts", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		require.NoError(t, err, params)
+		return p.(*http.HTTPDataSource[*extmodels.ModelResponse])
+	}
+
+	metas8 := ranks(host, port, 8)
+	def := mk(`{}`)
+	_, ok := def.ScrapeHost(metas8[0])
+	assert.True(t, ok, "default source must report its scrape host so the runtime polls ranks together")
+	assert.Equal(t, int32(3), pollSlots(def, metas8, 3), "default {}: 8 ranks x 3 slots share one fetch per slot")
+	assert.Equal(t, int32(3), pollSlots(mk(`{"sharedScrapeTTL":"auto"}`), metas8, 3), "explicit auto")
+	assert.Equal(t, int32(3), pollSlots(mk(`{"interval":"200ms"}`), metas8, 3), "interval only: default still auto")
+	for _, escape := range []string{`{"sharedScrapeTTL":"0s"}`, `{"sharedScrapeTTL":""}`} {
+		src := mk(escape)
+		_, ok := src.ScrapeHost(metas8[0])
+		assert.False(t, ok, escape)
+		assert.Equal(t, int32(24), pollSlots(src, metas8, 3), escape+": escape restores per-rank fetches")
+	}
+	assert.Equal(t, int32(1), pollSlots(mk(`{"interval":"200ms","sharedScrapeTTL":"100ms"}`), metas8, 1),
+		"explicit TTL honoured, not upgraded to auto")
+	assert.Equal(t, int32(3), pollSlots(mk(`{}`), metas8[:1], 3), "lone rank fetches per slot, as without sharing")
+	twoHosts := append(ranks("127.0.0.1", port, 4), ranks("127.0.0.2", port, 4)...)
+	assert.Equal(t, int32(6), pollSlots(mk(`{}`), twoHosts, 3), "two hosts x 4 ranks: one fetch per host per slot")
+
+	// The models-responder default source takes no operator parameters; it
+	// must carry the auto default itself.
+	responder, err := NewDefaultHTTPModelsDataSource("responder")
+	require.NoError(t, err)
+	assert.Equal(t, int32(3), pollSlots(responder, metas8, 3), "responder default source shares")
+
+	// One port per rank: distinct URLs never share.
+	var perRank []*fwkdl.EndpointMetadata
+	for range 8 {
+		one := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+			hits.Add(1)
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
+		}))
+		defer one.Close()
+		h, p, err := net.SplitHostPort(one.Listener.Addr().String())
+		require.NoError(t, err)
+		perRank = append(perRank, ranks(h, p, 1)[0])
+	}
+	assert.Equal(t, int32(24), pollSlots(mk(`{}`), perRank, 3), "one port per rank: no sharing across ports")
 }
