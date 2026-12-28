@@ -293,8 +293,12 @@ func boundedSessionID(id string, trimmed bool) string {
 		}
 		return id
 	}
-	sum := sha256.Sum256([]byte(id))
-	return hashedSessionIDPrefix + hex.EncodeToString(sum[:])
+	h := sha256.New()
+	_, _ = h.Write([]byte(id))
+	var buf [len(hashedSessionIDPrefix) + 2*sha256.Size]byte
+	copy(buf[:], hashedSessionIDPrefix)
+	hex.Encode(buf[len(hashedSessionIDPrefix):], h.Sum(nil))
+	return string(buf[:])
 }
 
 // attributeString reads a request attribute as a string. The source names the
