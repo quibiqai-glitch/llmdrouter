@@ -504,7 +504,8 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 			}
 			deferred = nil
 		case !fields.hasTag:
-			if _, knownField := findTypedMapFieldDecoder(eventTagBlockStored, key, schema); !knownField {
+			field, knownField := findTypedMapFieldDecoder(eventTagBlockStored, key, schema)
+			if !knownField {
 				err = skipValue(dec)
 				break
 			}
@@ -512,7 +513,10 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 			if decodeErr != nil {
 				return nil, fmt.Errorf("map-encoded event field %q: %w", key.String(), decodeErr)
 			}
-			deferred = append(deferred, rawTypedMapField{name: key.String(), value: value})
+			// Store the canonical schema name, not a copy of the borrowed key:
+			// a type-last producer defers every field, and copying each name
+			// would forfeit the allocation saving for exactly that shape.
+			deferred = append(deferred, rawTypedMapField{name: field.name, value: value})
 		case isKnownVLLMEventTag(fields.tag):
 			err = decodeTypedMapField(dec, key, fields.tag, &fields, schema)
 		default:
