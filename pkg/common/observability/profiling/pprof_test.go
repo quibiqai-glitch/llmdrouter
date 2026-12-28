@@ -87,3 +87,14 @@ func TestPprofHandlersServesGoroutineLeak(t *testing.T) {
 		t.Errorf("mutex profile fraction = %d, want 0 (handler must not enable sampling)", got)
 	}
 }
+
+var pprofHandlersSink map[string]http.Handler
+
+// BenchmarkPprofHandlers measures handler-map construction, the only work
+// adding an endpoint adds at startup; serving a profile is on demand.
+func BenchmarkPprofHandlers(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		pprofHandlersSink = PprofHandlers()
+	}
+}
