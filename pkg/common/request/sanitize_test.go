@@ -17,6 +17,7 @@ limitations under the License.
 package request
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 
@@ -443,6 +444,24 @@ func TestNestedTransferGroupedWalk(t *testing.T) {
 			wantRaw:   `{"extra_args":{"k":1},"vllm_xargs":{"k":1,"k":2,"e":"\u0061"}}`, // parent re-encode compacts whitespace only
 		},
 		{
+			name:      "duplicate_leaf_dirty_first",
+			raw:       `{"extra_args":{"kv_transfer_params":{},"kv_transfer_params":null,"k":1}}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantRaw:   `{"extra_args":{"k":1}}`,
+		},
+		{
+			name:      "duplicate_leaf_dirty_last",
+			raw:       `{"extra_args":{"kv_transfer_params":null,"kv_transfer_params":{},"k":1}}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantRaw:   `{"extra_args":{"k":1}}`,
+		},
+		{
+			// Invalid raw JSON is reported not-found and passed through
+			// verbatim, as before the grouped walk.
+			name: "invalid_raw_json",
+			raw:  `{"extra_args":{"kv_transfer_params":}`,
+		},
+		{
 			name: "non_object_and_deeper_nesting",
 			raw:  `{"extra_args":{"sub":{"kv_transfer_params":{}}},"vllm_xargs":[{"kv_transfer_params":{}}]}`,
 		},
@@ -494,14 +513,144 @@ func BenchmarkFindStripSanitize(b *testing.B) {
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
-			body := map[string]any{"model": "m", FieldSamplingParams: json.RawMessage(tc.raw)}
+			raw := json.RawMessage(tc.raw)
+			body := map[string]any{"model": "m", FieldSamplingParams: raw}
 			b.ReportAllocs()
 			for b.Loop() {
 				if tc.strip {
-					body[FieldSamplingParams] = json.RawMessage(tc.raw)
+					body[FieldSamplingParams] = raw
 				}
 				sanitizeBenchSink = nestedTransferParamsIn(body, tc.strip)
 			}
 		})
 	}
+}
+
+
+// oracleNestedTransferParamsIn is the pre-grouped-walk implementation: one
+// nestedKey walk per leaf, decoding a raw group once per leaf it may hold.
+var oracleNestedTransferParams = []struct {
+	parents []string
+	key     string
+	name    string
+}{
+	{[]string{FieldVLLMXArgs}, FieldKVTransferParams, "vllm_xargs.kv_transfer_params"},
+	{[]string{FieldVLLMXArgs}, FieldECTransferParams, "vllm_xargs.ec_transfer_params"},
+	{[]string{FieldVLLMXArgs}, FieldKVCacheReportMode, "vllm_xargs.kv_cache_report_mode"},
+	{[]string{FieldSamplingParams, FieldExtraArgs}, FieldKVTransferParams, "sampling_params.extra_args.kv_transfer_params"},
+	{[]string{FieldSamplingParams, FieldExtraArgs}, FieldECTransferParams, "sampling_params.extra_args.ec_transfer_params"},
+	{[]string{FieldSamplingParams, FieldExtraArgs}, FieldKVCacheReportMode, "sampling_params.extra_args.kv_cache_report_mode"},
+	{[]string{FieldSamplingParams, FieldVLLMXArgs}, FieldKVTransferParams, "sampling_params.vllm_xargs.kv_transfer_params"},
+	{[]string{FieldSamplingParams, FieldVLLMXArgs}, FieldECTransferParams, "sampling_params.vllm_xargs.ec_transfer_params"},
+	{[]string{FieldSamplingParams, FieldVLLMXArgs}, FieldKVCacheReportMode, "sampling_params.vllm_xargs.kv_cache_report_mode"},
+}
+
+func oracleNestedKey(value any, parents []string, key string, strip bool) (any, bool) {
+	switch obj := value.(type) {
+	case map[string]any:
+		if len(parents) == 0 {
+			if _, ok := obj[key]; !ok {
+				return value, false
+			}
+			if strip {
+				delete(obj, key)
+			}
+			return value, true
+		}
+		child, found := oracleNestedKey(obj[parents[0]], parents[1:], key, strip)
+		if found && strip {
+			obj[parents[0]] = child
+		}
+		return value, found
+	case json.RawMessage:
+		if !bytes.Contains(obj, []byte(key)) && bytes.IndexByte(obj, '\\') < 0 {
+			return value, false
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(obj, &fields) != nil || fields == nil {
+			return value, false
+		}
+		if len(parents) == 0 {
+			if _, ok := fields[key]; !ok {
+				return value, false
+			}
+			delete(fields, key)
+		} else {
+			child, found := oracleNestedKey(fields[parents[0]], parents[1:], key, strip)
+			if !found {
+				return value, false
+			}
+			fields[parents[0]], _ = child.(json.RawMessage)
+		}
+		encoded, _ := json.Marshal(fields)
+		return json.RawMessage(encoded), true
+	default:
+		return value, false
+	}
+}
+
+func oracleNestedTransferParamsIn(body map[string]any, strip bool) []string {
+	var found []string
+	for _, field := range oracleNestedTransferParams {
+		if _, ok := oracleNestedKey(body, field.parents, field.key, strip); ok {
+			found = append(found, field.name)
+		}
+	}
+	return found
+}
+
+// FuzzNestedTransferGroupedWalkMatchesOracle feeds arbitrary raw
+// sampling_params and vllm_xargs values to the grouped walk and to the
+// per-leaf oracle above. Names and order must match on find and strip,
+// find must not mutate, a strip that removes nothing must keep the raw
+// bytes verbatim, and the stripped bodies must decode to the same value
+// with no leaf left. Byte equality after a removing strip is not required:
+// the grouped walk re-encodes once and preserves untouched siblings
+// verbatim, where the oracle re-encoded per leaf.
+func FuzzNestedTransferGroupedWalkMatchesOracle(f *testing.F) {
+	seeds := [][2]string{
+		{`{"extra_args":{"kv_transfer_params":{},"k":1},"vllm_xargs":{"kv_cache_report_mode":"full"}}`, `{"ec_transfer_params":{}}`},
+		{`{"extra_args":{"k":"kv_transfer_params","p":"a\/b"}}`, `{"k":"v"}`},
+		{`{"extra\u005fargs":{"\u006bv_transfer_params":{}}}`, `{"kv\u005fcache_report_mode":"full"}`},
+		{`{"extra_args":{"kv_transfer_params":{},"kv_transfer_params":null}}`, `{}`},
+		{`{"extra_args":{"kv_transfer_params":null,"kv_transfer_params":{}}}`, `null`},
+		{`{"extra_args":{"kv_transfer_params":}`, `{"kv_transfer_params":}`},
+		{`{"extra_args":[1,2],"vllm_xargs":"kv_transfer_params"}`, `[{"kv_transfer_params":{}}]`},
+		{``, ``},
+		{`null`, `{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":1}`},
+	}
+	for _, seed := range seeds {
+		f.Add(seed[0], seed[1])
+	}
+	f.Fuzz(func(t *testing.T, samplingRaw, xargsRaw string) {
+		newBody := func() map[string]any {
+			return map[string]any{
+				FieldSamplingParams: json.RawMessage(samplingRaw),
+				FieldVLLMXArgs:      json.RawMessage(xargsRaw),
+			}
+		}
+		body, oracleBody := newBody(), newBody()
+		require.Equal(t, oracleNestedTransferParamsIn(oracleBody, false),
+			nestedTransferParamsIn(body, false), "find names")
+		require.Equal(t, samplingRaw, string(body[FieldSamplingParams].(json.RawMessage)), "find mutates sampling_params")
+		require.Equal(t, xargsRaw, string(body[FieldVLLMXArgs].(json.RawMessage)), "find mutates vllm_xargs")
+
+		wantNames := oracleNestedTransferParamsIn(oracleBody, true)
+		require.Equal(t, wantNames, nestedTransferParamsIn(body, true), "strip names")
+		if len(wantNames) == 0 {
+			require.Equal(t, samplingRaw, string(body[FieldSamplingParams].(json.RawMessage)), "no-op strip rewrites sampling_params")
+			require.Equal(t, xargsRaw, string(body[FieldVLLMXArgs].(json.RawMessage)), "no-op strip rewrites vllm_xargs")
+			return
+		}
+		for _, field := range []string{FieldSamplingParams, FieldVLLMXArgs} {
+			var got, want any
+			gotErr := json.Unmarshal(body[field].(json.RawMessage), &got)
+			wantErr := json.Unmarshal(oracleBody[field].(json.RawMessage), &want)
+			require.Equal(t, wantErr == nil, gotErr == nil, "%s decode error parity", field)
+			if gotErr == nil {
+				require.Equal(t, want, got, "%s stripped value", field)
+			}
+		}
+		require.Nil(t, nestedTransferParamsIn(body, false), "leaf left after strip")
+	})
 }

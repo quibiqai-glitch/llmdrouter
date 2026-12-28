@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"sync/atomic"
 )
 
 // BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
@@ -142,16 +141,6 @@ var nestedGroups = []nestedGroup{
 		{segment: FieldVLLMXArgs, prefix: FieldSamplingParams + "." + FieldVLLMXArgs}}},
 }
 
-// Gate prevalence: nestedRawFastPath of nestedRawGroups raw groups scanned
-// since process start were proven leaf-free without decoding. One count per
-// group per find/strip scan (find-then-strip counts twice): scans, not requests.
-var nestedRawGroups, nestedRawFastPath atomic.Uint64
-
-// NestedTransferRawScans returns the gate counters as (fastPath, total).
-func NestedTransferRawScans() (fastPath, total uint64) {
-	return nestedRawFastPath.Load(), nestedRawGroups.Load()
-}
-
 // processNested reports leaf copies under one group, deleting on strip.
 // changed means strip removed a leaf here or below; the caller writes out
 // back. Find never mutates. Maps are edited in place; raw JSON is decoded
@@ -185,13 +174,11 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 		if len(obj) == 0 { // absent child of a raw parent
 			return value, nil, false
 		}
-		nestedRawGroups.Add(1)
 		// A leaf key not written literally has an escape, hence a backslash.
 		// Absence needs both: no backslash in the complete object and no
 		// leaf needle present. Segment names are not needles.
 		if bytes.IndexByte(obj, '\\') < 0 && !bytes.Contains(obj, nestedLeafNeedles[0]) &&
 			!bytes.Contains(obj, nestedLeafNeedles[1]) && !bytes.Contains(obj, nestedLeafNeedles[2]) {
-			nestedRawFastPath.Add(1)
 			return value, nil, false
 		}
 		var fields map[string]json.RawMessage
