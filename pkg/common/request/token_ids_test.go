@@ -182,6 +182,43 @@ func TestParseTokenIDListCommaStringDoesNotAmplify(t *testing.T) {
 	}
 }
 
+// TestParseTokenIDListMalformedElementDoesNotAllocate pins rejection
+// before allocation: a multi-megabyte string element is neither decoded
+// nor preceded by the speculative reserve, at the first index or later.
+func TestParseTokenIDListMalformedElementDoesNotAllocate(t *testing.T) {
+	big := strings.Repeat(",", 4<<20)
+	for _, tc := range []struct {
+		name  string
+		data  string
+		want  string
+		bound uint64
+	}{
+		// First element: no reserve, no decode. Later element: the reserve
+		// (512 KiB at this input size) is already held for the valid
+		// prefix, but the string element is still not decoded.
+		{name: "first element", data: `["` + big + `"]`, want: "token id at index 0: expected number, got string", bound: 256 << 10},
+		{name: "later element", data: `[0,"` + big + `"]`, want: "token id at index 1: expected number, got string", bound: 1 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.data)
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := ParseTokenIDList(data)
+			runtime.ReadMemStats(&after)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ParseTokenIDList err = %v, want %q", err, tc.want)
+			}
+			// Decoding the string element allocates its 4 MiB copy and, at
+			// the first index, reserving before checking adds 512 KiB;
+			// either regressing blows the bound.
+			if delta := after.TotalAlloc - before.TotalAlloc; delta > tc.bound {
+				t.Fatalf("ParseTokenIDList malformed element allocated %d bytes, want <= %d", delta, tc.bound)
+			}
+		})
+	}
+}
+
 // TestRawPromptClassificationParity pins raw prompt classification
 // (IsExternalTextRoute over json.RawMessage) to the decoded oracle. Empty
 // arrays and null are external-text (sanitization applies); a heterogeneous

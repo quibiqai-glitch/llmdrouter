@@ -1043,6 +1043,59 @@ func TestRenderStep_RawPromptAndTokenIDs(t *testing.T) {
 	}
 }
 
+// TestRenderStep_CompletionsArrayPromptRawDecodedParity pins the shared
+// completions array policy: the raw and decoded prompt representations
+// accept and reject the same shapes with identical error text, including
+// the limit pre-check beating a bad tail element.
+func TestRenderStep_CompletionsArrayPromptRawDecodedParity(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		maxTokens int
+	}{
+		{name: "empty", raw: `[]`},
+		{name: "tokens", raw: `[1,2345,6789]`},
+		{name: "string array", raw: `["a","b"]`},
+		{name: "batched tokens", raw: `[[1,2]]`},
+		{name: "invalid bool", raw: `[true]`},
+		{name: "invalid null", raw: `[null]`},
+		{name: "invalid object", raw: `[{}]`},
+		{name: "heterogeneous tail", raw: `[1,"a"]`},
+		{name: "over limit", raw: `[1,2,3]`, maxTokens: 2},
+		{name: "over limit beats bad tail", raw: `[1,2,"x"]`, maxTokens: 2},
+		{name: "invalid beats limit", raw: `[true,false,true]`, maxTokens: 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var decoded []any
+			if err := json.Unmarshal([]byte(tc.raw), &decoded); err != nil {
+				t.Fatalf("decode %s: %v", tc.raw, err)
+			}
+			run := func(prompt any) ([]uint32, error) {
+				step, _ := NewRenderStep(nil, map[string]any{"max_total_tokens": tc.maxTokens})
+				step.(*RenderStep).SetServiceAddress("http://unused")
+				reqCtx := &pipeline.RequestContext{
+					OriginalPath: reqcommon.PathCompletions,
+					Body:         map[string]any{"model": "test", "prompt": prompt},
+				}
+				err := step.Execute(context.Background(), reqCtx)
+				return reqCtx.TokenIDs, err
+			}
+			wantIDs, wantErr := run(decoded)
+			gotIDs, gotErr := run(json.RawMessage(tc.raw))
+			if (wantErr == nil) != (gotErr == nil) {
+				t.Fatalf("raw err = %v, decoded err = %v", gotErr, wantErr)
+			}
+			if wantErr != nil && gotErr.Error() != wantErr.Error() {
+				t.Fatalf("raw error %q, decoded error %q", gotErr, wantErr)
+			}
+			if !slices.Equal(gotIDs, wantIDs) {
+				t.Fatalf("raw TokenIDs = %v, decoded TokenIDs = %v", gotIDs, wantIDs)
+			}
+		})
+	}
+}
+
 func TestRenderStep_OtherAPIs_SkipRender(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Errorf("render service should not be called for %s", reqcommon.PathSGLangGenerate)

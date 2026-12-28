@@ -57,6 +57,19 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 		return nil, fmt.Errorf("expected JSON array of token ids, got %s", RawJSONTypeName(data))
 	}
 	i = skipJSONSpace(data, i+1)
+	if i < len(data) && data[i] == ']' {
+		if skipJSONSpace(data, i+1) != len(data) {
+			return nil, errors.New("trailing data after JSON array of token ids")
+		}
+		return []uint32{}, nil
+	}
+	// Parse the first element before reserving: a malformed array (a string
+	// prompt_token_ids element, say) is rejected without the speculative
+	// allocation below, however large the input.
+	first, end, err := parseRawTokenID(data, i, 0)
+	if err != nil {
+		return nil, err
+	}
 	// Reserve from input size in one walk: an element plus its separator
 	// averages at least six bytes for typical token IDs, and the cap keeps
 	// the speculative allocation at most two thirds of the input size, so
@@ -69,18 +82,8 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 		hint = 1 << 17
 	}
 	ids := make([]uint32, 0, hint)
-	if i < len(data) && data[i] == ']' {
-		if skipJSONSpace(data, i+1) != len(data) {
-			return nil, errors.New("trailing data after JSON array of token ids")
-		}
-		return ids, nil
-	}
-	for index := 0; ; index++ {
-		id, end, err := parseRawTokenID(data, i, index)
-		if err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
+	ids = append(ids, first)
+	for index := 1; ; index++ {
 		i = skipJSONSpace(data, end)
 		if i >= len(data) {
 			return nil, errors.New("unexpected end of JSON array of token ids")
@@ -95,6 +98,12 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 			return nil, errors.New("expected ',' or ']' in JSON array of token ids")
 		}
 		i = skipJSONSpace(data, i+1)
+		id, next, err := parseRawTokenID(data, i, index)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+		end = next
 	}
 }
 
@@ -129,6 +138,15 @@ func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 	end, _, ok := scanJSONValue(data, i, 1, nil)
 	if !ok {
 		return 0, 0, fmt.Errorf("token id at index %d: invalid JSON value", index)
+	}
+	// A non-number element is rejected from its first byte, with the error
+	// NonNegativeInt gives the decoded value, instead of decoding it first:
+	// a multi-megabyte string element must not allocate its decoded copy on
+	// the way to rejection. The scan above has already validated the value,
+	// so malformed input keeps the invalid-JSON error.
+	switch data[i] {
+	case '"', '[', '{', 't', 'f', 'n':
+		return 0, 0, fmt.Errorf("token id at index %d: expected number, got %s", index, RawJSONTypeName(data[i:end]))
 	}
 	var v any
 	if err := json.Unmarshal(data[i:end], &v); err != nil {
