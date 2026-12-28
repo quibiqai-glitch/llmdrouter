@@ -174,10 +174,31 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
+// usageValue decodes each usage block as it is read, so a malformed
+// duplicate block errors even when a later block replaces it, as the
+// previous whole-body map decode did. Decoding into any, then asserting
+// the map, preserves the previous semantics: a usage block that is null
+// or not an object reports no usage, while a malformed number inside
+// usage still errors.
+type usageValue struct {
+	decoded any
+	present bool
+}
+
+func (v *usageValue) UnmarshalJSON(data []byte) error {
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	v.decoded = decoded
+	v.present = true
+	return nil
+}
+
 // usageEnvelope captures only the usage block of a Messages response, so
 // extracting it does not decode (and allocate for) the whole response body.
 type usageEnvelope struct {
-	Usage json.RawMessage `json:"usage"`
+	Usage usageValue `json:"usage"`
 }
 
 func extractUsage(responseBytes []byte) (*request.Usage, error) {
@@ -190,18 +211,11 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 	if err := request.UnmarshalExactCase(responseBytes, &envelope); err != nil {
 		return nil, err
 	}
-	if len(envelope.Usage) == 0 {
+	if !envelope.Usage.present {
 		return nil, nil //nolint:nilnil
 	}
 
-	// Decoding into any, then asserting the map, preserves the previous
-	// semantics: a usage block that is null or not an object reports no
-	// usage, while a malformed number inside usage still errors.
-	var decoded any
-	if err := json.Unmarshal(envelope.Usage, &decoded); err != nil {
-		return nil, err
-	}
-	usg, ok := decoded.(map[string]any)
+	usg, ok := envelope.Usage.decoded.(map[string]any)
 	if !ok {
 		return nil, nil //nolint:nilnil
 	}
