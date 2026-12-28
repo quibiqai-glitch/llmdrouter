@@ -18,7 +18,14 @@
 
 import unittest
 
-from bench_gate_check import compare, cv_pct, verdict_table, verdicts
+from bench_gate_check import (
+    aa_ns_verdict,
+    compare,
+    cv_pct,
+    selection_report,
+    verdict_table,
+    verdicts,
+)
 
 PKG = "pkg: github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 
@@ -166,6 +173,301 @@ class TestVerdicts(unittest.TestCase):
         rows = verdicts(bench_text([100, 200, 50], allocs=0),
                         bench_text([90, 180, 45], allocs=2))
         self.assertEqual(rows[0]["label"], "Alloc-regression")
+
+
+class TestAaAndClaim(unittest.TestCase):
+    def test_aa_flat_passes(self):
+        failures, _, rows, _ = compare(BASE, BASE, mode="aa")
+        self.assertEqual(failures, [])
+        self.assertTrue(rows)
+
+    def test_aa_alloc_delta_fails_both_directions(self):
+        for allocs in (0, 2):
+            pr = bench("BenchmarkAdd", allocs, 64)
+            failures, _, _, _ = compare(
+                bench("BenchmarkAdd", 1, 64), pr, mode="aa")
+            self.assertTrue(
+                any("A/A control moved" in f for f in failures))
+
+    def test_aa_fractional_alloc_jitter_passes(self):
+        failures, _, _, _ = compare(
+            bench("BenchmarkAdd", 0.01, 64),
+            bench("BenchmarkAdd", 0.02, 64), mode="aa")
+        self.assertEqual(failures, [])
+
+    def test_aa_bop_move_fails_both_directions(self):
+        for bop in (64, 512):
+            failures, _, _, _ = compare(
+                bench("BenchmarkAdd", 1, 256),
+                bench("BenchmarkAdd", 1, bop), mode="aa")
+            self.assertTrue(any("B/op delta" in f for f in failures))
+
+    def test_aa_bop_boundary_passes(self):
+        # +64 B exactly is not beyond max(64, 1% of base).
+        failures, _, _, _ = compare(
+            bench("BenchmarkAdd", 1, 64),
+            bench("BenchmarkAdd", 1, 128), mode="aa")
+        self.assertEqual(failures, [])
+
+    def test_claim_bop_fails_and_boundary_passes(self):
+        failures, _, _, _ = compare(
+            bench("BenchmarkAdd", 1, 64),
+            bench("BenchmarkAdd", 1, 512), fail_bop=True)
+        self.assertTrue(any("claim threshold" in f for f in failures))
+        failures, warnings, _, _ = compare(
+            bench("BenchmarkAdd", 1, 64),
+            bench("BenchmarkAdd", 1, 128), fail_bop=True)
+        self.assertEqual((failures, warnings), ([], []))
+
+    def test_claim_bop_base_zero(self):
+        failures, _, _, _ = compare(
+            bench("BenchmarkAdd", 1, 0),
+            bench("BenchmarkAdd", 1, 128), fail_bop=True)
+        self.assertTrue(failures)
+
+    def test_bad_mode_raises(self):
+        with self.assertRaises(ValueError):
+            compare(BASE, BASE, mode="banana")
+
+    def test_aa_one_sided_still_fails(self):
+        pr = BASE + bench("BenchmarkNew", 5).split("\n", 1)[1]
+        failures, _, _, _ = compare(BASE, pr, mode="aa")
+        self.assertTrue(any("one-sided" in f for f in failures))
+
+
+class TestAaNsVerdict(unittest.TestCase):
+    def test_all_suppressed_is_no_data_never_flat_zero(self):
+        rows = verdicts(bench_text([100, 200, 50] * 4),
+                        bench_text([90, 180, 45] * 4))
+        line = aa_ns_verdict(rows)
+        self.assertIn("NO DATA", line)
+        self.assertIn("0/1 benches measured", line)
+        self.assertIn("1 CV", line)
+        self.assertNotIn("0.0%", line)
+        self.assertNotIn("flat;", line)
+        self.assertNotIn("worst |median delta|", line)
+
+    def test_measured_reports_worst_delta_and_max_cv(self):
+        rows = verdicts(bench_text([100, 102, 98]),
+                        bench_text([90, 91, 89]))
+        line = aa_ns_verdict(rows)
+        self.assertIn("1/1 benches measured", line)
+        self.assertIn("worst |median delta| 10.0%", line)
+        self.assertIn("max CV", line)
+
+    def test_mixed_measured_and_suppressed_counts_both(self):
+        base = bench_text([100, 102, 98])
+        pr = bench_text([100, 101, 99])
+        noisy = bench_text([100, 200, 50]).replace(
+            "BenchmarkThing", "BenchmarkNoisy")
+        rows = verdicts(base + noisy.split("\n", 1)[1],
+                        pr + noisy.split("\n", 1)[1])
+        line = aa_ns_verdict(rows)
+        self.assertIn("1/2 benches measured", line)
+        self.assertIn("suppressed: 1 CV", line)
+
+
+KV = "pkg/kvcache/kvblock"
+
+
+class TestRequireSelection(unittest.TestCase):
+    def test_matched_selection_passes(self):
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=[f"{KV}|BenchmarkLookup"])
+        self.assertEqual(failures, [])
+
+    def test_unmatched_regex_fails_both_sides(self):
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=[f"{KV}|BenchmarkTypo"])
+        self.assertEqual(len(failures), 2)
+        self.assertTrue(all("matched no bench" in f for f in failures))
+
+    def test_plain_benchmark_regex_matches_nothing(self):
+        # Anchored ^Benchmark$ selects no bench; Benchmark.* does.
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=[f"{KV}|Benchmark"])
+        self.assertTrue(failures)
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=[f"{KV}|Benchmark.*"])
+        self.assertEqual(failures, [])
+
+    def test_wrong_package_fails(self):
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=["pkg/other|BenchmarkLookup"])
+        self.assertTrue(failures)
+
+    def test_missing_on_base_side_only_fails(self):
+        pr = BASE + bench("BenchmarkNew", 5).split("\n", 1)[1]
+        failures, _, _, _ = compare(
+            BASE, pr, require_selection=[f"{KV}|BenchmarkNew"],
+            allow_missing=[r"BenchmarkNew$"])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("base side", failures[0])
+
+    def test_different_benches_per_side_fail_despite_allow_missing(self):
+        # BenchmarkOld on base and BenchmarkNew on PR both satisfy
+        # Benchmark.*, and package-level allow-missing downgrades both
+        # one-sided rows to warnings; without a common (pkg, name)
+        # key no requested bench was measured on both sides.
+        failures, warnings, _, _ = compare(
+            bench("BenchmarkOld", 0), bench("BenchmarkNew", 0),
+            require_selection=[f"{KV}|Benchmark.*"],
+            allow_missing=[KV])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("no common bench", failures[0])
+        self.assertIn("BenchmarkOld", failures[0])
+        self.assertIn("BenchmarkNew", failures[0])
+        self.assertTrue(any("allowlisted" in w for w in warnings))
+
+    def test_same_name_different_package_is_not_common(self):
+        def in_pkg(pkg):
+            return bench("BenchmarkLookup", 0).replace(
+                "pkg/kvcache/kvblock", pkg)
+        failures, _, _, _ = compare(
+            in_pkg("pkg/a/kvblock"), in_pkg("pkg/b/kvblock"),
+            require_selection=["kvblock|BenchmarkLookup"],
+            allow_missing=["kvblock"])
+        self.assertTrue(any("no common bench" in f for f in failures))
+
+    def test_partial_overlap_with_allow_missing_passes(self):
+        # A common bench plus one-sided extras (new/removed bench in
+        # a changed package) still passes via allow-missing.
+        base = bench("BenchmarkCommon", 0) + \
+            bench("BenchmarkOld", 0).split("\n", 1)[1]
+        pr = bench("BenchmarkCommon", 0) + \
+            bench("BenchmarkNew", 0).split("\n", 1)[1]
+        failures, _, _, _ = compare(
+            base, pr, require_selection=[f"{KV}|Benchmark.*"],
+            allow_missing=[KV])
+        self.assertEqual(failures, [])
+
+    def test_cap_dropped_entry_fails(self):
+        # Four requested, the fourth never ran (selection cap 3):
+        # the checker sees every requested entry and fails on it.
+        entries = [f"{KV}|BenchmarkLookup", f"{KV}|BenchmarkAdd",
+                   f"{KV}|Benchmark.*", f"{KV}|BenchmarkDropped"]
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=entries)
+        self.assertTrue(any("BenchmarkDropped" in f for f in failures))
+
+    def test_multi_regex_entry_each_must_match(self):
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=[f"{KV}|BenchmarkLookup|BenchmarkAdd"])
+        self.assertEqual(failures, [])
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=[f"{KV}|BenchmarkLookup|BenchmarkNope"])
+        self.assertTrue(failures)
+
+    def test_parent_pattern_matches_sub_benchmarks(self):
+        text = bench("BenchmarkLookup/keys=3750", 0)
+        failures, _, _, _ = compare(
+            text, text, require_selection=[f"{KV}|BenchmarkLookup"])
+        self.assertEqual(failures, [])
+
+    def test_bad_regex_and_empty_entry_fail(self):
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=[f"{KV}|Benchmark["])
+        self.assertTrue(any("bad regex" in f for f in failures))
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=[KV])
+        self.assertTrue(any("no regex" in f for f in failures))
+
+    def test_selection_report_names_matched_benches(self):
+        lines = selection_report(
+            BASE, BASE, [f"{KV}|Benchmark.*", f"{KV}|BenchmarkTypo"])
+        self.assertTrue(any(
+            "matched (pr)" in line and "BenchmarkLookup" in line
+            and "2 bench(es)" in line for line in lines))
+        self.assertTrue(any("NONE" in line for line in lines))
+
+
+class TestMainVerdictPaths(unittest.TestCase):
+    def run_main(self, base, pr, extra_args):
+        import contextlib
+        import io
+        import os
+        import sys
+        import tempfile
+        from unittest import mock
+
+        import bench_gate_check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name, text in (("base.txt", base), ("pr.txt", pr)):
+                path = os.path.join(tmp, name)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                paths.append(path)
+            out, err = io.StringIO(), io.StringIO()
+            argv = ["bench_gate_check.py", "--min-samples", "3",
+                    *extra_args, *paths]
+            with mock.patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = bench_gate_check.main()
+            return rc, out.getvalue(), err.getvalue()
+
+    def test_aa_all_suppressed_prints_no_data_and_passes_gate(self):
+        text = bench_text([100, 200, 50] * 4)
+        rc, out, _ = self.run_main(text, text, ["--mode", "aa"])
+        self.assertEqual(rc, 0)
+        self.assertIn("A/A ns verdict: NO DATA", out)
+        self.assertIn("within tolerance", out)
+        self.assertNotIn("worst |median delta| 0.0%", out)
+
+    def test_aa_failure_path_still_prints_ns_verdict(self):
+        base = bench("BenchmarkAdd", 1, 64)
+        pr = bench("BenchmarkAdd", 3, 64)
+        rc, out, err = self.run_main(base, pr, ["--mode", "aa"])
+        self.assertEqual(rc, 1)
+        self.assertIn("A/A ns verdict:", out)
+        self.assertIn("FAIL:", err)
+
+    def test_bad_regex_require_selection_fails_main_without_crash(self):
+        rc, out, err = self.run_main(
+            BASE, BASE,
+            ["--mode", "aa", "--require-selection",
+             f"{KV}|Benchmark["])
+        self.assertEqual(rc, 1)
+        self.assertIn("bad regex", err)
+        self.assertIn("-> 0 bench(es): NONE (bad regex:", out)
+        self.assertIn("A/A ns verdict:", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_bad_first_valid_second_and_regexless_main(self):
+        # Bad regex first must not skip the valid second regex, and
+        # a regex-less entry must report, not crash.
+        rc, out, err = self.run_main(
+            BASE, BASE,
+            ["--mode", "aa", "--require-selection",
+             f"{KV}|Benchmark[|BenchmarkLookup",
+             "--require-selection", KV])
+        self.assertEqual(rc, 1)
+        self.assertIn("bad regex", err)
+        self.assertIn("BenchmarkLookup", out)
+        self.assertIn("no regex given", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_go_quoted_regex_and_bad_regex_no_rows(self):
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=[f"{KV}|\\QBenchmarkLookup\\E"])
+        self.assertEqual(failures, [])
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=["pkg/absent|Benchmark["])
+        self.assertTrue(any("bad regex" in f for f in failures))
+
+    def test_unmatched_require_selection_fails_main(self):
+        rc, out, err = self.run_main(
+            BASE, BASE,
+            ["--require-selection", f"{KV}|BenchmarkTypo"])
+        self.assertEqual(rc, 1)
+        self.assertIn("matched no bench", err)
+        self.assertIn("-> 0 bench(es): NONE", out)
 
 
 if __name__ == "__main__":

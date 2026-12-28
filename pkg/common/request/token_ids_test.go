@@ -19,6 +19,7 @@ package request
 import (
 	"encoding/json"
 	"math"
+	"math/rand"
 	"runtime"
 	"strconv"
 	"strings"
@@ -456,40 +457,210 @@ func tokenArrayFixture(n int) []byte {
 	return []byte(sb.String())
 }
 
-var tokenIDListSink []uint32
 
-// BenchmarkParseTokenIDList compares the raw parse with the boxed decode it
-// replaces (json.Unmarshal into []any + ParseTokenIDs) at small, 32K and
-// 128K sizes. Fixtures are built outside the timed region and results are
-// consumed into a sink.
+// Proof-only benchmarks and allocation ceilings for raw token-array parsing. This
+// overlay lives on the proof head only, never on the change branch;
+// it replaces the existing BenchmarkParseTokenIDList in this file
+// (same name, so a separate proof file would not compile).
+//
+// Simulated e2e compositions (pinned, labelled simulated — not
+// render-step e2e; this package cannot import the coordinator steps
+// package, which imports this one):
+//   - raw = ParseTokenIDList(data).
+//   - boxed = json.Unmarshal(data, &[]any) + ParseTokenIDs(values).
+//   - classify = isRawTokenArrayCompletionsPrompt(json.RawMessage(data)).
+//   - e2e_completions = isRawTokenArrayCompletionsPrompt +
+//     JSONArrayLen(data) + first-element scan (VisitJSONArrayElements,
+//     capture first elem only, rawNonNegativeInt(first)) +
+//     ParseTokenIDList(data).
+//   - e2e_generate = JSONArrayLen(data) + ParseTokenIDList(data)
+//     (no classify on generate route).
+//   - boxed_e2e = json.Unmarshal(data, &[]any) +
+//     isTokenArrayCompletionsPrompt(values) + ParseTokenIDs(values).
+//
+// Per-row comparators: raw vs boxed; e2e_completions vs boxed_e2e;
+// e2e_generate vs boxed. Control row string/16/control =
+// isRawTokenArrayCompletionsPrompt on a 16-char string prompt, a branch
+// the float-form work does not touch.
+
+var (
+	proofSinkIDs  []uint32
+	proofSinkBool bool
+	proofSinkInt  int
+	proofSinkErr  error
+)
+
+// proofFixture builds a JSON token array of the given size. Fixtures:
+// dense (0-99 cycle), mixed (PRNG seed 1, vocab 128k), uniform5,
+// wide10 (10-digit values), floatform, expform, and mixedfloat1pct
+// (1% float-form elements, dense otherwise).
+func proofFixture(fixture string, size int) []byte {
+	rng := rand.New(rand.NewSource(1)) // #nosec G404 -- deterministic fixture
+	var sb strings.Builder
+	sb.Grow(size * 8)
+	sb.WriteByte('[')
+	for i := 0; i < size; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		switch fixture {
+		case "dense":
+			sb.WriteString(strconv.Itoa(i % 100))
+		case "mixed":
+			sb.WriteString(strconv.Itoa(rng.Intn(128000)))
+		case "uniform5":
+			sb.WriteByte('5')
+		case "wide10":
+			sb.WriteString(strconv.Itoa(1000000000 + i%100000))
+		case "floatform":
+			sb.WriteString("12345.0")
+		case "expform":
+			sb.WriteString("1.2345e4")
+		case "mixedfloat1pct":
+			if i%100 == 0 {
+				sb.WriteString("12345.0")
+			} else {
+				sb.WriteString(strconv.Itoa(i % 100))
+			}
+		}
+	}
+	sb.WriteByte(']')
+	return []byte(sb.String())
+}
+
+func proofRunRow(row string, data []byte) {
+	switch row {
+	case "raw":
+		proofSinkIDs, proofSinkErr = ParseTokenIDList(data)
+	case "boxed":
+		var values []any
+		proofSinkErr = json.Unmarshal(data, &values)
+		if proofSinkErr == nil {
+			proofSinkIDs, proofSinkErr = ParseTokenIDs(values)
+		}
+	case "classify":
+		proofSinkBool = isRawTokenArrayCompletionsPrompt(json.RawMessage(data))
+	case "e2e_completions":
+		proofSinkBool = isRawTokenArrayCompletionsPrompt(json.RawMessage(data))
+		proofSinkInt, _ = JSONArrayLen(data)
+		var first json.RawMessage
+		_, proofSinkErr = VisitJSONArrayElements(data, func(elem json.RawMessage) error {
+			if first == nil {
+				first = elem
+			}
+			return nil
+		})
+		if first != nil {
+			proofSinkBool = rawNonNegativeInt(first) && proofSinkBool
+		}
+		if proofSinkErr == nil {
+			proofSinkIDs, proofSinkErr = ParseTokenIDList(data)
+		}
+	case "e2e_generate":
+		proofSinkInt, _ = JSONArrayLen(data)
+		proofSinkIDs, proofSinkErr = ParseTokenIDList(data)
+	case "boxed_e2e":
+		var values []any
+		proofSinkErr = json.Unmarshal(data, &values)
+		if proofSinkErr == nil {
+			proofSinkBool = isTokenArrayCompletionsPrompt(values)
+			proofSinkIDs, proofSinkErr = ParseTokenIDs(values)
+		}
+	}
+}
+
 func BenchmarkParseTokenIDList(b *testing.B) {
-	for _, n := range []int{16, 32768, 131072} {
-		data := tokenArrayFixture(n)
-		b.Run("raw_"+strconv.Itoa(n), func(b *testing.B) {
-			b.ReportAllocs()
-			b.SetBytes(int64(len(data)))
-			for b.Loop() {
-				ids, err := ParseTokenIDList(data)
-				if err != nil {
-					b.Fatal(err)
+	fixtures := []string{"dense", "mixed", "uniform5", "wide10", "floatform", "expform", "mixedfloat1pct"}
+	sizes := []int{16, 4096, 32768, 131072}
+	rows := []string{"raw", "boxed", "classify", "e2e_completions", "e2e_generate", "boxed_e2e"}
+	for _, fixture := range fixtures {
+		for _, size := range sizes {
+			data := proofFixture(fixture, size)
+			for _, row := range rows {
+				// Validate once outside the timer: every fixture is a
+				// token array of the stated size.
+				proofRunRow(row, data)
+				if proofSinkErr != nil {
+					b.Fatalf("%s/%d/%s: %v", fixture, size, row, proofSinkErr)
 				}
-				tokenIDListSink = ids
+				if (row == "classify" || row == "e2e_completions" || row == "boxed_e2e") && !proofSinkBool {
+					b.Fatalf("%s/%d/%s: classify = false, want true", fixture, size, row)
+				}
+				if row != "classify" && len(proofSinkIDs) != size {
+					b.Fatalf("%s/%d/%s: got %d ids, want %d", fixture, size, row, len(proofSinkIDs), size)
+				}
+				b.Run(fixture+"/"+strconv.Itoa(size)+"/"+row, func(b *testing.B) {
+					b.ReportAllocs()
+					for i := 0; i < b.N; i++ {
+						proofRunRow(row, data)
+					}
+				})
+			}
+		}
+	}
+	control := json.RawMessage(`"hello world 1234"`)
+	if isRawTokenArrayCompletionsPrompt(control) {
+		b.Fatal("string/16/control: string prompt classified as token array")
+	}
+	b.Run("string/16/control", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			proofSinkBool = isRawTokenArrayCompletionsPrompt(control)
+		}
+	})
+}
+
+// TestProof56FloatAllocs pins the post-fix allocation ceilings at 32768
+// float-form elements: classify <= 1, parse <= 2 and the simulated
+// completions e2e composition (classify + count + first-element scan +
+// parse) <= 8 allocs/run, for both float and exponent forms. Exact counts
+// are logged so a verifier can read them from the dedicated step.
+func TestProof56FloatAllocs(t *testing.T) {
+	for _, fixture := range []string{"floatform", "expform"} {
+		data := proofFixture(fixture, 32768)
+
+		classifyAllocs := testing.AllocsPerRun(10, func() {
+			ok := isRawTokenArrayCompletionsPrompt(json.RawMessage(data))
+			proofSinkBool = ok
+			if !ok {
+				t.Errorf("classify %s32768 = false, want true", fixture)
 			}
 		})
-		b.Run("boxed_"+strconv.Itoa(n), func(b *testing.B) {
-			b.ReportAllocs()
-			b.SetBytes(int64(len(data)))
-			for b.Loop() {
-				var decoded []any
-				if err := json.Unmarshal(data, &decoded); err != nil {
-					b.Fatal(err)
-				}
-				ids, err := ParseTokenIDs(decoded)
-				if err != nil {
-					b.Fatal(err)
-				}
-				tokenIDListSink = ids
+		t.Logf("classify %s32768 allocs/run: %v", fixture, classifyAllocs)
+		if classifyAllocs > 1 {
+			t.Errorf("classify %s32768 allocs/run = %v, want <= 1", fixture, classifyAllocs)
+		}
+
+		parseAllocs := testing.AllocsPerRun(10, func() {
+			ids, err := ParseTokenIDList(data)
+			proofSinkIDs, proofSinkErr = ids, err
+			if err != nil {
+				t.Errorf("parse %s32768: %v", fixture, err)
+			}
+			if len(ids) != 32768 {
+				t.Errorf("parse %s32768: got %d ids, want 32768", fixture, len(ids))
 			}
 		})
+		t.Logf("parse %s32768 allocs/run: %v", fixture, parseAllocs)
+		if parseAllocs > 2 {
+			t.Errorf("parse %s32768 allocs/run = %v, want <= 2", fixture, parseAllocs)
+		}
+
+		e2eAllocs := testing.AllocsPerRun(10, func() {
+			proofRunRow("e2e_completions", data)
+			if !proofSinkBool {
+				t.Errorf("e2e %s32768 classify = false, want true", fixture)
+			}
+			if proofSinkErr != nil {
+				t.Errorf("e2e %s32768: %v", fixture, proofSinkErr)
+			}
+			if len(proofSinkIDs) != 32768 {
+				t.Errorf("e2e %s32768: got %d ids, want 32768", fixture, len(proofSinkIDs))
+			}
+		})
+		t.Logf("e2e %s32768 allocs/run: %v", fixture, e2eAllocs)
+		if e2eAllocs > 8 {
+			t.Errorf("e2e %s32768 allocs/run = %v, want <= 8", fixture, e2eAllocs)
+		}
 	}
 }
