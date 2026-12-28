@@ -26,6 +26,7 @@ import (
 	nethttp "net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -271,4 +272,99 @@ func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 		perRank = append(perRank, ranks(h, p, 1)[0])
 	}
 	assert.Equal(t, int32(24), pollSlots(mk(`{}`), perRank, 3), "one port per rank: no sharing across ports")
+}
+
+
+// BenchmarkModelsAutoSharedScrape measures one scrape slot for 8 ranks
+// behind one models URL against a counting server with a fixed 5ms handler
+// delay (one RTT). Ranks poll concurrently, as the runtime does, so wall
+// time is expected to be ~flat: the claim is GETs/op (auto 1, escape0s 8),
+// not latency. loneRank has no slot (runtime-faithful: a lone endpoint is
+// not slot-polled) and twoHosts is 4+4 ranks on two hosts (2 GETs/op).
+func BenchmarkModelsAutoSharedScrape(b *testing.B) {
+	var hits atomic.Int32
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	require.NoError(b, err)
+	srv := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		hits.Add(1)
+		time.Sleep(5 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
+	}))
+	srv.Listener = ln
+	srv.Start()
+	b.Cleanup(srv.Close)
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	ranks := func(host string, n int) []*fwkdl.EndpointMetadata {
+		metas := make([]*fwkdl.EndpointMetadata, n)
+		for i := range metas {
+			metas[i] = &fwkdl.EndpointMetadata{
+				ID:           types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("%s-rank-%d", host, i)},
+				Address:      host,
+				Port:         port,
+				MetricsHost:  net.JoinHostPort(host, port),
+				RankIndex:    i,
+				RankByHeader: true,
+			}
+		}
+		return metas
+	}
+	mk := func(params string) *http.HTTPDataSource[*extmodels.ModelResponse] {
+		p, err := ModelDataSourceFactory("bench", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		require.NoError(b, err, params)
+		return p.(*http.HTTPDataSource[*extmodels.ModelResponse])
+	}
+	metas8 := ranks("127.0.0.1", 8)
+	twoHosts := append(ranks("127.0.0.1", 4), ranks("127.0.0.2", 4)...)
+	rows := []struct {
+		name   string
+		src    *http.HTTPDataSource[*extmodels.ModelResponse]
+		metas  []*fwkdl.EndpointMetadata
+		slot   bool
+		expect int32
+	}{
+		{"auto", mk(`{}`), metas8, true, 1},
+		{"escape0s", mk(`{"sharedScrapeTTL":"0s"}`), metas8, true, 8},
+		{"loneRank", mk(`{}`), metas8[:1], false, 1},
+		{"twoHosts", mk(`{}`), twoHosts, true, 2},
+	}
+	for _, row := range rows {
+		b.Run(row.name, func(b *testing.B) {
+			var slot atomic.Int64
+			pollAll := func() {
+				idx := slot.Add(1)
+				var wg sync.WaitGroup
+				for _, meta := range row.metas {
+					wg.Go(func() {
+						ctx := b.Context()
+						if row.slot {
+							ctx = fwkdl.WithScrapeSlot(ctx, fwkdl.ScrapeSlot{Index: idx, End: time.Now().Add(time.Minute), Metadata: meta})
+						}
+						got, err := row.src.Poll(ctx, fwkdl.NewEndpoint(meta, nil))
+						if err != nil {
+							b.Error(err)
+							return
+						}
+						if len(got.Data) != 1 {
+							b.Errorf("want 1 model, got %d", len(got.Data))
+						}
+					})
+				}
+				wg.Wait()
+			}
+			pollAll()
+			pollAll()
+			hits.Store(0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				pollAll()
+			}
+			b.StopTimer()
+			got := hits.Load()
+			b.ReportMetric(float64(got)/float64(b.N), "GETs/op")
+			if want := row.expect * int32(b.N); got != want {
+				b.Fatalf("GETs = %d, want exactly %d (%d/op)", got, want, row.expect)
+			}
+		})
+	}
 }

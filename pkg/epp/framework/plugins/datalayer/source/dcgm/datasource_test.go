@@ -24,6 +24,7 @@ import (
 	nethttp "net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -360,4 +361,95 @@ func TestDCGMDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	}
 	assert.Equal(t, int32(3), pollSlots(mk(withPort(`"useNodeAddress":true`)), nodePods, 3),
 		"useNodeAddress: 8 pods on one node share one fetch per slot")
+}
+
+
+// BenchmarkDCGMAutoSharedScrape is the DCGM twin of
+// BenchmarkModelsAutoSharedScrape: 8 ranks, one URL, counting server with a
+// fixed 5ms handler delay, concurrent polls. GETs/op is the claim (auto 1,
+// escape0s 8, loneRank 1, twoHosts 2); wall time is expected ~flat.
+func BenchmarkDCGMAutoSharedScrape(b *testing.B) {
+	var hits atomic.Int32
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	require.NoError(b, err)
+	srv := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		hits.Add(1)
+		time.Sleep(5 * time.Millisecond)
+		_, _ = io.WriteString(w, "# TYPE DCGM_FI_DEV_GPU_UTIL gauge\nDCGM_FI_DEV_GPU_UTIL{pod=\"a\"} 1\n")
+	}))
+	srv.Listener = ln
+	srv.Start()
+	b.Cleanup(srv.Close)
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	ranks := func(host string, n int) []*fwkdl.EndpointMetadata {
+		metas := make([]*fwkdl.EndpointMetadata, n)
+		for i := range metas {
+			metas[i] = &fwkdl.EndpointMetadata{
+				ID:           types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("%s-rank-%d", host, i)},
+				Address:      host,
+				NodeAddress:  host,
+				RankIndex:    i,
+				RankByHeader: true,
+			}
+		}
+		return metas
+	}
+	mk := func(extra string) *http.HTTPDataSource[metrics.PrometheusMetricMap] {
+		params := `{"port":` + port + `}`
+		if extra != "" {
+			params = `{"port":` + port + `,` + extra + `}`
+		}
+		p, err := DCGMDataSourceFactory("bench", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		require.NoError(b, err, params)
+		return p.(*http.HTTPDataSource[metrics.PrometheusMetricMap])
+	}
+	metas8 := ranks("127.0.0.1", 8)
+	twoHosts := append(ranks("127.0.0.1", 4), ranks("127.0.0.2", 4)...)
+	rows := []struct {
+		name   string
+		src    *http.HTTPDataSource[metrics.PrometheusMetricMap]
+		metas  []*fwkdl.EndpointMetadata
+		slot   bool
+		expect int32
+	}{
+		{"auto", mk(""), metas8, true, 1},
+		{"escape0s", mk(`"sharedScrapeTTL":"0s"`), metas8, true, 8},
+		{"loneRank", mk(""), metas8[:1], false, 1},
+		{"twoHosts", mk(""), twoHosts, true, 2},
+	}
+	for _, row := range rows {
+		b.Run(row.name, func(b *testing.B) {
+			var slot atomic.Int64
+			pollAll := func() {
+				idx := slot.Add(1)
+				var wg sync.WaitGroup
+				for _, meta := range row.metas {
+					wg.Go(func() {
+						ctx := b.Context()
+						if row.slot {
+							ctx = fwkdl.WithScrapeSlot(ctx, fwkdl.ScrapeSlot{Index: idx, End: time.Now().Add(time.Minute), Metadata: meta})
+						}
+						if _, err := row.src.Poll(ctx, fwkdl.NewEndpoint(meta, nil)); err != nil {
+							b.Error(err)
+						}
+					})
+				}
+				wg.Wait()
+			}
+			pollAll()
+			pollAll()
+			hits.Store(0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				pollAll()
+			}
+			b.StopTimer()
+			got := hits.Load()
+			b.ReportMetric(float64(got)/float64(b.N), "GETs/op")
+			if want := row.expect * int32(b.N); got != want {
+				b.Fatalf("GETs = %d, want exactly %d (%d/op)", got, want, row.expect)
+			}
+		})
+	}
 }
