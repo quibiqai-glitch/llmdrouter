@@ -227,7 +227,7 @@ jobs:
     # only when their paths change, 30s per target.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -281,9 +281,9 @@ jobs:
           ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
 
       - name: Fuzz request targets
-        if: steps.filter.outputs.fuzz-request == 'true'
+        if: steps.filter.outputs.fuzz-request == 'true' || github.event_name == 'workflow_dispatch'
         run: |
-          for target in FuzzDecodeRequestBodyMatchesUnmarshal FuzzSplitJSONObjectMatchesUnmarshal FuzzMarshalRequestBody; do
+          for target in FuzzDecodeRequestBodyMatchesUnmarshal FuzzSplitJSONObjectMatchesUnmarshal FuzzMarshalRequestBody FuzzNestedTransferGroupedWalkMatchesOracle; do
             go test -run '^$' -fuzz "^${target}$" -fuzztime=30s ./pkg/common/request/
           done
 
