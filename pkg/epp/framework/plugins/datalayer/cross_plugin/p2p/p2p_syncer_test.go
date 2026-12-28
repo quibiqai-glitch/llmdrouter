@@ -885,6 +885,51 @@ func TestSetBatchClonesValueAsEncoded(t *testing.T) {
 		"value mutated after encoding must be encoded and sent on the next publish")
 }
 
+// hiddenSignValue carries an unexported float field, which gob ignores.
+type hiddenSignValue struct {
+	Requests int64
+	rate     float64
+}
+
+func (v *hiddenSignValue) Clone() fwkdl.Cloneable {
+	return &hiddenSignValue{Requests: v.Requests, rate: v.rate}
+}
+
+type embeddedSign struct{ Rate float64 }
+
+type promotedSignValue struct{ embeddedSign }
+
+func (v *promotedSignValue) Clone() fwkdl.Cloneable {
+	return &promotedSignValue{embeddedSign: v.embeddedSign}
+}
+
+type hiddenKey struct {
+	Name string
+	rate float64
+}
+
+type hiddenKeyValue struct{ M map[hiddenKey]int64 }
+
+func (v *hiddenKeyValue) Clone() fwkdl.Cloneable {
+	return &hiddenKeyValue{M: maps.Clone(v.M)}
+}
+
+func TestUnchangedSinceSentIgnoresUnexportedFields(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	assert.True(t, unchangedSinceSent(
+		&hiddenSignValue{Requests: 5, rate: negZero},
+		&hiddenSignValue{Requests: 5}),
+		"unexported field sign must not force re-encode: gob ignores it")
+	assert.True(t, unchangedSinceSent(
+		&hiddenKeyValue{M: map[hiddenKey]int64{{Name: "a", rate: negZero}: 1}},
+		&hiddenKeyValue{M: map[hiddenKey]int64{{Name: "a"}: 1}}),
+		"unexported map-key field sign must not force re-encode")
+	assert.False(t, unchangedSinceSent(
+		&promotedSignValue{embeddedSign: embeddedSign{Rate: negZero}},
+		&promotedSignValue{}),
+		"promoted exported field sign must still force re-encode")
+}
+
 func TestApplyDoesNotWaitForSendLock(t *testing.T) {
 	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
 	spec := newLoads().spec()
