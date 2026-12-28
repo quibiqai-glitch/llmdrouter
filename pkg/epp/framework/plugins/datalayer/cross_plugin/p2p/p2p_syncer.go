@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -698,16 +699,19 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			unheld = append(unheld, endpointID)
 			continue
 		}
-		// A value equal to the one last sent needs no re-encode: gob
-		// encoding is deterministic for equal values, so the encoded
-		// bytes would compare equal below. Encoding is the dominant
-		// cost of an unchanged republication because a fresh gob
-		// encoder re-derives and re-sends the type descriptor for
-		// every value. Values that differ only in unexported fields
-		// are not DeepEqual, so they still take the encode path and
-		// are suppressed by the byte comparison; values containing
-		// NaN are never DeepEqual and likewise fall through.
-		if prev := recent[i]; prev != nil && prev.value != nil && reflect.DeepEqual(value, prev.value) {
+		// A value equal to the one last sent needs no re-encode when
+		// gob encoding is deterministic for it, so the encoded bytes
+		// would compare equal below. Encoding is the dominant cost of
+		// an unchanged republication because a fresh gob encoder
+		// re-derives and re-sends the type descriptor for every value.
+		// unchangedSinceSent rejects values whose encoding can differ
+		// despite DeepEqual: GobEncoder and EncodedValue implementations
+		// can encode state DeepEqual does not see, and gob preserves
+		// the sign of a zero float that DeepEqual equates. Those values
+		// take the encode path and are suppressed by the byte
+		// comparison only when the bytes match. Values containing NaN
+		// are never DeepEqual and likewise fall through.
+		if prev := recent[i]; prev != nil && prev.value != nil && unchangedSinceSent(value, prev.value) {
 			continue
 		}
 		data, err := crossreplica.EncodeValue(value)
@@ -780,6 +784,69 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		v.Info("p2p-syncer: SetBatch", "key", string(spec.StateKey), "sent", queued, "endpoints", len(endpointIDs))
 	}
 	return failures
+}
+
+var (
+	gobEncoderType   = reflect.TypeFor[gob.GobEncoder]()
+	encodedValueType = reflect.TypeFor[fwkdl.EncodedValue]()
+)
+
+// unchangedSinceSent reports whether value is equal to the clone of the
+// value last sent and gob would encode both to the same bytes.
+func unchangedSinceSent(value, prev fwkdl.Cloneable) bool {
+	if !reflect.DeepEqual(value, prev) {
+		return false
+	}
+	return gobDeterministic(reflect.ValueOf(value), reflect.ValueOf(prev), 0)
+}
+
+// gobDeterministic walks two DeepEqual values and rejects shapes whose gob
+// encoding DeepEqual cannot predict. The depth bound keeps cyclic values on
+// the encode path.
+func gobDeterministic(a, b reflect.Value, depth int) bool {
+	if depth > 32 || !a.IsValid() || !b.IsValid() {
+		return false
+	}
+	if a.Type().Implements(gobEncoderType) || reflect.PointerTo(a.Type()).Implements(gobEncoderType) ||
+		a.Type().Implements(encodedValueType) || reflect.PointerTo(a.Type()).Implements(encodedValueType) {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		return gobDeterministic(a.Elem(), b.Elem(), depth+1)
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !gobDeterministic(a.Field(i), b.Field(i), depth+1) {
+				return false
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if a.Len() != b.Len() {
+			return false
+		}
+		for i := range a.Len() {
+			if !gobDeterministic(a.Index(i), b.Index(i), depth+1) {
+				return false
+			}
+		}
+	case reflect.Map:
+		if a.Len() != b.Len() {
+			return false
+		}
+		iter := a.MapRange()
+		for iter.Next() {
+			bv := b.MapIndex(iter.Key())
+			if !bv.IsValid() || !gobDeterministic(iter.Value(), bv, depth+1) {
+				return false
+			}
+		}
+	case reflect.Float32, reflect.Float64:
+		return math.Signbit(a.Float()) == math.Signbit(b.Float())
+	}
+	return true
 }
 
 // recordSent records the values about to be queued, read at now, and returns

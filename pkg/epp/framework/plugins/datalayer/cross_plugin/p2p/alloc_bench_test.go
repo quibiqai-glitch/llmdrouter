@@ -108,6 +108,57 @@ func BenchmarkSetBatchUnchanged(b *testing.B) {
 
 // BenchmarkSendHeartbeat encodes and enqueues a heartbeat with no links:
 // the per-refresh-interval cost paid even with nothing to say.
+// BenchmarkSetBatchChanged is the negative control for
+// BenchmarkSetBatchUnchanged: every value changes on every cycle, so the
+// unchanged check must not add material cost to the encode-and-send path.
+// BenchmarkSetBatchMixed changes half the endpoints per cycle.
+func BenchmarkSetBatchChanged(b *testing.B) {
+	benchmarkSetBatchChurn(b, 32)
+}
+
+func BenchmarkSetBatchMixed(b *testing.B) {
+	benchmarkSetBatchChurn(b, 16)
+}
+
+func benchmarkSetBatchChurn(b *testing.B, changing int) {
+	b.Helper()
+	s := newP2PSyncer(context.Background(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	loads := newLoads()
+	ids := make([]string, 32)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("vortex/backend-rank-%d", i)
+		loads.set(ids[i], 5)
+	}
+	spec := loads.spec()
+	require.Empty(b, s.SetBatch(context.Background(), spec, ids, time.Second))
+	b.Run(fmt.Sprintf("endpoints=32/changing=%d", changing), func(b *testing.B) {
+		b.ReportAllocs()
+		requests := int64(5)
+		for b.Loop() {
+			requests = 11 - requests
+			for _, id := range ids[:changing] {
+				loads.set(id, requests)
+			}
+			allocBenchSink = s.SetBatch(context.Background(), spec, ids, time.Second)
+		}
+	})
+}
+
+// TestSentCloneRetention bounds what the unchanged check retains: one clone
+// and one encoded copy per endpoint and spec.
+func TestSentCloneRetention(t *testing.T) {
+	f := newAllocBenchFixture(t, 32)
+	sent := f.syncer.sent[testStateKey]
+	require.Len(t, sent, 32)
+	dataBytes := 0
+	for _, prev := range sent {
+		require.NotNil(t, prev.value, "every sent value keeps its clone")
+		dataBytes += len(prev.data)
+	}
+	t.Logf("retained clones=32 encodedBytes=%d perEndpoint=%d", dataBytes, dataBytes/32)
+	require.Less(t, dataBytes, 32*256)
+}
+
 func BenchmarkSendHeartbeat(b *testing.B) {
 	f := newAllocBenchFixture(b, 1)
 	b.ReportAllocs()
