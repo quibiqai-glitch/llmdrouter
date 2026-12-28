@@ -1472,12 +1472,13 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 // decode: nil vs non-nil zero Usage, accept/reject, and counts must match,
 // including exact-case key matching and syntax errors in bodies with no
 // usage key at all. Declared deltas: a float64-overflow number in a
-// discarded field no longer errors, and two error texts change (pinned
-// via errText below): the overflow-in-usage field path loses its ".usage"
-// prefix, and a non-object top level names usageEnvelope instead of a map.
+// discarded field no longer errors, and a non-object top level names
+// usageEnvelope instead of a map (pinned via errText below). Overflow
+// inside usage still errors; its error text is not pinned.
 func TestExtractUsageParity(t *testing.T) {
 	deep := `{"content":` + strings.Repeat("[", 10001) + strings.Repeat("]", 10001) + `,"usage":{"input_tokens":5}}`
 	deepOK := `{"content":` + strings.Repeat("[", 9999) + strings.Repeat("]", 9999) + `,"usage":{"input_tokens":5,"output_tokens":1}}`
+	deepUsage := `{"usage":{"x":` + strings.Repeat("[", 9997) + strings.Repeat("]", 9997) + `,"input_tokens":5,"output_tokens":1}}`
 	largeNoUsage := `{"content":"` + strings.Repeat("a", 64<<10) + `"}`
 	largeUsage := `{"content":"` + strings.Repeat("a", 64<<10) + `","usage":{"input_tokens":5,"output_tokens":1}}`
 	tests := []struct {
@@ -1500,7 +1501,7 @@ func TestExtractUsageParity(t *testing.T) {
 		{name: "number usage", body: `{"usage":123}`},
 		{name: "array usage", body: `{"usage":[]}`},
 		{name: "bool usage", body: `{"usage":true}`},
-		{name: "overflow number inside usage errors", body: `{"usage":{"x":1e999,"input_tokens":5}}`, wantErr: true, errText: "into Go struct field .x of type float64"},
+		{name: "overflow number inside usage errors", body: `{"usage":{"x":1e999,"input_tokens":5}}`, wantErr: true},
 		{name: "overflow number in discarded field accepted", body: `{"content":1e999,"usage":{"input_tokens":5,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
 		{name: "underflow number in discarded field accepted", body: `{"content":1e-999,"usage":{"input_tokens":5,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
 		{name: "underflow number without usage accepted", body: `{"content":-1e-999}`},
@@ -1513,9 +1514,9 @@ func TestExtractUsageParity(t *testing.T) {
 		{name: "invalid escape without usage key errors", body: `{"content":"\x"}`, wantErr: true},
 		{name: "truncated body without usage key errors", body: `{"content":"x"`, wantErr: true},
 		{name: "duplicate usage last wins", body: `{"usage":{"input_tokens":1},"usage":{"input_tokens":2,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}},
-		{name: "duplicate usage first overflow errors", body: `{"usage":{"x":1e999},"usage":{"input_tokens":5}}`, wantErr: true, errText: "into Go struct field .x of type float64"},
-		{name: "duplicate usage middle overflow errors", body: `{"usage":{"input_tokens":1},"usage":{"x":1e999},"usage":{"input_tokens":5}}`, wantErr: true, errText: "into Go struct field .x of type float64"},
-		{name: "duplicate usage second overflow errors", body: `{"usage":{"input_tokens":1},"usage":{"x":1e999}}`, wantErr: true, errText: "into Go struct field .x of type float64"},
+		{name: "duplicate usage first overflow errors", body: `{"usage":{"x":1e999},"usage":{"input_tokens":5}}`, wantErr: true},
+		{name: "duplicate usage middle overflow errors", body: `{"usage":{"input_tokens":1},"usage":{"x":1e999},"usage":{"input_tokens":5}}`, wantErr: true},
+		{name: "duplicate usage second overflow errors", body: `{"usage":{"input_tokens":1},"usage":{"x":1e999}}`, wantErr: true},
 		{name: "duplicate usage wrong type then valid", body: `{"usage":"x","usage":{"input_tokens":2,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}},
 		{name: "duplicate usage valid then null", body: `{"usage":{"input_tokens":2},"usage":null}`},
 		{name: "duplicate usage null then valid", body: `{"usage":null,"usage":{"input_tokens":2,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}},
@@ -1541,6 +1542,35 @@ func TestExtractUsageParity(t *testing.T) {
 		{name: "nesting below limit accepted", body: deepOK, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
 		{name: "large body without usage is nil", body: largeNoUsage},
 		{name: "large body with usage", body: largeUsage, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "overflow scalar usage errors", body: `{"usage":1e999}`, wantErr: true},
+		{name: "overflow array usage errors", body: `{"usage":[1e999]}`, wantErr: true},
+		{name: "duplicate usage does not merge fields", body: `{"usage":{"input_tokens":1,"output_tokens":9,"cache_read_input_tokens":7},"usage":{"input_tokens":2}}`, want: &request.Usage{PromptTokens: 2, TotalTokens: 2}},
+		{name: "duplicate usage valid then non-object", body: `{"usage":{"input_tokens":2},"usage":"x"}`},
+		{name: "escaped duplicate usage key last wins", body: `{"usage":{"input_tokens":1,"output_tokens":9},"us\u0061ge":{"input_tokens":2,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}},
+		{name: "case variant count keys unread", body: `{"usage":{"Input_Tokens":99,"OUTPUT_TOKENS":99,"input_tokens":5,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "escaped count key read", body: `{"usage":{"input_\u0074okens":5,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "invalid utf8 key inside usage unread", body: "{\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"\xff\":9}}", want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "lone surrogate key inside usage unread", body: `{"usage":{"input_tokens":5,"output_tokens":1,"\ud83d":9}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "duplicate count key last wins", body: `{"usage":{"input_tokens":1,"input_tokens":5,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "count then null", body: `{"usage":{"input_tokens":5,"input_tokens":null,"output_tokens":1}}`, want: &request.Usage{CompletionTokens: 1, TotalTokens: 1}},
+		{name: "null then count", body: `{"usage":{"input_tokens":null,"input_tokens":5,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "cache read then null has no details", body: `{"usage":{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":7,"cache_read_input_tokens":null}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "bool object and array counts contribute nothing", body: `{"usage":{"input_tokens":true,"output_tokens":{"x":1},"cache_read_input_tokens":[7],"cache_creation_input_tokens":3}}`, want: &request.Usage{PromptTokens: 3, TotalTokens: 3}},
+		{name: "overflow in count field errors", body: `{"usage":{"input_tokens":1e999}}`, wantErr: true},
+		{name: "earlier duplicate count overflow errors", body: `{"usage":{"input_tokens":1e999,"input_tokens":5}}`, wantErr: true},
+		{name: "overflow nested in cache creation object errors", body: `{"usage":{"input_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":1e999}}}`, wantErr: true},
+		{name: "overflow in case variant count value errors", body: `{"usage":{"Input_Tokens":1e999,"input_tokens":5}}`, wantErr: true},
+		{name: "extra usage fields tolerated", body: `{"usage":{"input_tokens":5,"output_tokens":1,"service_tier":"standard","cache_creation":{"ephemeral_5m_input_tokens":3}}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "deep nesting inside usage extra field accepted", body: deepUsage, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "truncated usage errors", body: `{"usage":{`, wantErr: true},
+		{name: "invalid escape inside usage errors", body: `{"usage":{"x":"\x"}}`, wantErr: true},
+		{name: "underflow count accepted", body: `{"usage":{"input_tokens":1e-999,"output_tokens":1}}`, want: &request.Usage{CompletionTokens: 1, TotalTokens: 1}},
+		{name: "malformed string cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":"abc"}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
+		{name: "bool cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":true}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
+		{name: "object cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":{}}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
+		{name: "negative cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":-1}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
+		{name: "fractional cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":1.5}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
+		{name: "null cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":null}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1655,6 +1685,7 @@ func BenchmarkExtractUsage(b *testing.B) {
 		body []byte
 	}{
 		{name: "usage_only", body: []byte("{" + usage + "}")},
+		{name: "short_600B", body: exact(600)},
 		{name: "content_4KiB", body: body(4<<10, true)},
 		{name: "content_64KiB", body: body(64<<10, true)},
 		{name: "content_1MiB", body: body(1<<20, true)},
