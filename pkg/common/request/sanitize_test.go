@@ -399,3 +399,36 @@ func TestBodyFieldsSanitizationPolicy(t *testing.T) {
 	require.Equal(t, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyReject.Effective())
 	require.Equal(t, BodyFieldsSanitizationPolicyTrustCaller, BodyFieldsSanitizationPolicyTrustCaller.Effective())
 }
+
+var sanitizeBenchSink []string
+
+// BenchmarkFindStripSanitize measures nested sanitization on raw
+// sampling_params: clean (gate skips decoding), backslashes forcing the
+// gate open with no leaf present, and dirty on find and strip paths.
+func BenchmarkFindStripSanitize(b *testing.B) {
+	cases := []struct {
+		name  string
+		field string
+		raw   string
+		strip bool
+	}{
+		{"find_clean_raw", FieldSamplingParams, `{"max_tokens":4,"extra_args":{"temperature":0.7},"vllm_xargs":{"k":"v"}}`, false},
+		{"find_backslash_raw", FieldSamplingParams, `{"extra_args":{"k":"a\/b"},"vllm_xargs":{"k":"x\"y"}}`, false},
+		{"find_dirty_raw", FieldSamplingParams, `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, false},
+		{"strip_dirty_raw", FieldSamplingParams, `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, true},
+		{"strip_dirty_top_level_raw", FieldVLLMXArgs, `{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":"v"}`, true},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			raw := json.RawMessage(tc.raw)
+			body := map[string]any{"model": "m", tc.field: raw}
+			b.ReportAllocs()
+			for b.Loop() {
+				if tc.strip {
+					body[tc.field] = raw
+				}
+				sanitizeBenchSink = nestedTransferParamsIn(body, tc.strip)
+			}
+		})
+	}
+}
