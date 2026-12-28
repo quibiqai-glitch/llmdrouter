@@ -13,6 +13,8 @@ on:
       - 'hack/bench-gate.sh'
       - 'hack/bench_gate_check.py'
       - 'hack/test_bench_gate_check.py'
+      - 'hack/test_bench_gate_sh.py'
+      - 'hack/test_select_bench_packages.py'
       - 'hack/select_bench_packages.py'
       - 'hack/bench_report.py'
       - '.github/workflows/pr-bench-gate.yml'
@@ -36,7 +38,7 @@ on:
         required: false
         default: false
       extra_selection:
-        description: 'Item benches pkg|regex, space-separated; each regex must match a bench on both sides or the gate fails (dispatch has no PR diff)'
+        description: 'Item benches pkg|regex, space-separated; pipes inside groups/classes are regex alternation; each regex must match a bench on both sides or the gate fails (dispatch has no PR diff)'
         required: false
         default: ''
       rounds:
@@ -57,6 +59,16 @@ on:
         type: boolean
         required: false
         default: false
+      bench_types:
+        description: 'Bench-type matrix row for this PR class (summary only; types 9-10 never gate per-PR)'
+        type: choice
+        required: false
+        default: perf
+        options:
+          - perf
+          - correctness
+          - chart
+          - system
 
 permissions:
   contents: read
@@ -71,9 +83,11 @@ jobs:
     # official repository.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04
-    # Claim: 17 core benches x 2 x 21 x 0.5s = 357s before compile,
-    # tail and escape passes; 10m risks a mid-run timeout kill.
-    timeout-minutes: ${{ inputs.claim && 20 || 10 }}
+    # Dispatch runs are proof runs (claim, A/A, or plain A/B at
+    # claim-grade rounds/benchtime): 17 core benches x 2 x 21 x
+    # 0.5s = 357s before compile, tail and escape passes, so any
+    # dispatch gets 20m. PR-event runs keep the 10m budget.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 20 || 10 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -96,7 +110,9 @@ jobs:
             base/go.sum
 
       - name: Bench gate checker unit tests
-        run: python3 -m unittest discover -s pr/hack -p 'test_bench_gate_check.py'
+        run: |
+          python3 -m unittest discover -s pr/hack -p 'test_bench_gate*.py'
+          python3 -m unittest discover -s pr/hack -p 'test_select_bench_packages.py'
 
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
@@ -149,6 +165,7 @@ jobs:
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
           TRACE: ${{ inputs.trace && '1' || '0' }}
           PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile && '1' || '0' }}
+          BENCH_TYPES: ${{ inputs.bench_types || 'perf' }}
         run: |
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"

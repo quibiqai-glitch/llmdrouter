@@ -116,6 +116,56 @@ def _go_regex(pattern):
     return "".join(out)
 
 
+def _split_unbracketed(pattern, sep="/"):
+    """Split on sep only at regex top level.
+
+    A sep inside a character class ([ab/c], [^/], []/]), a group
+    (Benchmark(Foo|Bar)), escaped (\\/, \\|), a POSIX class
+    ([[:alpha:]/]), or \\Q...\\E quoting is regex syntax, not a
+    separator. An unterminated class/group stays one part and
+    fails at compile, preserving the bad-regex path.
+    """
+    parts, cur, i, in_class, depth = [], [], 0, False, 0
+    while i < len(pattern):
+        if not in_class and pattern.startswith("\\Q", i):
+            end = pattern.find("\\E", i + 2)
+            end = len(pattern) if end == -1 else end + 2
+            cur.append(pattern[i:end]); i = end; continue
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            cur.append(pattern[i:i+2]); i += 2; continue
+        if in_class and pattern.startswith("[:", i):
+            end = pattern.find(":]", i + 2)
+            if end != -1:
+                cur.append(pattern[i:end+2]); i = end + 2; continue
+        if ch == "[" and not in_class:
+            in_class = True; cur.append(ch); i += 1
+            if i < len(pattern) and pattern[i] == "^":
+                cur.append("^"); i += 1
+            if i < len(pattern) and pattern[i] == "]":
+                cur.append("]"); i += 1
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+        if not in_class:
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth:
+                depth -= 1
+            elif ch == sep and depth == 0:
+                parts.append("".join(cur)); cur = []; i += 1; continue
+        cur.append(ch); i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def split_selection_entry(entry):
+    """(pkg, [regex...]) for pkg|regex|regex; pipes inside groups,
+    classes, escapes or \\Q..\\E belong to the regex."""
+    pkg, _, rest = entry.partition("|")
+    return pkg, [r for r in _split_unbracketed(rest, "|") if r]
+
+
 def _bench_name_matches(pattern, name):
     """True when a Go -test.bench pattern selects benchmark name.
 
@@ -123,7 +173,7 @@ def _bench_name_matches(pattern, name):
     element-wise across "/" sub-benchmark levels, so a pattern naming
     the parent selects its sub-benchmarks too.
     """
-    pattern_parts = pattern.split("/")
+    pattern_parts = _split_unbracketed(pattern)
     name_parts = name.split("/")
     if len(pattern_parts) > len(name_parts):
         return False
@@ -139,13 +189,12 @@ def selection_matches(entry, results):
     pkg is a repo-relative path; output pkg lines carry the module
     prefix, so a path-suffix match counts.
     """
-    pkg, _, rest = entry.partition("|")
-    regexes = [r for r in rest.split("|") if r]
+    pkg, regexes = split_selection_entry(entry)
     matched = []
     for regex in regexes:
         # Compile before filtering: a malformed regex is a bad
         # regex even when the package has no parsed rows.
-        for part in regex.split("/"):
+        for part in _split_unbracketed(regex):
             re.compile(_go_regex(part))
         keys = sorted(
             (out_pkg, name) for (out_pkg, name) in results
@@ -162,8 +211,7 @@ def selection_report(base_text, pr_text, entries):
     pr = parse_bench(pr_text)
     lines = []
     for entry in entries:
-        pkg, _, rest = entry.partition("|")
-        regexes = [r for r in rest.split("|") if r]
+        pkg, regexes = split_selection_entry(entry)
         if not regexes:
             lines.append(
                 f"extra selection matched (base|pr): {entry} "
@@ -197,7 +245,7 @@ def selection_report(base_text, pr_text, entries):
 
 def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES,
             allow_missing=(), mode="ab", fail_bop=False,
-            require_selection=()):
+            require_selection=(), require_any_selection=()):
     """Return (failures, warnings, rows, missing) comparing allocs/op and B/op.
 
     rows entries: (pkg, name, metric, base_med, pr_med, base_n, pr_n,
@@ -259,6 +307,30 @@ def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES,
                     f"{', '.join(name for _, name in pr_keys)}; a "
                     f"requested bench must run on both sides)"
                 )
+
+    # Core selections: each regex must produce rows on at least one
+    # side. A core bench renamed away on both sides otherwise
+    # vanishes silently and the gate greens on the remaining rows
+    # (zero-row PASS). One-sided core loss stays governed by
+    # --allow-missing above/below, not by this check.
+    for entry in require_any_selection:
+        try:
+            pkg, regexes = split_selection_entry(entry)
+            if not regexes:
+                failures.append(f"core selection {entry!r}: no regex given")
+                continue
+            for regex in regexes:
+                hits = 0
+                for results in (base, pr):
+                    _, matched = selection_matches(f"{pkg}|{regex}", results)
+                    hits += sum(len(keys) for _, keys in matched)
+                if not hits:
+                    failures.append(
+                        f"core selection matched no bench on either "
+                        f"side: {pkg}|{regex} (zero rows; renamed or "
+                        f"removed benchmark must not pass silently)")
+        except re.error as exc:
+            failures.append(f"core selection {entry!r}: bad regex ({exc})")
 
     for key in sorted(set(base) ^ set(pr)):
         side = "base" if key in base else "pr"
@@ -340,6 +412,10 @@ def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES,
                     )
                 else:
                     warnings.append(detail)
+    if not any(row[2] == "allocs/op" for row in rows):
+        failures.append(
+            "no comparable allocs/op rows on both sides "
+            "(zero-row run is a broken measurement, not a PASS)")
     return failures, warnings, rows, missing
 
 
@@ -475,6 +551,12 @@ def main():
         help="fail (not warn) on B/op increase beyond max(64 B, 1%%)",
     )
     parser.add_argument(
+        "--require-any-selection", action="append", default=[],
+        metavar="PKG|REGEX",
+        help="core selection; each regex must match a bench on at "
+             "least one side or the run is zero-row (repeatable)",
+    )
+    parser.add_argument(
         "--require-selection", action="append", default=[],
         metavar="PKG|REGEX",
         help="requested extra bench selection; each regex must match "
@@ -494,9 +576,13 @@ def main():
         allow_missing=allow_missing, mode=args.mode,
         fail_bop=args.fail_bop,
         require_selection=args.require_selection,
+        require_any_selection=args.require_any_selection,
     )
-    if not rows and not failures:
-        print("bench-gate: no comparable benchmarks found", file=sys.stderr)
+    if not rows:
+        print("bench-gate: no comparable benchmarks found "
+              "(zero rows; never a PASS)", file=sys.stderr)
+        for failure in failures:
+            print(f"FAIL: {failure}", file=sys.stderr)
         return 2
     for (pkg, name, metric, base_med, pr_med, base_n, pr_n,
          base_mad, pr_mad, base_min, base_max, pr_min, pr_max) in rows:

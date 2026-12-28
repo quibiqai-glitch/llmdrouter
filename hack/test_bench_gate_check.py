@@ -19,10 +19,13 @@
 import unittest
 
 from bench_gate_check import (
+    _split_unbracketed,
     aa_ns_verdict,
     compare,
     cv_pct,
+    selection_matches,
     selection_report,
+    split_selection_entry,
     verdict_table,
     verdicts,
 )
@@ -374,6 +377,74 @@ class TestRequireSelection(unittest.TestCase):
         failures, _, _, _ = compare(
             BASE, BASE, require_selection=[KV])
         self.assertTrue(any("no regex" in f for f in failures))
+
+    def test_pipe_alternation_regex_is_one_regex(self):
+        # Benchmark(Lookup|Add): the pipe is regex alternation,
+        # not an entry separator; both benches must match.
+        pkg, regexes = split_selection_entry(
+            f"{KV}|Benchmark(Lookup|Add)|BenchmarkLookup")
+        self.assertEqual(regexes,
+                         ["Benchmark(Lookup|Add)", "BenchmarkLookup"])
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=[f"{KV}|Benchmark(Lookup|Add)"])
+        self.assertEqual(failures, [])
+        # Escaped pipe and class pipe also stay inside the regex.
+        self.assertEqual(
+            split_selection_entry(rf"{KV}|BenchmarkFoo\|Bar")[1],
+            [r"BenchmarkFoo\|Bar"])
+        self.assertEqual(
+            split_selection_entry(f"{KV}|BenchmarkFoo/[a|b]")[1],
+            ["BenchmarkFoo/[a|b]"])
+
+    def test_char_class_slash_matches(self):
+        text = bench("BenchmarkFoo/a", 0) + \
+            bench("BenchmarkFoo/c", 0).split("\n", 1)[1]
+        failures, _, _, _ = compare(
+            text, text,
+            require_selection=[f"{KV}|BenchmarkFoo/[ab/c]"])
+        self.assertEqual(failures, [])
+        only_c = bench("BenchmarkFoo/c", 0)
+        failures, _, _, _ = compare(
+            only_c, only_c,
+            require_selection=[f"{KV}|BenchmarkFoo/[ab]"])
+        self.assertTrue(failures)
+
+    def test_negated_and_literal_bracket_class_slash(self):
+        text = bench("BenchmarkFoo/x", 0)
+        failures, _, _, _ = compare(
+            text, text,
+            require_selection=[f"{KV}|BenchmarkFoo/[^/]"])
+        self.assertEqual(failures, [])
+        selection_matches(f"{KV}|BenchmarkFoo/[]/]", {})
+
+    def test_escaped_and_quoted_slash_not_split(self):
+        selection_matches(rf"{KV}|BenchmarkFoo\/bar", {})
+        selection_matches(rf"{KV}|\QBenchmarkFoo/bar\E", {})
+        self.assertEqual(_split_unbracketed("BenchmarkFoo/[ab/c]/sub"),
+                         ["BenchmarkFoo", "[ab/c]", "sub"])
+        self.assertEqual(_split_unbracketed("BenchmarkFoo/[[:alpha:]/]"),
+                         ["BenchmarkFoo", "[[:alpha:]/]"])
+
+    def test_unterminated_class_still_bad_regex(self):
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=[f"{KV}|BenchmarkFoo/[ab"])
+        self.assertTrue(any("bad regex" in f for f in failures))
+
+    def test_zero_row_core_selection_fails(self):
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_any_selection=[f"{KV}|BenchmarkRenamedAway"])
+        self.assertTrue(any("zero rows" in f for f in failures))
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_any_selection=[f"{KV}|BenchmarkLookup"])
+        self.assertEqual(failures, [])
+
+    def test_zero_alloc_rows_never_pass(self):
+        text = PKG + "\nBenchmarkLookup-1  1000  120 ns/op\n" * 10
+        failures, _, rows, _ = compare(text, text)
+        self.assertTrue(any("zero-row" in f for f in failures))
 
     def test_selection_report_names_matched_benches(self):
         lines = selection_report(

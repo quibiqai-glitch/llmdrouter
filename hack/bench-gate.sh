@@ -103,6 +103,9 @@ fi
 # EXTRA_SELECTION: space-separated pkg|regex entries from the changed-file
 # selector; capped at 3 so a wide PR cannot become the nightly suite.
 EXTRA_SELECTION=${EXTRA_SELECTION:-}
+BENCH_TYPES=${BENCH_TYPES:-perf}
+case "$BENCH_TYPES" in perf|correctness|chart|system) ;;
+  *) echo "bad BENCH_TYPES: $BENCH_TYPES" >&2; exit 2;; esac
 
 # Hot-path packages with deterministic, service-free benchmarks. Sub-cases
 # are named explicitly so the gate stays in single-digit minutes; the
@@ -211,12 +214,25 @@ phase compile
 
 : >"$OUT_DIR/base.txt"
 : >"$OUT_DIR/pr.txt"
+split_entry_regexes() {
+  # One regex per line; pipes inside groups/classes/escapes are
+  # regex alternation, not separators (bench_gate_check owns the
+  # grammar so shell and checker can never disagree).
+  python3 - "$SCRIPT_DIR" "$1" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_gate_check as check
+_, regexes = check.split_selection_entry(sys.argv[2])
+print("\n".join(regexes))
+PYEOF
+}
+
 run_side() {
   local side=$1 dest=$2 entry pkg bench
   local -a benches
   for entry in "${SELECTION[@]}"; do
     pkg=${entry%%|*}
-    IFS='|' read -ra benches <<<"${entry#*|}"
+    mapfile -t benches < <(split_entry_regexes "$entry")
     for bench in "${benches[@]}"; do
       {
         echo "pkg: github.com/llm-d/llm-d-router/$pkg"
@@ -306,6 +322,23 @@ fi
     echo '```'
     echo
   fi
+  echo "### Bench-type matrix (class: $BENCH_TYPES)"
+  echo
+  echo "| # | Type | This gate | Elsewhere |"
+  echo "|---|---|---|---|"
+  echo "| 1 | Unit alloc ceiling (AllocsPerRun in-test) | summary only | unit-tests job |"
+  echo "| 2 | Benchstat A/A+A/B -benchmem interleaved | RUN (core+extra) | - |"
+  echo "| 3 | Exact-count falsifier (alloc/RTT/GET/heap) | allocs+B/op rows | PR tests |"
+  echo "| 4 | Race + concurrency hammer | concurrency job | unit-tests -race |"
+  echo "| 5 | Fuzz/oracle parity | concurrency fuzz steps | unit-tests |"
+  echo "| 6 | Heap/pprof profile share | profile pass (dispatch) | bench-multimodal |"
+  echo "| 7 | System count/RTT scenario | tail pass report-only | hermetic integration |"
+  echo "| 8 | Helm render matrix | - | verify-helm-charts (chart PRs) |"
+  echo "| 9 | Kind e2e smoke (simulator) | - | e2e jobs, select one |"
+  echo "| 10 | Nightly trend / GKE perf | never per-PR | nightly-go-benchmarks, nightly-router-perf |"
+  echo
+  echo "Makefile: bench-smoke (rot-catch), bench-multimodal (payload), bench-tokenizer (kind/nightly), verify-helm-charts (chart). Types 1-8 per-PR CI, 9 one selected e2e, 10 nightly only."
+  echo
   echo "### Allocation gate (allocs/op; B/op also gates in claim and A/A modes)"
   echo
 } >"$OUT_DIR/summary.md"
@@ -314,6 +347,11 @@ checker_args=(--min-samples "$MIN_SAMPLES" --mode "$MODE")
 if [ "$CLAIM" = 1 ] || [ "$MODE" = aa ]; then checker_args+=(--fail-bop); fi
 for entry in $EXTRA_SELECTION; do
   checker_args+=(--require-selection "$entry")
+done
+# Core selections must produce rows on at least one side: a core
+# bench renamed away on both sides is a zero-row run, never a PASS.
+for entry in "${SELECTION[@]}"; do
+  checker_args+=(--require-any-selection "$entry")
 done
 set +e
 python3 "$SCRIPT_DIR/bench_gate_check.py" "${checker_args[@]}" \
