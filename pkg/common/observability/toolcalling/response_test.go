@@ -198,6 +198,8 @@ func BenchmarkResponseDetectorObserveJSON(b *testing.B) {
 		{"messages tool event", reqcommon.APITypeMessages, `{"type":"content_block_start","content_block":{"type":"tool_use"}}`, true},
 		{"messages tool event with large input", reqcommon.APITypeMessages, `{"type":"content_block_start","content_block":{"type":"tool_use","input":{"value":"` + largeArgument + `"}}}`, true},
 		{"escaped chat tool event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"\u0074ool_calls":[{"index":0}]}}]}`, true},
+		{"chat unicode escape text event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"content":"` + padding + `\u00e9"}}]}`, false},
+		{"chat marker in content event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"content":"` + padding + ` tool_calls"}}]}`, false},
 	} {
 		b.Run(tt.name, func(b *testing.B) {
 			detector := &ResponseDetector{surface: tt.surface}
