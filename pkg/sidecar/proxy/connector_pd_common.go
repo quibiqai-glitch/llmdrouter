@@ -35,7 +35,13 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/metrics"
 )
+
+// recordUsageSpill counts a response past the usage collect cap.
+func recordUsageSpill(kind usage.SpillKind) {
+	metrics.RecordUsageRewriteSpill(kind.String())
+}
 
 const (
 	requestFieldTransferID = "transfer_id"
@@ -246,7 +252,7 @@ func (s *Server) runConcurrentPD(
 					dst := w
 					var finish func() error
 					if prefillCached != nil {
-						dst, finish = usage.NewCachedTokensResponseWriter(w, *prefillCached, true)
+						dst, finish = usage.NewResponseWriter(w, usage.Options{CachedTokens: prefillCached, OnSpill: recordUsageSpill}, true)
 					}
 					if deferred.commitWithFinish(dst, finish) {
 						prefillResult <- nil
@@ -325,7 +331,7 @@ func (s *Server) runConcurrentPD(
 		select {
 		case <-prefillDone:
 			if prefillCached != nil {
-				dst, finish = usage.NewCachedTokensResponseWriter(w, *prefillCached, false)
+				dst, finish = usage.NewResponseWriter(w, usage.Options{CachedTokens: prefillCached, OnSpill: recordUsageSpill}, false)
 			}
 		default:
 		}

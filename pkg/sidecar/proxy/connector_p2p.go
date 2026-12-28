@@ -294,6 +294,7 @@ func (l *httpSequentialPDLeg) serveDecode(decodeCtx context.Context, decodeWrite
 	rewriter, finalize := usage.NewResponseWriter(decodeWriter, usage.Options{
 		CachedTokens:       l.cachedTokens,
 		CreatedCacheTokens: l.createdCacheTokens,
+		OnSpill:            recordUsageSpill,
 	}, l.streaming)
 	l.s.decoderProxy.ServeHTTP(rewriter, cloneRequestWithBody(decodeCtx, r, l.decodeBody))
 	// A failed flush is a failed write to the client, which the status writer

@@ -103,6 +103,15 @@ var (
 		[]string{metricsutil.BuildInfoLabelCommit, metricsutil.BuildInfoLabelBuildRef},
 	)
 
+	usageRewriteSpillTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: subsystem,
+			Name:      "usage_rewrite_spill_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of non-streaming responses past the usage collect cap, by spill path (rewrite, passthrough).", compbasemetrics.ALPHA),
+		},
+		[]string{"path"},
+	)
+
 	toolCallingFieldStatusTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: subsystem,
@@ -134,6 +143,7 @@ func Register() {
 			decodeDuration,
 			errorsTotal,
 			toolCallingFieldStatusTotal,
+			usageRewriteSpillTotal,
 		)
 		RecordBuildInfo(version.CommitSHA, version.BuildRef)
 	})
@@ -173,6 +183,16 @@ func RecordPrefillDuration(ctx context.Context, d time.Duration) {
 // trace as an exemplar.
 func RecordDecodeDuration(ctx context.Context, d time.Duration) {
 	metricsutil.ObserveWithTraceExemplar(ctx, decodeDuration, d.Seconds())
+}
+
+// RecordUsageRewriteSpill counts one non-streaming response past the
+// usage collect cap. path is the bounded spill kind label (rewrite,
+// passthrough).
+func RecordUsageRewriteSpill(path string) {
+	if path != "rewrite" && path != "passthrough" {
+		path = "rewrite"
+	}
+	usageRewriteSpillTotal.WithLabelValues(path).Inc()
 }
 
 // RecordError counts a stage error (StageEncode, StagePrefill, or StageDecode).

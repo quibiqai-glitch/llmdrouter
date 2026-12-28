@@ -163,6 +163,9 @@ func usageOptions(reqCtx *pipeline.RequestContext, check *parityCheck, injected 
 		CachedTokens:       reqCtx.PrefillCachedTokens,
 		CreatedCacheTokens: reqCtx.PrefillCreatedCacheTokens,
 		DropUsageOnlyFrame: injected,
+		OnSpill: func(kind usage.SpillKind) {
+			coordmetrics.IncUsageRewriteSpill(kind.String())
+		},
 	}
 	if check != nil {
 		opts.OnUsage = check.onUsage

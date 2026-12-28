@@ -209,6 +209,16 @@ func IncPromptTokenMismatch(modelName, apiType string, idsForwarded bool) {
 	promptTokenMismatchTotal.WithLabelValues(boundModel(modelName), apiType, strconv.FormatBool(idsForwarded)).Inc()
 }
 
+// IncUsageRewriteSpill increments usage_rewrite_spill_total for one
+// non-streaming response past the usage collect cap. path is the bounded
+// spill kind label (rewrite, passthrough).
+func IncUsageRewriteSpill(path string) {
+	if path != "rewrite" && path != "passthrough" {
+		path = "rewrite"
+	}
+	usageRewriteSpillTotal.WithLabelValues(path).Inc()
+}
+
 // IncMirrorRequests increments mirror_requests_total for one mirroring decision.
 func IncMirrorRequests(modelName, mode, status string) {
 	mirrorRequestsTotal.WithLabelValues(boundModel(modelName), mode, status).Inc()

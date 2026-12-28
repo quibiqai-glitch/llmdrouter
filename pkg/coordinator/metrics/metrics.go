@@ -229,6 +229,7 @@ func allCollectors() []resettableCollector {
 		mediaDownloadDuration,
 		responseSize,
 		promptTokenMismatchTotal,
+		usageRewriteSpillTotal,
 		bodyFieldsSanitizedTotal,
 		callbackUnmatchedTotal,
 		mirrorRequestsTotal,
