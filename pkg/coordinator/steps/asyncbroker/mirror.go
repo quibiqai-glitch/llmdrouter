@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -45,6 +46,7 @@ const (
 	evalStoreTimeout           = 5 * time.Second
 	mirrorDrainTimeout         = 5 * time.Second
 	mirrorSubmitQueueSize      = 1024
+	mirrorSubmitQueueBytes     = 32 << 20 // payload byte budget for queued mirror submit jobs
 	mirrorSubmitWorkers        = 4
 	evalWriteQueueSize         = 1024
 	evalWriteWorkers           = 2
@@ -252,6 +254,8 @@ type mirrorManager struct {
 	submitCh    chan mirrorSubmitJob
 	evalWriteCh chan evalWriteJob
 
+	submitQueuedBytes atomic.Int64
+
 	stopOnce      sync.Once
 	bgCancel      context.CancelFunc
 	bgWG          sync.WaitGroup
@@ -431,6 +435,7 @@ func (m *mirrorManager) maxMetaDeadline(primaryTimeout time.Duration, targets []
 
 func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJob) {
 	defer func() {
+		m.submitQueuedBytes.Add(-int64(len(job.payload)))
 		for range job.targets {
 			coordmetrics.DecMirrorInflight()
 		}
@@ -838,6 +843,16 @@ func cloneRawPayload(reqCtx *pipeline.RequestContext) (json.RawMessage, error) {
 	return json.RawMessage(raw), nil
 }
 
+// tryReserveSubmitBytes charges n bytes; oversize is admitted only if empty.
+func (m *mirrorManager) tryReserveSubmitBytes(n int64) bool {
+	queued := m.submitQueuedBytes.Add(n)
+	if queued <= mirrorSubmitQueueBytes || queued == n {
+		return true
+	}
+	m.submitQueuedBytes.Add(-n)
+	return false
+}
+
 // mirrorRequest samples configured shadow targets and enqueues an asynchronous
 // submit job without blocking on shadow Redis. When preEncodedPayload is
 // provided, it is reused directly instead of cloning reqCtx.OriginalBody. For
@@ -894,6 +909,13 @@ func (s *Step) mirrorRequest(
 		}
 	}
 
+	if !s.mirrors.tryReserveSubmitBytes(int64(len(payload))) {
+		for range sampled {
+			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
+		}
+		s.mirrors.logger.Error(errors.New("mirror submit queue byte budget exceeded"), "dropped mirrored shadow request", "id", reqCtx.RequestID, "payload_bytes", len(payload))
+		return "", false
+	}
 	now := time.Now()
 	metaMap := map[string]string{s.cfg.Quota.Attribute: tenant}
 	if tp := reqCtx.OriginalHeaders.Get("traceparent"); tp != "" {
@@ -913,6 +935,7 @@ func (s *Step) mirrorRequest(
 	metaWritten := false
 	if mode == asyncModeEnqueue {
 		if len(s.mirrors.submitCh) >= cap(s.mirrors.submitCh) {
+			s.mirrors.submitQueuedBytes.Add(-int64(len(payload)))
 			for range sampled {
 				coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
 			}
@@ -946,6 +969,7 @@ func (s *Step) mirrorRequest(
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
+				s.mirrors.submitQueuedBytes.Add(-int64(len(payload)))
 				return "", false
 			}
 			s.mirrors.logger.Error(err, "failed to register pending primary mirror state", "id", reqCtx.RequestID)
@@ -985,6 +1009,7 @@ func (s *Step) mirrorRequest(
 		}
 		return string(payload), true
 	default:
+		s.mirrors.submitQueuedBytes.Add(-int64(len(payload)))
 		if metaWritten {
 			s.mirrors.removePendingPrimary(ctx, entryKey)
 		}
