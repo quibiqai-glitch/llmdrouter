@@ -94,9 +94,16 @@ func (e Error) Error() string {
 }
 
 // asError returns the first Error in err's chain, in value or pointer
-// form. Wrapping an Error therefore keeps its code, message, and headers;
-// the wrapper's own text is not part of the client answer.
+// form, in chain order: a joined error is searched branch by branch, so
+// errors.Join(&Error{...}, Error{...}) yields the pointer branch.
+// Wrapping an Error therefore keeps its code, message, and headers; the
+// wrapper's own text is not part of the client answer.
 func asError(err error) (Error, bool) {
+	if e, ok := firstError(err); ok {
+		return e, true
+	}
+	// A wrapper exposing the Error only through an As method is not
+	// reachable by unwrapping; errors.As honours it.
 	var e Error
 	if errors.As(err, &e) {
 		return e, true
@@ -104,6 +111,31 @@ func asError(err error) (Error, bool) {
 	var p *Error
 	if errors.As(err, &p) && p != nil {
 		return *p, true
+	}
+	return Error{}, false
+}
+
+// firstError walks err's unwrap tree in order and returns the first Error
+// it reaches. A typed-nil *Error is skipped, not returned.
+func firstError(err error) (Error, bool) {
+	for err != nil {
+		switch e := err.(type) {
+		case Error:
+			return e, true
+		case *Error:
+			if e != nil {
+				return *e, true
+			}
+		}
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				if e, found := firstError(child); found {
+					return e, true
+				}
+			}
+			return Error{}, false
+		}
+		err = errors.Unwrap(err)
 	}
 	return Error{}, false
 }
@@ -267,8 +299,9 @@ func validHeaders(headers map[string]string) map[string]string {
 		contract := make(map[string]string, 2)
 		for key := range headers {
 			if headerPriority(key) < 2 {
-				if prev, ok := contract[strings.ToLower(key)]; !ok || key < prev {
-					contract[strings.ToLower(key)] = key
+				lower := strings.ToLower(key)
+				if prev, ok := contract[lower]; !ok || key < prev {
+					contract[lower] = key
 				}
 			}
 		}
@@ -295,10 +328,14 @@ func validHeaders(headers map[string]string) map[string]string {
 		if len(out) == maxErrorHeaders {
 			break
 		}
-		value, lower := headers[key], strings.ToLower(key)
-		if _, dup := seen[lower]; dup || len(key) > maxErrorHeaderKeyBytes ||
+		value := headers[key]
+		if len(key) > maxErrorHeaderKeyBytes ||
 			len(value) > maxErrorHeaderValueBytes ||
 			total+len(key)+len(value) > maxErrorHeaderBytes {
+			continue
+		}
+		lower := strings.ToLower(key)
+		if _, dup := seen[lower]; dup {
 			continue
 		}
 		if validHeaderKey(key) && validHeaderValue(value) {
@@ -315,12 +352,17 @@ func headerPriority(key string) int {
 	case RetryAfterHeaderKey, RequestDroppedReasonHeaderKey:
 		return 0
 	}
-	switch strings.ToLower(key) {
-	case RetryAfterHeaderKey, RequestDroppedReasonHeaderKey:
-		return 1
-	default:
+	// Length first: a flood of oversized keys must not pay a case fold
+	// per key, and EqualFold allocates nothing for the keys that pass.
+	if len(key) != len(RetryAfterHeaderKey) &&
+		len(key) != len(RequestDroppedReasonHeaderKey) {
 		return 2
 	}
+	if strings.EqualFold(key, RetryAfterHeaderKey) ||
+		strings.EqualFold(key, RequestDroppedReasonHeaderKey) {
+		return 1
+	}
+	return 2
 }
 
 func validHeaderKey(key string) bool {

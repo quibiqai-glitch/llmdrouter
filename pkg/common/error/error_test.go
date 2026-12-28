@@ -345,10 +345,36 @@ func TestFormatError_ModelServerCodesSanitized(t *testing.T) {
 	}
 }
 
+// Each bound is exercised below the 16-header cap, so a drop can only be
+// caused by the bound itself, never by cap saturation.
 func TestFormatError_HeaderBounds(t *testing.T) {
+	exactKey := strings.Repeat("k", 128)
 	headers := map[string]string{RetryAfterHeaderKey: "5", RequestDroppedReasonHeaderKey: "rejected",
 		"x-exact": strings.Repeat("v", 2048), "x-over": strings.Repeat("v", 2049),
-		strings.Repeat("k", 129): "v", "bad key": "v", "x-ctrl": "a\x01b"}
+		exactKey: "v", strings.Repeat("k", 129): "v", "bad key": "v", "x-ctrl": "a\x01b"}
+	got, err := FormatError(Error{Code: ResourceExhausted, Msg: "no capacity", Headers: headers},
+		reqcommon.APITypeCompletions, "")
+	if err != nil {
+		t.Fatalf("FormatError: %v", err)
+	}
+	for _, kept := range []string{RetryAfterHeaderKey, RequestDroppedReasonHeaderKey, "x-exact", exactKey} {
+		if _, ok := got.Headers[kept]; !ok {
+			t.Errorf("header %q dropped: %v", kept, got.Headers)
+		}
+	}
+	for _, dropped := range []string{"x-over", strings.Repeat("k", 129), "bad key", "x-ctrl"} {
+		if _, ok := got.Headers[dropped]; ok {
+			t.Errorf("header %q kept: %v", dropped, got.Headers)
+		}
+	}
+	if len(got.Headers) != 4 {
+		t.Errorf("headers = %v, want exactly the 4 in-bounds headers", got.Headers)
+	}
+}
+
+// Over the cap, contract headers survive and the count bound holds.
+func TestFormatError_HeaderCountCap(t *testing.T) {
+	headers := map[string]string{RetryAfterHeaderKey: "5", RequestDroppedReasonHeaderKey: "rejected"}
 	for i := range 100 {
 		headers[fmt.Sprintf("aaa-%03d", i)] = "v"
 	}
@@ -357,11 +383,6 @@ func TestFormatError_HeaderBounds(t *testing.T) {
 	if err != nil || len(got.Headers) != 16 || got.Headers[RetryAfterHeaderKey] != "5" ||
 		got.Headers[RequestDroppedReasonHeaderKey] != "rejected" {
 		t.Errorf("headers = %v err %v, want 16 incl. contract headers", got.Headers, err)
-	}
-	for _, dropped := range []string{"x-over", "bad key", "x-ctrl"} {
-		if _, ok := got.Headers[dropped]; ok {
-			t.Errorf("header %q kept: %v", dropped, got.Headers)
-		}
 	}
 }
 
@@ -382,6 +403,21 @@ func TestFormatError_HeaderFloodAndCaseVariant(t *testing.T) {
 		reqcommon.APITypeCompletions, "")
 	if err != nil || len(got.Headers) != 2 || got.Headers[RetryAfterHeaderKey] != "5" {
 		t.Errorf("flood: headers = %v err %v, want 2 contract headers", got.Headers, err)
+	}
+}
+
+// A flood of oversized keys: the scan must reject on length before any
+// case folding, so cost stays a length check per key.
+func BenchmarkValidHeadersFloodOversizedKeys(b *testing.B) {
+	headers := map[string]string{RetryAfterHeaderKey: "5"}
+	for i := range 100000 {
+		headers[fmt.Sprintf("aaa-%06d-%s", i, strings.Repeat("k", 256))] = "v"
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := validHeaders(headers); len(got) != 1 {
+			b.Fatalf("headers = %v, want only retry-after", got)
+		}
 	}
 }
 
@@ -407,13 +443,14 @@ func TestFormatError_WrappedAndPointer(t *testing.T) {
 		Msg:     "no capacity",
 		Headers: map[string]string{RetryAfterHeaderKey: "5"},
 	}
+	var rejectedPtr error = &rejected
 	for _, tt := range []struct {
 		name string
 		err  error
 	}{
 		{name: "wrapped", err: fmt.Errorf("admission: %w", rejected)},
-		{name: "pointer", err: &rejected},
-		{name: "wrapped_pointer", err: fmt.Errorf("admission: %w", &rejected)},
+		{name: "pointer", err: rejectedPtr},
+		{name: "wrapped_pointer", err: fmt.Errorf("admission: %w", rejectedPtr)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := CanonicalCode(tt.err); got != ResourceExhausted {
@@ -452,5 +489,38 @@ func TestFormatError_WrappedAndPointer(t *testing.T) {
 	}
 	if strings.Contains(string(resp.Body), "secret") || strings.Contains(string(resp.Body), "dispatch") {
 		t.Errorf("body %s carries upstream or wrapper text", resp.Body)
+	}
+}
+
+// A joined error resolves to its first branch carrying an Error, in
+// either form: pointer-first must not fall through to a later value
+// branch, and a typed-nil pointer branch is skipped.
+func TestFormatError_JoinedFirstBranch(t *testing.T) {
+	pointerFirst := &Error{Code: ResourceExhausted, Msg: "pointer branch",
+		Headers: map[string]string{RetryAfterHeaderKey: "7"}}
+	valueSecond := Error{Code: BadRequest, Msg: "value branch"}
+	var nilPtr *Error
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "pointer_first", err: errors.Join(pointerFirst, valueSecond), want: ResourceExhausted},
+		{name: "value_first", err: errors.Join(valueSecond, pointerFirst), want: BadRequest},
+		{name: "wrapped_in_join", err: errors.Join(errors.New("other"),
+			fmt.Errorf("admission: %w", valueSecond), pointerFirst), want: BadRequest},
+		{name: "typed_nil_first", err: errors.Join(nilPtr, valueSecond), want: BadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := CanonicalCode(tt.err); got != tt.want {
+				t.Errorf("CanonicalCode = %q, want %q", got, tt.want)
+			}
+		})
+	}
+	resp, err := FormatError(errors.Join(pointerFirst, valueSecond),
+		reqcommon.APITypeCompletions, "req-1")
+	if err != nil || resp.StatusCode != http.StatusTooManyRequests ||
+		resp.Headers[RetryAfterHeaderKey] != "7" {
+		t.Errorf("joined pointer-first: resp = %+v err %v, want 429 retry-after=7", resp, err)
 	}
 }
