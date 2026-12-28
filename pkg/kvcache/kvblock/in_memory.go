@@ -61,8 +61,10 @@ type InMemoryIndexConfig struct {
 	PodCacheSize int `json:"podCacheSize"`
 	// MaxBytes bounds estimated resident bytes (see residentBytes): after
 	// each Add, keys outside the run that Add newly inserted are evicted
-	// (SIEVE order) until the estimate fits or only that run remains;
-	// refreshed pre-existing keys get only their visited-bit second chance.
+	// (SIEVE order) until the estimate fits, only that run remains, or the
+	// per-Add eviction work cap is spent; leftover debt is paid by later
+	// Adds, so the estimate can stay over budget between Adds.
+	// Refreshed pre-existing keys get only their visited-bit second chance.
 	// Engine-key mappings count toward the estimate but are not dropped by
 	// this loop, so mappings alone over budget leave the estimate over.
 	// Non-positive disables it, so the default keeps count-only behaviour;

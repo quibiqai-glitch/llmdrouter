@@ -398,3 +398,18 @@ func BenchmarkEvictBudgetClearScan(b *testing.B) {
 		}
 	}
 }
+
+// One budget loop drops at most maxBudgetDrops nodes even when every key
+// is unvisited and the store stays over budget, so a single Add cannot
+// hold the write lock for O(resident) drops. The next call pays the next
+// slice of the debt.
+func TestLRUStoreEvictToBudgetBoundsDropsPerCall(t *testing.T) {
+	size := 3 * maxBudgetDrops
+	s := fullStore(t, size)
+	keep := s.Batch()
+	over := func(keys int) bool { return keys > 0 }
+	s.evictToBudget(keep, over)
+	assert.Len(t, s.Keys(), size-maxBudgetDrops)
+	s.evictToBudget(keep, over)
+	assert.Len(t, s.Keys(), size-2*maxBudgetDrops)
+}

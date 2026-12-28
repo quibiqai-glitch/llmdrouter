@@ -702,3 +702,80 @@ func BenchmarkInMemoryHeapCells(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkByteBudgetBackends compares the two byte-budget backends on one
+// workload at one budget: the in-memory index with MaxBytes against the
+// cost-aware index with the same byte size. Both admit 1<<18 keys at one
+// pod per key under a 16MiB budget, then report live heap and the share
+// of admitted keys still resident. Report-only; the budget is the same
+// number for both, but each backend prices a key with its own estimate,
+// so heap-B and resident share are the comparable outputs. Runs only
+// under KVINDEXER_SCALE_BENCH=1; pin -benchtime=1x and take the median of
+// three runs.
+func BenchmarkByteBudgetBackends(b *testing.B) {
+	if os.Getenv("KVINDEXER_SCALE_BENCH") != "1" {
+		b.Skip("set KVINDEXER_SCALE_BENCH=1 to run the operating-point benches")
+	}
+	const (
+		numKeys   = 1 << 18
+		batchSize = 64
+		budget    = 16 << 20
+	)
+	entries := []kvblock.PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}}
+	for _, tc := range []struct {
+		name string
+		new  func() (kvblock.Index, error)
+	}{
+		{
+			name: "in-memory-maxbytes",
+			new: func() (kvblock.Index, error) {
+				return kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{
+					Size: numKeys * 2, PodCacheSize: 16, MaxBytes: budget,
+				})
+			},
+		},
+		{
+			name: "cost-aware",
+			new: func() (kvblock.Index, error) {
+				return kvblock.NewCostAwareMemoryIndex(&kvblock.CostAwareMemoryIndexConfig{
+					Size: "16MiB", // budget above, in the config's human format
+				})
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			keys := make([]kvblock.BlockHash, batchSize)
+			for i := 0; i < b.N; i++ {
+				before := workload.ReadHeap()
+				idx, err := tc.new()
+				if err != nil {
+					b.Fatal(err)
+				}
+				ctx := context.Background()
+				for base := uint64(1); base <= numKeys; base += batchSize {
+					for j := range keys {
+						keys[j] = kvblock.BlockHash(base + uint64(j))
+					}
+					if err := idx.Add(ctx, nil, keys, entries); err != nil {
+						b.Fatal(err)
+					}
+				}
+				after := workload.ReadHeap()
+				runtime.KeepAlive(idx)
+				resident := 0
+				for k := uint64(1); k <= numKeys; k++ {
+					got, err := idx.Lookup(ctx, []kvblock.BlockHash{kvblock.BlockHash(k)}, nil)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if len(got) == 1 {
+						resident++
+					}
+				}
+				b.ReportMetric(float64(workload.Delta(after.HeapAlloc, before.HeapAlloc)), "heap-B")
+				b.ReportMetric(float64(resident)/numKeys, "resident-share")
+				b.ReportMetric(float64(resident), "resident-keys")
+			}
+		})
+	}
+}
