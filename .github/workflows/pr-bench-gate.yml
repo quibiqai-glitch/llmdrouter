@@ -73,7 +73,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Claim: 17 core benches x 2 x 21 x 0.5s = 357s before compile,
     # tail and escape passes; 10m risks a mid-run timeout kill.
-    timeout-minutes: ${{ inputs.claim && 20 || 10 }}
+    timeout-minutes: ${{ (inputs.claim || fromJSON(inputs.rounds) >= 21) && 20 || 10 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
