@@ -18,6 +18,7 @@ limitations under the License.
 package request
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -82,4 +83,40 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 	assert.False(t, InputControlHeaders.Has(reqcommon.TrustedCallerAuthHeaderKey))
 	// The coordinator's placeholder spans describe the prompt for the EPP only.
 	assert.True(t, InputControlHeaders.Has(reqcommon.MMPlaceholderSpansHeaderKey))
+}
+
+func TestIsSystemOwnedHeaderCaseAndEdges(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, IsSystemOwnedHeader("content-length"))
+	assert.True(t, IsSystemOwnedHeader("Content-Length"))
+	assert.True(t, IsSystemOwnedHeader("CONTENT-LENGTH"))
+	assert.True(t, IsSystemOwnedHeader("TRACEPARENT"))
+	assert.False(t, IsSystemOwnedHeader("authorization"))
+	assert.False(t, IsSystemOwnedHeader("Authorization"))
+	assert.False(t, IsSystemOwnedHeader(""))
+	assert.False(t, IsSystemOwnedHeader("X-"+strings.Repeat("A", 80)))
+	assert.False(t, IsSystemOwnedHeader("X-Üser-Data"))
+}
+
+var systemOwnedSink bool
+
+func BenchmarkIsSystemOwnedHeader(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		keys []string
+	}{
+		{"lowercase_hit", []string{"content-length", "traceparent", "baggage"}},
+		{"lowercase_miss", []string{"authorization", "content-type", "x-request-id"}},
+		{"mixed_case_hit", []string{"Content-Length", "Traceparent", "Baggage"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, key := range tc.keys {
+					systemOwnedSink = IsSystemOwnedHeader(key)
+				}
+			}
+		})
+	}
 }
