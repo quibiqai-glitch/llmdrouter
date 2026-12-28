@@ -273,11 +273,11 @@ jobs:
 
       # Ginkgo suites reject go test -count=2; proxy race runs count=1.
       - name: Race sidecar proxy package
-        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
+        if: always() && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true')
         run: go test -race -shuffle=on -count=1 -timeout=5m ./pkg/sidecar/proxy/...
 
       - name: Race benchmark bodies (1x smoke)
-        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
+        if: always() && (github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true')
         run: >-
           go test -race -run '^$' -bench . -benchtime=1x -timeout=5m
           ./pkg/kvcache/kvblock/...
