@@ -1466,3 +1466,58 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 		})
 	}
 }
+
+// Probe57: depth-boundary + duplicate-key/invalid-UTF8 acceptance probe.
+// Results are reported as benchmark metrics (1 = accepted).
+func BenchmarkExtractUsageProbe57(b *testing.B) {
+	type shape struct{ name, body string }
+	var shapes []shape
+	for _, n := range []int{9998, 9999, 10000, 10001} {
+		shapes = append(shapes, shape{"content" + itoa57(n),
+			`{"content":` + strings.Repeat("[", n) + strings.Repeat("]", n) + `,"usage":{"input_tokens":5,"output_tokens":1}}`})
+	}
+	for _, n := range []int{9996, 9997, 9998, 9999, 10000} {
+		shapes = append(shapes, shape{"usage" + itoa57(n),
+			`{"usage":{"x":` + strings.Repeat("[", n) + strings.Repeat("]", n) + `,"input_tokens":5,"output_tokens":1}}`})
+	}
+	shapes = append(shapes,
+		shape{"dupextra", `{"usage":{"x":{"a":1,"a":2},"input_tokens":5,"output_tokens":1}}`},
+		shape{"dupcountobj", `{"usage":{"input_tokens":{"a":1,"a":2},"output_tokens":1}}`},
+		shape{"utf8extra", "{\"usage\":{\"x\":\"\xff\",\"input_tokens\":5,\"output_tokens\":1}}"},
+		shape{"utf8countobj", "{\"usage\":{\"input_tokens\":{\"a\":\"\xff\"},\"output_tokens\":1}}"},
+	)
+	type res struct{ accept, prompt, completion float64 }
+	results := make([]res, len(shapes))
+	for i, s := range shapes {
+		got, err := extractUsage([]byte(s.body))
+		if err == nil {
+			results[i].accept = 1
+			if got != nil {
+				results[i].prompt = float64(got.PromptTokens)
+				results[i].completion = float64(got.CompletionTokens)
+			}
+		}
+	}
+	for b.Loop() {
+		_, _ = extractUsage([]byte(`{"usage":{"input_tokens":5}}`))
+	}
+	for i, s := range shapes {
+		b.ReportMetric(results[i].accept, s.name+"_accept")
+		b.ReportMetric(results[i].prompt, s.name+"_prompt")
+		b.ReportMetric(results[i].completion, s.name+"_completion")
+	}
+}
+
+func itoa57(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [8]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
