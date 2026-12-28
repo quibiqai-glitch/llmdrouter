@@ -39,6 +39,8 @@ type cachedTokensUsageRewriter struct {
 	// observeOverflow is set once a passthrough JSON body exceeds
 	// maxObserveBytes; the copy is dropped and nothing is observed.
 	observeOverflow bool
+	// rewriteOverflow: non-streaming body past maxObserveBytes, forwarded unchanged.
+	rewriteOverflow bool
 	wroteHeader     bool
 	streaming       bool
 	streamBuffer    []byte
@@ -150,6 +152,20 @@ func (r *cachedTokensUsageRewriter) write(next httpsnoop.WriteFunc, body []byte)
 	if !r.streaming {
 		// ReverseProxy may split one JSON document across many Write calls; it is
 		// parsed once, by flushJSONBuffer.
+		if r.rewriteOverflow {
+			// A failed spill can leave an unforwarded prefix remainder; it
+			// goes first, or the byte order breaks. If that drain fails
+			// again, body is reported consumed and dropped, not retained:
+			// keeping it would defeat the cap, and the response is
+			// already partly committed downstream.
+			if err := r.forwardJSONPrefix(next); err != nil {
+				return len(body), err
+			}
+			return next(body)
+		}
+		if len(r.jsonBuffer)+len(body) > maxObserveBytes {
+			return r.spillJSONBuffer(next, body)
+		}
 		r.jsonBuffer = append(r.jsonBuffer, body...)
 		return len(body), nil
 	}
@@ -185,16 +201,73 @@ func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Re
 		return n, nil
 	}
 
-	// Non-streaming JSON must be complete before we can safely rewrite usage.
-	body, err := io.ReadAll(src)
+	// Non-streaming JSON must be complete before we can safely rewrite usage, so
+	// collect it through write in bounded chunks; past the cap it spills verbatim.
+	// The count's meaning depends on where a downstream write fails past the
+	// cap: a prefix-forward failure counts bytes read from src, crossing chunk
+	// included (write reports it consumed); a crossing-body forward failure
+	// counts bytes committed downstream, excluding the unforwarded remainder
+	// of a chunk already read from src, which cannot be retried through
+	// ReadFrom. Direct Write callers can retry that remainder: spill returns
+	// the downstream count and error faithfully there.
+	prefix := len(r.jsonBuffer)
+	n, err := io.CopyBuffer(cachedTokensStreamWriter{write: r.write, forward: next}, src, make([]byte, 8<<10))
 	if err != nil {
-		return 0, err
+		if !r.rewriteOverflow {
+			// Nothing forwarded yet; keep pre-call bytes, as the whole-body read did.
+			r.jsonBuffer = r.jsonBuffer[:prefix]
+			return 0, err
+		}
+		return n, err
 	}
-	r.jsonBuffer = append(r.jsonBuffer, body...)
-	if err := r.flushJSONBuffer(next); err != nil {
-		return 0, err
+	if !r.rewriteOverflow {
+		if err := r.flushJSONBuffer(next); err != nil {
+			return 0, err
+		}
 	}
-	return int64(len(body)), nil
+	return n, nil
+}
+
+// spillJSONBuffer forwards the buffered prefix and then body unchanged,
+// dropping the stale Content-Length before the first forwarded byte. If the
+// prefix forward fails or writes short, body is reported consumed with the
+// error and is not forwarded: the response is already partly committed, so
+// retrying body would duplicate or reorder bytes. The unforwarded prefix
+// remainder is retained and forwarded before the next Write, or by the flush.
+// If the prefix succeeds, body's downstream count and error are returned
+// faithfully, so a direct Write caller may retry body[n:].
+func (r *cachedTokensUsageRewriter) spillJSONBuffer(next httpsnoop.WriteFunc, body []byte) (int, error) {
+	r.rewriteOverflow = true
+	if !r.wroteHeader {
+		r.header.Del("Content-Length")
+	}
+	if err := r.forwardJSONPrefix(next); err != nil {
+		return len(body), err
+	}
+	return next(body)
+}
+
+// forwardJSONPrefix forwards the buffered prefix verbatim, retaining any
+// unforwarded remainder in jsonBuffer. A short write with no error is
+// io.ErrShortWrite, never silent loss. The remainder is copied, so a small
+// remainder does not pin the whole prefix allocation.
+func (r *cachedTokensUsageRewriter) forwardJSONPrefix(next httpsnoop.WriteFunc) error {
+	prefix := r.jsonBuffer
+	r.jsonBuffer = nil
+	if len(prefix) == 0 {
+		return nil
+	}
+	n, err := next(prefix)
+	if n < 0 {
+		n = 0
+	}
+	if n < len(prefix) {
+		r.jsonBuffer = append([]byte(nil), prefix[n:]...)
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	return err
 }
 
 type cachedTokensStreamWriter struct {
@@ -315,6 +388,11 @@ func (r *cachedTokensUsageRewriter) flushSSEBuffer(next httpsnoop.WriteFunc) err
 }
 
 func (r *cachedTokensUsageRewriter) flushJSONBuffer(next httpsnoop.WriteFunc) error {
+	if r.rewriteOverflow {
+		// Already spilled verbatim; only a prefix remainder retained by a
+		// failed spill can remain, and it is never rewritten.
+		return r.forwardJSONPrefix(next)
+	}
 	if len(r.jsonBuffer) == 0 {
 		return nil
 	}
