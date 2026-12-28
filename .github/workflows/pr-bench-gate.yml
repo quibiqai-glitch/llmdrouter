@@ -12,25 +12,48 @@ on:
       - 'go.sum'
       - 'hack/bench-gate.sh'
       - 'hack/bench_gate_check.py'
+      - 'hack/test_bench_gate_check.py'
       - 'hack/select_bench_packages.py'
       - 'hack/bench_report.py'
       - '.github/workflows/pr-bench-gate.yml'
   workflow_dispatch:
     inputs:
       base_ref:
-        description: 'Base ref to compare against'
+        description: 'Base ref (claim runs: pass a full commit SHA)'
         required: true
         default: 'main'
-      rounds:
-        description: 'Samples per side (20+ before claiming a speedup)'
+      mode:
+        description: 'ab compares base_ref to head; aa is head vs itself'
+        type: choice
         required: true
-        default: '10'
+        default: 'ab'
+        options:
+          - ab
+          - aa
+      claim:
+        description: 'Claim run: hard B/op gate; needs rounds>=21, benchtime>=500ms'
+        type: boolean
+        required: false
+        default: false
+      extra_selection:
+        description: 'Item benches pkg|regex, space-separated; each regex must match a bench on both sides or the gate fails (dispatch has no PR diff)'
+        required: false
+        default: ''
+      rounds:
+        description: 'Rounds incl. 1 warmup (21 = 20 kept, claim-safe)'
+        required: true
+        default: '11'
       benchtime:
         description: 'Per-benchmark benchtime'
         required: true
         default: '100ms'
       trace:
         description: 'Capture execution traces in the profile pass'
+        type: boolean
+        required: false
+        default: false
+      profile:
+        description: 'Profile pass (dispatch only; PR runs stay off)'
         type: boolean
         required: false
         default: false
@@ -48,18 +71,20 @@ jobs:
     # official repository.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Claim: 17 core benches x 2 x 21 x 0.5s = 357s before compile,
+    # tail and escape passes; 10m risks a mid-run timeout kill.
+    timeout-minutes: ${{ (inputs.claim || fromJSON(inputs.rounds) >= 21) && 20 || 10 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: pr
           fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.base_ref || github.event.pull_request.base.sha }}
+          ref: ${{ inputs.mode == 'aa' && github.sha || inputs.base_ref || github.event.pull_request.base.sha }}
           path: base
           persist-credentials: false
 
@@ -69,6 +94,9 @@ jobs:
           cache-dependency-path: |
             pr/go.sum
             base/go.sum
+
+      - name: Bench gate checker unit tests
+        run: python3 -m unittest discover -s pr/hack -p 'test_bench_gate_check.py'
 
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
@@ -81,13 +109,30 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          set -o pipefail
+          set +e
           pkgs=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
-            | python3 pr/hack/select_bench_packages.py --root pr --cap 3 || true)
+            | python3 pr/hack/select_bench_packages.py --root pr --cap 3 \
+              2>selector.err)
+          selector_status=$?
+          set -e
+          cat selector.err >&2
+          if [ "$selector_status" -eq 3 ]; then
+            echo "::error::changed benchmark packages exceed cap 3; split the PR or dispatch extra_selection per package - refusing to silently skip packages" >&2
+            exit 1
+          fi
+          if [ "$selector_status" -ne 0 ]; then
+            echo "::error::benchmark package selection failed (status $selector_status); refusing to gate an empty or partial selection" >&2
+            exit "$selector_status"
+          fi
           extra=""
           allow=""
           for raw in $pkgs; do
             pkg=${raw#./}; pkg=${pkg%/}
-            extra="$extra $pkg|Benchmark"
+            # Anchored by bench-gate.sh (^...$): Benchmark.* runs
+            # every bench in the package; plain Benchmark runs none
+            # and the checker now fails on the unmatched selection.
+            extra="$extra $pkg|Benchmark.*"
             allow="${allow:+$allow,}$pkg"
           done
           echo "EXTRA_SELECTION=$extra" >> "$GITHUB_ENV"
@@ -96,13 +141,21 @@ jobs:
 
       - name: Interleaved base/PR benchmarks
         env:
+          MODE: ${{ inputs.mode || 'ab' }}
+          CLAIM: ${{ inputs.claim && '1' || '0' }}
+          BASE_REF: ${{ inputs.mode == 'aa' && github.sha || inputs.base_ref || github.event.pull_request.base.sha }}
+          INPUT_EXTRA_SELECTION: ${{ inputs.extra_selection || '' }}
           ROUNDS: ${{ inputs.rounds || '11' }}
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
           TRACE: ${{ inputs.trace && '1' || '0' }}
-          PROFILE: '0' # demoted: rent budget exceeded in CI, dispatch only
+          PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile && '1' || '0' }}
         run: |
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"
+          HEAD_SHA=$(git -C pr rev-parse HEAD)
+          BASE_SHA=$(git -C base rev-parse HEAD)
+          export HEAD_SHA BASE_SHA
+          export EXTRA_SELECTION="${EXTRA_SELECTION:-$INPUT_EXTRA_SELECTION}"
           pr/hack/bench-gate.sh base pr bench-out
 
       - name: Publish summary
@@ -174,7 +227,7 @@ jobs:
     # only when their paths change, 30s per target.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -217,6 +270,7 @@ jobs:
           ./pkg/common/request/...
           ./pkg/common/testutils/...
           ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
+          ./pkg/sidecar/proxy/...
 
       - name: Race benchmark bodies (1x smoke)
         if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
@@ -226,6 +280,7 @@ jobs:
           ./pkg/epp/flowcontrol/queue/...
           ./pkg/common/request/...
           ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
+          ./pkg/sidecar/proxy/...
 
       - name: Fuzz request targets
         if: steps.filter.outputs.fuzz-request == 'true'
