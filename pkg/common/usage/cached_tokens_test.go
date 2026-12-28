@@ -1281,6 +1281,18 @@ func TestOptionsApply_MatchesResponseWriter(t *testing.T) {
 	}
 }
 
+const testMaxObserveBytes = 128
+
+// withTestMaxObserveBytes lowers the collect cap for one test and restores
+// it afterwards. Tests using it must not run in parallel: the cap is a
+// package variable.
+func withTestMaxObserveBytes(t *testing.T, capBytes int) {
+	t.Helper()
+	oldCap := maxObserveBytes
+	maxObserveBytes = capBytes
+	t.Cleanup(func() { maxObserveBytes = oldCap })
+}
+
 // paddedUsageBody returns a JSON document of exactly size bytes whose usage
 // block reports 49 cached tokens, so a rewrite to 7 is visible.
 func paddedUsageBody(size int) string {
@@ -1295,9 +1307,7 @@ func paddedUsageBody(size int) string {
 // later byte are forwarded unchanged before the flush, no count is injected,
 // and the observer is not called.
 func TestResponseWriter_NonStreamingRewriteCap(t *testing.T) {
-	oldCap := maxObserveBytes
-	maxObserveBytes = 128
-	defer func() { maxObserveBytes = oldCap }()
+	withTestMaxObserveBytes(t, testMaxObserveBytes)
 
 	tests := []struct {
 		name  string
@@ -1399,9 +1409,7 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 }
 
 func TestResponseWriter_NonStreamingRewriteCapReadFrom(t *testing.T) {
-	oldCap := maxObserveBytes
-	maxObserveBytes = 128
-	defer func() { maxObserveBytes = oldCap }()
+	withTestMaxObserveBytes(t, testMaxObserveBytes)
 
 	for _, size := range []int{maxObserveBytes, maxObserveBytes + 1, 4 * maxObserveBytes} {
 		body := paddedUsageBody(size)
@@ -1453,9 +1461,7 @@ func (r *failingReader) Read(p []byte) (int, error) {
 // Below the cap a read error forwards nothing, as the whole-body read did.
 // Past the cap the spilled bytes are already committed and stay verbatim.
 func TestResponseWriter_NonStreamingRewriteCapReadError(t *testing.T) {
-	oldCap := maxObserveBytes
-	maxObserveBytes = 128
-	defer func() { maxObserveBytes = oldCap }()
+	withTestMaxObserveBytes(t, testMaxObserveBytes)
 
 	for _, test := range []struct {
 		name string
@@ -1491,9 +1497,7 @@ func TestResponseWriter_NonStreamingRewriteCapReadError(t *testing.T) {
 // deleted; an explicit WriteHeader before spill keeps its status, and rewrite
 // mode deleted Content-Length there. At the cap the 201 body still rewrites.
 func TestResponseWriter_NonStreamingRewriteCapHeaders(t *testing.T) {
-	oldCap := maxObserveBytes
-	maxObserveBytes = 128
-	defer func() { maxObserveBytes = oldCap }()
+	withTestMaxObserveBytes(t, testMaxObserveBytes)
 
 	for _, test := range []struct {
 		name   string
@@ -1553,9 +1557,7 @@ func TestResponseWriter_NonStreamingRewriteCapHeaders(t *testing.T) {
 // The cap is gated on rewrite mode, not on one trigger: each option that can
 // change a byte buffers up to the cap and spills past it, alone or combined.
 func TestResponseWriter_NonStreamingRewriteCapTriggers(t *testing.T) {
-	oldCap := maxObserveBytes
-	maxObserveBytes = 128
-	defer func() { maxObserveBytes = oldCap }()
+	withTestMaxObserveBytes(t, testMaxObserveBytes)
 
 	observed := 0
 	onUsage := func(map[string]any) { observed++ }
@@ -1656,9 +1658,7 @@ func (w *spillFailWriter) ReadFrom(src io.Reader) (int64, error) {
 // before the next Write or by the flush. ReadFrom counts the crossing chunk
 // as read even when its forward fails.
 func TestResponseWriter_NonStreamingRewriteCapSpillWriteError(t *testing.T) {
-	oldCap := maxObserveBytes
-	maxObserveBytes = 128
-	defer func() { maxObserveBytes = oldCap }()
+	withTestMaxObserveBytes(t, testMaxObserveBytes)
 
 	body := paddedUsageBody(200)
 	t.Run("prefix_short_write_next_write_drains", func(t *testing.T) {
@@ -1813,4 +1813,23 @@ func TestResponseWriter_NonStreamingRewriteCapSpillWriteError(t *testing.T) {
 			t.Errorf("downstream = %q, want %q", downstream.String(), body)
 		}
 	})
+}
+
+// A small non-streaming body through ReadFrom: the copy scratch comes from
+// a pool, so this must not allocate an 8 KiB buffer per response. The
+// reader wrapper hides WriterTo so the copy-buffer path is exercised.
+func BenchmarkResponseWriterReadFromSmallJSON(b *testing.B) {
+	body := []byte(`{"choices":[],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}}`)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for i := 0; i < b.N; i++ {
+		writer, finalize := NewCachedTokensResponseWriter(httptest.NewRecorder(), 7, false)
+		src := struct{ io.Reader }{bytes.NewReader(body)}
+		if _, err := writer.(io.ReaderFrom).ReadFrom(src); err != nil {
+			b.Fatal(err)
+		}
+		if err := finalize(); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

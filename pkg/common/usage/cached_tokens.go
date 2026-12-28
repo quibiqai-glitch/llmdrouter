@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/felixge/httpsnoop"
 
@@ -52,6 +53,13 @@ type cachedTokensUsageRewriter struct {
 // usage block of an inference response sits at the end, so a partial copy
 // cannot be read. A variable so tests can lower it.
 var maxObserveBytes = 32 << 20
+
+// readFromScratchPool reuses the non-streaming ReadFrom copy buffer so a
+// small body (or a WriterTo source that never touches it) does not pay an
+// 8 KiB allocation per response.
+var readFromScratchPool = sync.Pool{
+	New: func() any { return make([]byte, 8<<10) },
+}
 
 // Options selects what the response writer does with the usage blocks it sees.
 type Options struct {
@@ -211,7 +219,12 @@ func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Re
 	// ReadFrom. Direct Write callers can retry that remainder: spill returns
 	// the downstream count and error faithfully there.
 	prefix := len(r.jsonBuffer)
-	n, err := io.CopyBuffer(cachedTokensStreamWriter{write: r.write, forward: next}, src, make([]byte, 8<<10))
+	scratch := readFromScratchPool.Get().([]byte)
+	defer func() {
+		clear(scratch)
+		readFromScratchPool.Put(scratch)
+	}()
+	n, err := io.CopyBuffer(cachedTokensStreamWriter{write: r.write, forward: next}, src, scratch)
 	if err != nil {
 		if !r.rewriteOverflow {
 			// Nothing forwarded yet; keep pre-call bytes, as the whole-body read did.
