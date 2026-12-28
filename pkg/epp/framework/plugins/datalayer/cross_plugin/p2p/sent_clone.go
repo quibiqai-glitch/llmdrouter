@@ -83,6 +83,17 @@ func opaqueValueType(t reflect.Type) bool {
 		reflect.PointerTo(t).Implements(encodedValueType)
 }
 
+// nilPointerValue reports whether value is a typed nil pointer. Such a
+// value is a non-nil Cloneable interface, so a plain value == nil check
+// misses it, yet Encode and Clone implementations may dereference the
+// receiver and panic. Callers must treat it as a nil value and never call
+// methods on it. Nil maps and slices are not rejected: they are legitimate
+// encodable values whose Clone does not dereference a receiver.
+func nilPointerValue(value fwkdl.Cloneable) bool {
+	v := reflect.ValueOf(value)
+	return v.Kind() == reflect.Pointer && v.IsNil()
+}
+
 // unchangedSinceSent reports whether value is equal to the clone of the
 // value last sent and gob would encode both to the same bytes.
 func unchangedSinceSent(value, prev fwkdl.Cloneable) bool {
