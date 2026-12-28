@@ -559,3 +559,58 @@ func BenchmarkCancelMarkAndPrune(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkCancelChurnCompaction cancels past the compaction threshold
+// (k > n/2), so the amortised DeleteFunc scan under the lock is included,
+// unlike the k=n/2 shapes above which never compact.
+func BenchmarkCancelChurnCompaction(b *testing.B) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	for _, tc := range []struct {
+		name string
+		n, k int
+	}{
+		{name: "n1000_k900", n: 1000, k: 900},
+		{name: "n1000_k999", n: 1000, k: 999},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				entries := group(tc.n, []prefixhash.BlockHash{1, 2, 3}, replicas)
+				live := tc.n
+				var mu sync.Mutex
+				b.StartTimer()
+				for i := 0; i < tc.k; i++ {
+					mu.Lock()
+					if !entries[i].cancelled.Swap(true) {
+						live--
+						if len(entries) > 2*live {
+							entries = slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
+						}
+					}
+					mu.Unlock()
+				}
+				_ = entries
+			}
+		})
+	}
+}
+
+// BenchmarkCancelEnqueueContention measures lock hold time when
+// cancellations race enqueues on the same batch mutex.
+func BenchmarkCancelEnqueueContention(b *testing.B) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	entries := group(1000, []prefixhash.BlockHash{1, 2, 3}, replicas)
+	var mu sync.Mutex
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			mu.Lock()
+			entries[i%len(entries)].cancelled.Swap(true)
+			mu.Unlock()
+			i++
+		}
+	})
+}
