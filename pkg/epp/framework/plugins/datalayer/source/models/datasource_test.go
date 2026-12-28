@@ -25,6 +25,7 @@ import (
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -193,7 +194,7 @@ func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	srv.Listener = ln // all loopback: two-host case uses 127.0.0.1 + 127.0.0.2
 	srv.Start()
 	defer srv.Close()
-	host, port := "127.0.0.1", fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+	host, port := "127.0.0.1", strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 
 	ranks := func(host, port string, n int) []*fwkdl.EndpointMetadata {
 		metas := make([]*fwkdl.EndpointMetadata, n)
@@ -245,7 +246,7 @@ func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 		assert.False(t, ok, escape)
 		assert.Equal(t, int32(24), pollSlots(src, metas8, 3), escape+": escape restores per-rank fetches")
 	}
-	assert.Equal(t, int32(1), pollSlots(mk(`{"interval":"200ms","sharedScrapeTTL":"100ms"}`), metas8, 1),
+	assert.Equal(t, int32(1), pollSlots(mk(`{"interval":"20s","sharedScrapeTTL":"10s"}`), metas8, 1),
 		"explicit TTL honoured, not upgraded to auto")
 	assert.Equal(t, int32(3), pollSlots(mk(`{}`), metas8[:1], 3), "lone rank fetches per slot, as without sharing")
 	twoHosts := append(ranks("127.0.0.1", port, 4), ranks("127.0.0.2", port, 4)...)
@@ -258,7 +259,7 @@ func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	assert.Equal(t, int32(3), pollSlots(responder, metas8, 3), "responder default source shares")
 
 	// One port per rank: distinct URLs never share.
-	var perRank []*fwkdl.EndpointMetadata
+	perRank := make([]*fwkdl.EndpointMetadata, 0, 8)
 	for range 8 {
 		one := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 			hits.Add(1)

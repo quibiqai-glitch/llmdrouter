@@ -288,7 +288,7 @@ func TestDCGMDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	srv.Listener = ln // all loopback: two-host case uses 127.0.0.1 + 127.0.0.2
 	srv.Start()
 	defer srv.Close()
-	host, port := "127.0.0.1", fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+	host, port := "127.0.0.1", strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 
 	ranks := func(host string, n int) []*fwkdl.EndpointMetadata {
 		metas := make([]*fwkdl.EndpointMetadata, n)
