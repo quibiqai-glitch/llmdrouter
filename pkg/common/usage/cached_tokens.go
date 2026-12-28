@@ -80,6 +80,40 @@ type Options struct {
 	// chunk that carries usage and no choices, for a stream whose include_usage
 	// the coordinator added itself so the client never asked for that frame.
 	DropUsageOnlyFrame bool
+	// OnSpill, when set, is called at most once per response when a
+	// non-streaming body exceeds the collect cap and is forwarded
+	// verbatim without usage rewriting (SpillRewrite) or observation
+	// (SpillPassthrough). It runs synchronously on the write path and
+	// must not block or panic; it receives no body bytes or lengths.
+	// Callers typically increment a counter so the count loss past the
+	// cap is visible in production. Nil is a no-op.
+	OnSpill func(SpillKind)
+}
+
+// SpillKind identifies which collect path a body past the cap took.
+type SpillKind int
+
+const (
+	// SpillRewrite: a rewriting writer forwarded the body verbatim;
+	// cached-token counts were not injected or observed.
+	SpillRewrite SpillKind = iota
+	// SpillPassthrough: a passthrough writer dropped its observer copy;
+	// the body was forwarded unchanged, as it always is.
+	SpillPassthrough
+)
+
+// String returns the metric label value for the spill kind.
+func (k SpillKind) String() string {
+	if k == SpillPassthrough {
+		return "passthrough"
+	}
+	return "rewrite"
+}
+
+func (r *cachedTokensUsageRewriter) spill(kind SpillKind) {
+	if r.opts.OnSpill != nil {
+		r.opts.OnSpill(kind)
+	}
 }
 
 // usageKey is the JSON key that must be present before a frame can carry usage.
@@ -255,6 +289,7 @@ func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Re
 // faithfully, so a direct Write caller may retry body[n:].
 func (r *cachedTokensUsageRewriter) spillJSONBuffer(next httpsnoop.WriteFunc, body []byte) (int, error) {
 	r.rewriteOverflow = true
+	r.spill(SpillRewrite)
 	if !r.wroteHeader {
 		r.header.Del("Content-Length")
 	}
@@ -306,6 +341,7 @@ func (r *cachedTokensUsageRewriter) writePassthrough(next httpsnoop.WriteFunc, b
 	} else if !r.observeOverflow {
 		if len(r.jsonBuffer)+len(body) > maxObserveBytes {
 			r.observeOverflow = true
+			r.spill(SpillPassthrough)
 			r.jsonBuffer = nil
 		} else {
 			r.jsonBuffer = append(r.jsonBuffer, body...)
