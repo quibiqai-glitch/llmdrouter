@@ -1177,7 +1177,7 @@ func TestTokensToKVBlockKeysAllocations(t *testing.T) {
 		algorithm string
 		maxAllocs float64
 	}{
-		{kvblock.HashAlgorithmCBORFNV, 2.5},
+		{kvblock.HashAlgorithmCBORFNV, 1.5},
 		{kvblock.HashAlgorithmXXH64, 1.5},
 	} {
 		t.Run(tc.algorithm, func(t *testing.T) {
