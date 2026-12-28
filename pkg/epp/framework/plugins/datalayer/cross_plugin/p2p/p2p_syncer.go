@@ -679,7 +679,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	}
 
 	var values map[string][]byte
-	var live map[string]fwkdl.Cloneable
+	var clones map[string]fwkdl.Cloneable
 	var unheld []string
 	var prototype fwkdl.Cloneable
 	for i, endpointID := range endpointIDs {
@@ -703,10 +703,11 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		// an unchanged republication because a fresh gob encoder
 		// re-derives and re-sends the type descriptor for every value.
 		// unchangedSinceSent rejects values whose encoding can differ
-		// despite DeepEqual: GobEncoder and EncodedValue implementations
-		// can encode state DeepEqual does not see, and gob can preserve
-		// the sign of a zero float that DeepEqual equates. Those values
-		// take the encode path and are suppressed by the byte
+		// despite DeepEqual: GobEncoder, BinaryMarshaler and EncodedValue
+		// implementations can encode state DeepEqual does not see, gob
+		// can preserve the sign of a zero float or complex part that
+		// DeepEqual equates, and map keys are not compared sign by sign.
+		// Those values take the encode path and are suppressed by the byte
 		// comparison only when the bytes match. Values containing NaN
 		// are never DeepEqual and likewise fall through.
 		if prev := recent[i]; prev != nil && prev.value != nil && unchangedSinceSent(value, prev.value) {
@@ -731,10 +732,14 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		}
 		if values == nil {
 			values = make(map[string][]byte)
-			live = make(map[string]fwkdl.Cloneable)
+			clones = make(map[string]fwkdl.Cloneable)
 		}
 		values[endpointID] = data
-		live[endpointID] = value
+		// Clone now, while the value still matches the bytes just
+		// encoded: cloning after the rest of the batch would retain
+		// any mutation made in between as if it had been sent. The
+		// clone is discarded below if framing the value fails.
+		clones[endpointID] = value.Clone()
 	}
 
 	if len(unheld) > 0 {
@@ -763,7 +768,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	var queued int
 	if s.protocolVersion == protocolVersionV2 {
 		jobs, v1Msgs, recordFailures := s.encodeValuesV2(spec.StateKey, values, failures)
-		clones := cloneSentValues(live, recordFailures)
+		clones := sentClones(clones, recordFailures)
 		// A delete must see the snapshot in both sent and the v2 queues.
 		s.sendMu.Lock()
 		queued = s.recordSentLocked(spec.StateKey, values, clones, recordFailures, now)
@@ -778,7 +783,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			msgs = append(msgs, msg)
 			return nil
 		})
-		queued = s.recordSent(spec.StateKey, values, cloneSentValues(live, failures), failures, now)
+		queued = s.recordSent(spec.StateKey, values, sentClones(clones, failures), failures, now)
 		for _, msg := range msgs {
 			s.enqueue(msg)
 		}
