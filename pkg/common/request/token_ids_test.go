@@ -131,8 +131,15 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 		`[2.5e-324]`, `[-5e-324]`, `[-12345.0]`,
 		`[123456789012345678901234567890.0]`, `[ 12345.0 , 1e2 ]`,
 		`[0e99999999999999999999]`,
-		// Numbers the decoded oracle cannot unmarshal at all.
-		`[1e999]`, `[1e-999]`, `[-1e-999]`, `[1e309]`,
+		// Underflow boundary: the decoded oracle holds 1e-308/1e-320/
+		// 5e-324 as non-integral (sub)normals and rounds 1e-324,
+		// 2e-324, 1e-999 and -1e-999 to zero, which reads as token 0;
+		// 3e-324 rounds up to the minimum subnormal. A raw read that
+		// rejects underflow as a range error fails here.
+		`[1e-308]`, `[1e-320]`, `[1e-324]`, `[2e-324]`, `[3e-324]`,
+		`[1e-999]`, `[-1e-999]`,
+		// Numbers the decoded oracle cannot unmarshal at all: overflow.
+		`[1e999]`, `[1e309]`, `[1.8e308]`, `[-1e999]`,
 	}
 	for i, input := range corpus {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
@@ -177,7 +184,7 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 	// synthesized cannot-unmarshal text for out-of-range numbers.
 	for input, want := range map[string]string{
 		`[1e999]`:               "token id at index 0: json: cannot unmarshal number 1e999 into Go value of type interface {}",
-		`[1e-999]`:              "token id at index 0: json: cannot unmarshal number 1e-999 into Go value of type interface {}",
+		`[5e-324]`:              "token id at index 0: expected non-negative integer, got 5e-324",
 		`[1.5]`:                 "token id at index 0: expected non-negative integer, got 1.5",
 		`[-1.0]`:                "token id at index 0: expected non-negative integer, got -1",
 		`[9223372036854775807]`: "token id at index 0: expected non-negative integer, got 9.223372036854776e+18",
@@ -187,6 +194,17 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 		_, err := ParseTokenIDList([]byte(input))
 		if err == nil || err.Error() != want {
 			t.Fatalf("ParseTokenIDList(%s) err = %v, want %q", input, err, want)
+		}
+	}
+	// Underflow to zero is accepted exactly as decoded: these read as
+	// token 0 and classify as token arrays, not as range errors.
+	for _, input := range []string{`[1e-324]`, `[0e-999]`, `[1e-999]`, `[-1e-999]`} {
+		ids, err := ParseTokenIDList([]byte(input))
+		if err != nil || len(ids) != 1 || ids[0] != 0 {
+			t.Fatalf("ParseTokenIDList(%s) = %v, %v; want [0], nil", input, ids, err)
+		}
+		if IsExternalTextRoute(APITypeCompletions, json.RawMessage(input)) {
+			t.Fatalf("raw classification of %s = external text, want token array", input)
 		}
 	}
 	// Trailing data after the closing bracket is rejected; trailing
@@ -276,7 +294,12 @@ func TestRawPromptClassificationParity(t *testing.T) {
 		`[12345.0]`, `[1.2345e4]`, `[1200.0]`, `[0.001e5]`, `[-12345.0]`,
 		`[4294967295.5]`, `[9223372036854775296]`, `[5e-324]`,
 		`[[12345.0],[1e2]]`, `[0e99999999999999999999]`,
-		`[1e999]`, `[1e-999]`, `[-1e-999]`, `[1e309]`,
+		// Underflow boundary (see parse corpus): subnormals are not
+		// token arrays, underflow-to-zero forms are.
+		`[1e-308]`, `[1e-320]`, `[1e-324]`, `[0e-999]`,
+		`[1e-999]`, `[-1e-999]`,
+		// Overflow: never a token array.
+		`[1e999]`, `[1e309]`, `[-1e999]`,
 	}
 	for i, input := range corpus {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {

@@ -115,7 +115,7 @@ const maxFastTokenID = min(math.MaxInt, math.MaxUint32)
 
 // parseRawTokenID reads the element at data[i] as a token ID, returning the
 // offset just past it. Plain decimal integers are scanned digit by digit;
-// every other element is read by parseRawNumber and NonNegativeInt, which
+// every other element is read by parseRawNumber and nonNegativeIntFloat, which
 // keeps values and error text identical to ParseTokenIDs without decoding
 // the element into a boxed value.
 func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
@@ -158,7 +158,7 @@ func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 		// encoding/json's unmarshal text, reproduced here exactly.
 		return 0, 0, fmt.Errorf("token id at index %d: json: cannot unmarshal number %s into Go value of type interface {}", index, data[i:end])
 	}
-	n, err := NonNegativeInt(f)
+	n, err := nonNegativeIntFloat(f)
 	if err != nil {
 		return 0, 0, fmt.Errorf("token id at index %d: %w", index, err)
 	}
@@ -225,7 +225,7 @@ func IsJSONNull(v any) bool {
 }
 
 // rawNonNegativeInt reports whether the raw JSON value is a number
-// NonNegativeInt accepts. Prompt classification has no uint32 cap:
+// NonNegativeInt accepts, read without boxing it into an any. Prompt classification has no uint32 cap:
 // [4294967296] is a token array for routing.
 func rawNonNegativeInt(data []byte) bool {
 	i := skipJSONSpace(data, 0)
@@ -247,8 +247,21 @@ func rawNonNegativeInt(data []byte) bool {
 	if err != nil {
 		return false
 	}
-	_, err = NonNegativeInt(f)
+	_, err = nonNegativeIntFloat(f)
 	return err == nil
+}
+
+// nonNegativeIntFloat is NonNegativeInt's float64 case without the any
+// parameter: passing f to NonNegativeInt(any) boxes it, one allocation per
+// element on the raw paths. The bound and error text are identical to
+// nonNegativeFloatToInt, including -0 reading as 0.
+func nonNegativeIntFloat(f float64) (int, error) {
+	// float64 cannot represent MaxInt exactly (on 64-bit it rounds up to
+	// 2^63), so the bound is the first float64 past MaxInt.
+	if f < 0 || f != math.Trunc(f) || f >= float64(1<<(strconv.IntSize-1)) {
+		return 0, fmt.Errorf("expected non-negative integer, got %v", f)
+	}
+	return int(f), nil
 }
 
 // parseRawNumber reads a raw JSON number element as the float64 the decoded
@@ -256,7 +269,10 @@ func rawNonNegativeInt(data []byte) bool {
 // exactly representable non-negative integer, so float64 rounding is the
 // identity; everything else falls back to ParseFloat over a zero-copy view
 // of the bytes, which keeps value, rounding and range errors identical to
-// the decoded oracle.
+// the decoded oracle. Underflow is part of that parity: ParseFloat returns
+// 0 (or a subnormal) with no error below the float64 range, exactly as the
+// decoded read holds it, so 1e-999 reads as token 0 and 5e-324 as a
+// non-integral subnormal; only overflow is a range error.
 func parseRawNumber(data []byte) (float64, error) {
 	b := bytes.TrimSpace(data)
 	if n, ok := exactRawNonNegativeInt(b); ok {
