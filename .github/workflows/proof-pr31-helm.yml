@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f56682f175ba1cd6203e129e3200bed68b881695
+          ref: 9bd49c5f7bd64b920859c8b90adf67ba437d27c5
           path: head
       - uses: actions/checkout@v4
         with:
