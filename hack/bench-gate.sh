@@ -82,13 +82,15 @@ done
 # labelled claim is a broken measurement, not a warn-only run.
 if [ "$CLAIM" = 1 ]; then
   [ "$MODE" = ab ] || { echo "claim requires MODE=ab" >&2; exit 2; }
-  [ "$ROUNDS" -ge 21 ] || { echo "claim requires ROUNDS>=21" >&2; exit 2; }
-  case "$BENCHTIME" in
-    *ms) bt_ms=${BENCHTIME%ms}; case "$bt_ms" in ''|*[!0-9]*) bt_ms=0;; esac;;
-    *s) bt_s=${BENCHTIME%s}
-        case "$bt_s" in ''|*[!0-9]*) bt_ms=0;; *) bt_ms=$((bt_s * 1000));; esac;;
-    *) bt_ms=0;;
-  esac
+  [ "$((ROUNDS - WARMUP_ROUNDS))" -ge 20 ] || {
+    echo "claim requires at least 20 kept rounds (ROUNDS-WARMUP_ROUNDS)" >&2; exit 2; }
+  # Go duration syntax: 500ms, 0.5s, 1s, 1.5s, 1m all valid -benchtime.
+  bt_ms=$(awk -v d="$BENCHTIME" 'BEGIN {
+    if (d ~ /^[0-9]+(\.[0-9]+)?ms$/) { sub(/ms$/, "", d); print d + 0 }
+    else if (d ~ /^[0-9]+(\.[0-9]+)?s$/) { sub(/s$/, "", d); print d * 1000 }
+    else if (d ~ /^[0-9]+(\.[0-9]+)?m$/) { sub(/m$/, "", d); print d * 60000 }
+    else print 0 }')
+  bt_ms=${bt_ms%.*}
   [ "$bt_ms" -ge 500 ] || { echo "claim requires BENCHTIME>=500ms" >&2; exit 2; }
 fi
 if [ "$MODE" = aa ]; then
@@ -133,19 +135,26 @@ if [ -n "$EXTRA_SELECTION" ]; then
   for entry in $EXTRA_SELECTION; do
     case "$entry" in *"|"*) ;; *) echo "bad EXTRA_SELECTION entry: $entry" >&2; exit 2;; esac
     extra_count=$((extra_count + 1))
-    dup=0
-    for core in "${SELECTION[@]}"; do
-      [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
-    done
-    if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then
-      SELECTION+=("$entry")
+    if [ "$extra_count" -le 3 ]; then
+      dup_idx=-1
+      for i in "${!SELECTION[@]}"; do
+        [ "${SELECTION[$i]%%|*}" = "${entry%%|*}" ] && dup_idx=$i
+      done
+      if [ "$dup_idx" -ge 0 ]; then
+        # Core package: merge the requested regexes into the core
+        # entry so they actually run; dropping them would let the
+        # checker pass on the core benches alone.
+        SELECTION[$dup_idx]="${SELECTION[$dup_idx]}|${entry#*|}"
+      else
+        SELECTION+=("$entry")
+      fi
       extra_added=$((extra_added + 1))
     fi
   done
   # Dropped entries (cap 3, core-duplicate package) are not silent:
   # every requested entry goes to the checker, which fails unless
   # each regex matched a bench that ran on both sides.
-  echo "extra selection: $extra_count requested, $extra_added added (cap 3, core-duplicate packages skipped); checker verifies every requested regex matched"
+  echo "extra selection: $extra_count requested, $extra_added added (cap 3, core packages merged); checker verifies every requested regex matched"
 fi
 
 mkdir -p "$OUT_DIR"

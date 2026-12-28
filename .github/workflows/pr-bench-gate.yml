@@ -110,7 +110,13 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           pkgs=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
-            | python3 pr/hack/select_bench_packages.py --root pr --cap 3 || true)
+            | python3 pr/hack/select_bench_packages.py --root pr --cap 3 \
+              2>selector.err || true)
+          if grep -q 'capped at' selector.err; then
+            cat selector.err >&2
+            echo "::error::changed benchmark packages exceed cap 3; split the PR or dispatch extra_selection per package - refusing to silently skip packages" >&2
+            exit 1
+          fi
           extra=""
           allow=""
           for raw in $pkgs; do
@@ -129,7 +135,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode || 'ab' }}
           CLAIM: ${{ inputs.claim && '1' || '0' }}
-          BASE_REF: ${{ inputs.base_ref || github.event.pull_request.base.sha }}
+          BASE_REF: ${{ inputs.mode == 'aa' && github.sha || inputs.base_ref || github.event.pull_request.base.sha }}
           INPUT_EXTRA_SELECTION: ${{ inputs.extra_selection || '' }}
           ROUNDS: ${{ inputs.rounds || '11' }}
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}

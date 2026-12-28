@@ -245,6 +245,7 @@ class TestAaNsVerdict(unittest.TestCase):
         self.assertIn("1 CV", line)
         self.assertNotIn("0.0%", line)
         self.assertNotIn("flat;", line)
+        self.assertNotIn("worst |median delta|", line)
 
     def test_measured_reports_worst_delta_and_max_cv(self):
         rows = verdicts(bench_text([100, 102, 98]),
@@ -399,6 +400,29 @@ class TestMainVerdictPaths(unittest.TestCase):
         self.assertIn("-> 0 bench(es): NONE (bad regex:", out)
         self.assertIn("A/A ns verdict:", out)
         self.assertNotIn("Traceback", err)
+
+    def test_bad_first_valid_second_and_regexless_main(self):
+        # Bad regex first must not skip the valid second regex, and
+        # a regex-less entry must report, not crash.
+        rc, out, err = self.run_main(
+            BASE, BASE,
+            ["--mode", "aa", "--require-selection",
+             f"{KV}|Benchmark[|BenchmarkLookup",
+             "--require-selection", KV])
+        self.assertEqual(rc, 1)
+        self.assertIn("bad regex", err)
+        self.assertIn("BenchmarkLookup", out)
+        self.assertIn("no regex given", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_go_quoted_regex_and_bad_regex_no_rows(self):
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=[f"{KV}|\\QBenchmarkLookup\\E"])
+        self.assertEqual(failures, [])
+        failures, _, _, _ = compare(
+            BASE, BASE, require_selection=["pkg/absent|Benchmark["])
+        self.assertTrue(any("bad regex" in f for f in failures))
 
     def test_unmatched_require_selection_fails_main(self):
         rc, out, err = self.run_main(

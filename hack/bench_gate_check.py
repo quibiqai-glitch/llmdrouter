@@ -95,6 +95,27 @@ def _pooled_mad(base_vals, base_med, pr_vals, pr_med):
     return statistics.median(deviations)
 
 
+def _go_regex(pattern):
+    """Translate Go-only regex syntax Python re rejects.
+
+    Go supports \\Q...\\E literal quoting; Python re does not.
+    Rewrite each quoted span as re.escape of its literal text.
+    """
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("\\Q", i):
+            end = pattern.find("\\E", i + 2)
+            if end == -1:
+                out.append(re.escape(pattern[i + 2:]))
+                break
+            out.append(re.escape(pattern[i + 2:end]))
+            i = end + 2
+        else:
+            out.append(pattern[i])
+            i += 1
+    return "".join(out)
+
+
 def _bench_name_matches(pattern, name):
     """True when a Go -test.bench pattern selects benchmark name.
 
@@ -106,7 +127,7 @@ def _bench_name_matches(pattern, name):
     name_parts = name.split("/")
     if len(pattern_parts) > len(name_parts):
         return False
-    return all(re.fullmatch(pat, part)
+    return all(re.fullmatch(_go_regex(pat), part)
                for pat, part in zip(pattern_parts, name_parts))
 
 
@@ -122,6 +143,10 @@ def selection_matches(entry, results):
     regexes = [r for r in rest.split("|") if r]
     matched = []
     for regex in regexes:
+        # Compile before filtering: a malformed regex is a bad
+        # regex even when the package has no parsed rows.
+        for part in regex.split("/"):
+            re.compile(_go_regex(part))
         names = sorted(
             name for (out_pkg, name) in results
             if (out_pkg == pkg or out_pkg.endswith("/" + pkg))
