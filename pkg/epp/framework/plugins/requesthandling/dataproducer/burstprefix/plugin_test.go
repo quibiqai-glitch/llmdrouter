@@ -18,6 +18,7 @@ package burstprefix
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -428,4 +429,52 @@ func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
 			assert.NotEmpty(t, p.assignedReplica(t, raw2))
 		})
 	})
+}
+
+func BenchmarkCancelMarkAndPrune(b *testing.B) {
+	for _, tc := range []struct{ name string; n, k int }{{"n50_k25", 50, 25}, {"n1000_k500", 1000, 500}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				entries := make([]*entry, tc.n)
+				for i := range entries {
+					entries[i] = &entry{}
+				}
+				var mu sync.Mutex
+				b.StartTimer()
+				for i := 0; i < tc.k; i++ {
+					e := entries[0]
+					mu.Lock()
+					entries = slices.DeleteFunc(entries, func(x *entry) bool { return x == e })
+					mu.Unlock()
+				}
+				_ = entries
+			}
+		})
+	}
+}
+
+func BenchmarkCancelChurnCompaction(b *testing.B) {
+	for _, tc := range []struct{ name string; n, k int }{{"n1000_k900", 1000, 900}, {"n1000_k999", 1000, 999}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				entries := make([]*entry, tc.n)
+				for i := range entries {
+					entries[i] = &entry{}
+				}
+				var mu sync.Mutex
+				b.StartTimer()
+				for i := 0; i < tc.k; i++ {
+					e := entries[0]
+					mu.Lock()
+					entries = slices.DeleteFunc(entries, func(x *entry) bool { return x == e })
+					mu.Unlock()
+				}
+				_ = entries
+			}
+		})
+	}
 }
