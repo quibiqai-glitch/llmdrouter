@@ -67,6 +67,35 @@ PROFILE=${PROFILE:-1}
 TRACE=${TRACE:-0}
 PROFILE_BENCHTIME=${PROFILE_BENCHTIME:-1s}
 PROFILE_BUDGET_S=${PROFILE_BUDGET_S:-120}
+MODE=${MODE:-ab}
+CLAIM=${CLAIM:-0}
+BASE_REF=${BASE_REF:-unknown}
+HEAD_SHA=${HEAD_SHA:-unknown}
+BASE_SHA=${BASE_SHA:-unknown}
+case "$MODE" in ab|aa) ;; *) echo "bad MODE: $MODE" >&2; exit 2;; esac
+case "$CLAIM" in 0|1) ;; *) echo "bad CLAIM: $CLAIM" >&2; exit 2;; esac
+for v in ROUNDS WARMUP_ROUNDS MIN_SAMPLES; do
+  case "${!v}" in ''|*[!0-9]*) echo "bad $v: ${!v}" >&2; exit 2;; esac
+done
+# Single claim derivation/validation site (workflow and local runs).
+# A claim needs 20 kept rounds and benchtime >= 500ms; anything else
+# labelled claim is a broken measurement, not a warn-only run.
+if [ "$CLAIM" = 1 ]; then
+  [ "$MODE" = ab ] || { echo "claim requires MODE=ab" >&2; exit 2; }
+  [ "$ROUNDS" -ge 21 ] || { echo "claim requires ROUNDS>=21" >&2; exit 2; }
+  case "$BENCHTIME" in
+    *ms) bt_ms=${BENCHTIME%ms}; case "$bt_ms" in ''|*[!0-9]*) bt_ms=0;; esac;;
+    *s) bt_s=${BENCHTIME%s}
+        case "$bt_s" in ''|*[!0-9]*) bt_ms=0;; *) bt_ms=$((bt_s * 1000));; esac;;
+    *) bt_ms=0;;
+  esac
+  [ "$bt_ms" -ge 500 ] || { echo "claim requires BENCHTIME>=500ms" >&2; exit 2; }
+fi
+if [ "$MODE" = aa ]; then
+  case "$HEAD_SHA" in ''|unknown) echo "aa requires HEAD_SHA" >&2; exit 2;; esac
+  [ "$HEAD_SHA" = "$BASE_SHA" ] || {
+    echo "mode=aa but head $HEAD_SHA != base $BASE_SHA" >&2; exit 2; }
+fi
 # EXTRA_SELECTION: space-separated pkg|regex entries from the changed-file
 # selector; capped at 3 so a wide PR cannot become the nightly suite.
 EXTRA_SELECTION=${EXTRA_SELECTION:-}
@@ -100,6 +129,7 @@ PROFILE_SELECTION=(
 
 if [ -n "$EXTRA_SELECTION" ]; then
   extra_count=0
+  extra_added=0
   for entry in $EXTRA_SELECTION; do
     case "$entry" in *"|"*) ;; *) echo "bad EXTRA_SELECTION entry: $entry" >&2; exit 2;; esac
     extra_count=$((extra_count + 1))
@@ -107,9 +137,15 @@ if [ -n "$EXTRA_SELECTION" ]; then
     for core in "${SELECTION[@]}"; do
       [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
     done
-    if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
+    if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then
+      SELECTION+=("$entry")
+      extra_added=$((extra_added + 1))
+    fi
   done
-  echo "extra selection: $extra_count changed-package entries (cap 3)"
+  # Dropped entries (cap 3, core-duplicate package) are not silent:
+  # every requested entry goes to the checker, which fails unless
+  # each regex matched a bench that ran on both sides.
+  echo "extra selection: $extra_count requested, $extra_added added (cap 3, core-duplicate packages skipped); checker verifies every requested regex matched"
 fi
 
 mkdir -p "$OUT_DIR"
@@ -223,6 +259,12 @@ fi
 {
   echo "## Interleaved benchmark gate"
   echo
+  echo "Mode: $MODE, claim: $CLAIM, base_ref: $BASE_REF, profile: $PROFILE"
+  echo "Extra selection (requested): ${EXTRA_SELECTION:-none (core benches only)}"
+  echo "Matched benches per requested regex are listed by the checker below; an unmatched regex fails the gate."
+  echo
+  echo "Head SHA: \`$HEAD_SHA\`, base SHA: \`$BASE_SHA\`"
+  echo
   echo "Rounds per side: $KEPT_ROUNDS kept ($WARMUP_ROUNDS warmup discarded), benchtime: $BENCHTIME, cpu: 1${PIN:+ (pinned to core 0)}, GOMAXPROCS=1"
   echo
   echo "Runner: CPU \`$CPU_MODEL\` ($(nproc 2>/dev/null || echo '?') cores, $(uname -m)), \`$GO_VERSION\`, GOMAXPROCS=$EFFECTIVE_GOMAXPROCS"
@@ -237,8 +279,13 @@ fi
   echo
 } >"$OUT_DIR/summary.md"
 
+checker_args=(--min-samples "$MIN_SAMPLES" --mode "$MODE")
+if [ "$CLAIM" = 1 ] || [ "$MODE" = aa ]; then checker_args+=(--fail-bop); fi
+for entry in $EXTRA_SELECTION; do
+  checker_args+=(--require-selection "$entry")
+done
 set +e
-python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
+python3 "$SCRIPT_DIR/bench_gate_check.py" "${checker_args[@]}" \
   "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
