@@ -208,6 +208,7 @@ func (r *cachedTokensUsageRewriter) write(next httpsnoop.WriteFunc, body []byte)
 		if len(r.jsonBuffer)+len(body) > maxObserveBytes {
 			return r.spillJSONBuffer(next, body)
 		}
+		r.growJSONBuffer(len(body))
 		r.jsonBuffer = append(r.jsonBuffer, body...)
 		return len(body), nil
 	}
@@ -220,6 +221,21 @@ func (r *cachedTokensUsageRewriter) write(next httpsnoop.WriteFunc, body []byte)
 		return n, err
 	}
 	return len(body), nil
+}
+
+// growJSONBuffer reserves room for need more collected bytes, doubling
+// capacity up to the collect cap. Plain append growth (~1.25x at these
+// sizes) recopies the prefix many times on a multi-MiB body; doubling
+// bounds total copy allocation near twice the final size.
+func (r *cachedTokensUsageRewriter) growJSONBuffer(need int) {
+	if cap(r.jsonBuffer)-len(r.jsonBuffer) >= need {
+		return
+	}
+	size := max(2*len(r.jsonBuffer), len(r.jsonBuffer)+need, 512)
+	size = min(size, maxObserveBytes)
+	grown := make([]byte, len(r.jsonBuffer), size)
+	copy(grown, r.jsonBuffer)
+	r.jsonBuffer = grown
 }
 
 func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Reader) (int64, error) {
@@ -344,6 +360,7 @@ func (r *cachedTokensUsageRewriter) writePassthrough(next httpsnoop.WriteFunc, b
 			r.spill(SpillPassthrough)
 			r.jsonBuffer = nil
 		} else {
+			r.growJSONBuffer(len(body))
 			r.jsonBuffer = append(r.jsonBuffer, body...)
 		}
 	}
