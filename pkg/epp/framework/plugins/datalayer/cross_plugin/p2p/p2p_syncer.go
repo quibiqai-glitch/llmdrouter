@@ -681,7 +681,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	}
 
 	var values map[string][]byte
-	var clones map[string]fwkdl.Cloneable
+	var live map[string]fwkdl.Cloneable
 	var unheld []string
 	var prototype fwkdl.Cloneable
 	for i, endpointID := range endpointIDs {
@@ -733,12 +733,10 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		}
 		if values == nil {
 			values = make(map[string][]byte)
-			clones = make(map[string]fwkdl.Cloneable)
+			live = make(map[string]fwkdl.Cloneable)
 		}
 		values[endpointID] = data
-		// Clone so a contributor that returns a live, later-mutated
-		// value cannot make a changed value look unchanged.
-		clones[endpointID] = value.Clone()
+		live[endpointID] = value
 	}
 
 	if len(unheld) > 0 {
@@ -767,6 +765,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	var queued int
 	if s.protocolVersion == protocolVersionV2 {
 		jobs, v1Msgs, recordFailures := s.encodeValuesV2(spec.StateKey, values, failures)
+		clones := cloneSentValues(live, recordFailures)
 		// A delete must see the snapshot in both sent and the v2 queues.
 		s.sendMu.Lock()
 		queued = s.recordSentLocked(spec.StateKey, values, clones, recordFailures, now)
@@ -781,7 +780,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			msgs = append(msgs, msg)
 			return nil
 		})
-		queued = s.recordSent(spec.StateKey, values, clones, failures, now)
+		queued = s.recordSent(spec.StateKey, values, cloneSentValues(live, failures), failures, now)
 		for _, msg := range msgs {
 			s.enqueue(msg)
 		}
@@ -833,6 +832,15 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 		if a.Len() != b.Len() {
 			return false
 		}
+		// DeepEqual already compared primitive elements; only float
+		// sign and encoder shapes below need the walk. Walking a large
+		// []byte element by element would dwarf the encode it skips.
+		switch a.Type().Elem().Kind() {
+		case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+			reflect.String:
+			return true
+		}
 		for i := range a.Len() {
 			if !gobDeterministic(a.Index(i), b.Index(i), depth+1) {
 				return false
@@ -853,6 +861,20 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 		return math.Signbit(a.Float()) == math.Signbit(b.Float())
 	}
 	return true
+}
+
+// cloneSentValues clones the values that will be recorded as sent, so a
+// contributor that returns a live, later-mutated value cannot make a
+// changed value look unchanged. Values that failed to encode or fit are
+// not cloned.
+func cloneSentValues(live map[string]fwkdl.Cloneable, failures map[string]error) map[string]fwkdl.Cloneable {
+	clones := make(map[string]fwkdl.Cloneable, len(live))
+	for endpointID, value := range live {
+		if _, failed := failures[endpointID]; !failed {
+			clones[endpointID] = value.Clone()
+		}
+	}
+	return clones
 }
 
 // refreshSentClone replaces the retained clone for a value whose encoded
