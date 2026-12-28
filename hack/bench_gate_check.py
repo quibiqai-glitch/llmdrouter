@@ -132,7 +132,7 @@ def _bench_name_matches(pattern, name):
 
 
 def selection_matches(entry, results):
-    """Return [(regex, [matched bench names])] for a pkg|regex entry.
+    """Return [(regex, [matched (pkg, name) keys])] for a pkg|regex entry.
 
     The entry format mirrors bench-gate.sh SELECTION: pkg|regex, with
     further |-separated regexes each run as its own anchored pattern.
@@ -147,12 +147,12 @@ def selection_matches(entry, results):
         # regex even when the package has no parsed rows.
         for part in regex.split("/"):
             re.compile(_go_regex(part))
-        names = sorted(
-            name for (out_pkg, name) in results
+        keys = sorted(
+            (out_pkg, name) for (out_pkg, name) in results
             if (out_pkg == pkg or out_pkg.endswith("/" + pkg))
             and _bench_name_matches(regex, name)
         )
-        matched.append((regex, names))
+        matched.append((regex, keys))
     return pkg, matched
 
 
@@ -184,7 +184,8 @@ def selection_report(base_text, pr_text, entries):
                         f"(bad regex: {exc})"
                     )
                     continue
-                for _, names in matched:
+                for _, keys in matched:
+                    names = [name for _, name in keys]
                     shown = ", ".join(names) if names else "NONE"
                     lines.append(
                         f"extra selection matched ({side}): "
@@ -218,25 +219,46 @@ def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES,
     # core-only and must not print green. Both sides are required, so
     # a bench new in the PR needs a harness-first landing on base.
     for entry in require_selection:
+        per_side = {}
         for side, results in (("base", base), ("pr", pr)):
             try:
                 pkg, matched = selection_matches(entry, results)
             except re.error as exc:
                 failures.append(
                     f"extra selection {entry!r}: bad regex ({exc})")
+                per_side = None
                 break
             if not matched:
                 failures.append(
                     f"extra selection {entry!r}: no regex given")
+                per_side = None
                 break
-            for regex, names in matched:
-                if not names:
+            per_side[side] = matched
+            for regex, keys in matched:
+                if not keys:
                     failures.append(
                         f"extra selection matched no bench on {side} "
                         f"side: {pkg}|{regex} (requested bench did "
                         f"not run; typo, empty match, or dropped by "
                         f"the selection cap)"
                     )
+        if per_side is None:
+            continue
+        # Per-side matches are not enough: different benches on each
+        # side can satisfy one regex while --allow-missing downgrades
+        # both one-sided rows to warnings, passing without measuring
+        # any requested bench on both sides. Require a common
+        # (pkg, name) key per regex.
+        for (regex, base_keys), (_, pr_keys) in zip(
+                per_side["base"], per_side["pr"]):
+            if base_keys and pr_keys and not set(base_keys) & set(pr_keys):
+                failures.append(
+                    f"extra selection matched no common bench on both "
+                    f"sides: {pkg}|{regex} (base: "
+                    f"{', '.join(name for _, name in base_keys)}; pr: "
+                    f"{', '.join(name for _, name in pr_keys)}; a "
+                    f"requested bench must run on both sides)"
+                )
 
     for key in sorted(set(base) ^ set(pr)):
         side = "base" if key in base else "pr"

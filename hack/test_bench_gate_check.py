@@ -305,6 +305,43 @@ class TestRequireSelection(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("base side", failures[0])
 
+    def test_different_benches_per_side_fail_despite_allow_missing(self):
+        # BenchmarkOld on base and BenchmarkNew on PR both satisfy
+        # Benchmark.*, and package-level allow-missing downgrades both
+        # one-sided rows to warnings; without a common (pkg, name)
+        # key no requested bench was measured on both sides.
+        failures, warnings, _, _ = compare(
+            bench("BenchmarkOld", 0), bench("BenchmarkNew", 0),
+            require_selection=[f"{KV}|Benchmark.*"],
+            allow_missing=[KV])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("no common bench", failures[0])
+        self.assertIn("BenchmarkOld", failures[0])
+        self.assertIn("BenchmarkNew", failures[0])
+        self.assertTrue(any("allowlisted" in w for w in warnings))
+
+    def test_same_name_different_package_is_not_common(self):
+        def in_pkg(pkg):
+            return bench("BenchmarkLookup", 0).replace(
+                "pkg/kvcache/kvblock", pkg)
+        failures, _, _, _ = compare(
+            in_pkg("pkg/a/kvblock"), in_pkg("pkg/b/kvblock"),
+            require_selection=["kvblock|BenchmarkLookup"],
+            allow_missing=["kvblock"])
+        self.assertTrue(any("no common bench" in f for f in failures))
+
+    def test_partial_overlap_with_allow_missing_passes(self):
+        # A common bench plus one-sided extras (new/removed bench in
+        # a changed package) still passes via allow-missing.
+        base = bench("BenchmarkCommon", 0) + \
+            bench("BenchmarkOld", 0).split("\n", 1)[1]
+        pr = bench("BenchmarkCommon", 0) + \
+            bench("BenchmarkNew", 0).split("\n", 1)[1]
+        failures, _, _, _ = compare(
+            base, pr, require_selection=[f"{KV}|Benchmark.*"],
+            allow_missing=[KV])
+        self.assertEqual(failures, [])
+
     def test_cap_dropped_entry_fails(self):
         # Four requested, the fourth never ran (selection cap 3):
         # the checker sees every requested entry and fails on it.

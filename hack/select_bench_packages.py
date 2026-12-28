@@ -98,6 +98,10 @@ def main():
     if dropped:
         print(f"# capped at {args.cap}: dropped {len(dropped)} package(s): "
               + ", ".join(dropped), file=sys.stderr)
+        # Stable status for cap overflow, distinct from a selector
+        # crash (1): callers must fail rather than silently gate
+        # only the selected subset.
+        return 3
     if not selected:
         print("# no benchmark packages mapped from changed files", file=sys.stderr)
     return 0

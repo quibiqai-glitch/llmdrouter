@@ -20,7 +20,7 @@ import os
 import tempfile
 import unittest
 
-from select_bench_packages import select_packages
+from select_bench_packages import main, select_packages
 
 BENCH = "package x\n\nimport \"testing\"\n\nfunc BenchmarkThing(b *testing.B) {}\n"
 PLAIN_TEST = "package x\n\nimport \"testing\"\n\nfunc TestThing(t *testing.T) {}\n"
@@ -76,6 +76,26 @@ class TestSelectPackages(unittest.TestCase):
             cap=2)
         self.assertEqual(selected, ["pkg/a", "pkg/b"])
         self.assertEqual(dropped, ["pkg/c"])
+
+
+    def test_main_returns_3_on_cap_overflow(self):
+        import contextlib
+        import io
+        from unittest import mock
+        for name in ("a", "b"):
+            self.write(f"pkg/{name}/{name}.go", f"package {name}\n")
+            self.write(f"pkg/{name}/{name}_bench_test.go", BENCH)
+        argv = ["select_bench_packages.py", "--root", self.root,
+                "--cap", "1", "pkg/a/a.go", "pkg/b/b.go"]
+        with mock.patch("sys.argv", argv), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(), 3)
+        argv[4] = "2"
+        with mock.patch("sys.argv", argv), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(), 0)
 
 
 if __name__ == "__main__":

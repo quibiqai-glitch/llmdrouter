@@ -26,8 +26,10 @@
 # more kept samples before claiming a speedup. MIN_SAMPLES (default 8)
 # is the checker floor per side; lower it only for smoke runs.
 # BENCHTIME (default
-# 100ms) is passed to each benchmark. The gate fails only on a median
-# allocs/op increase (see bench_gate_check.py); ns/op is reported via
+# 100ms) is passed to each benchmark. In the default A/B mode the
+# gate fails only on a median allocs/op increase; claim runs also
+# fail on a B/op increase and A/A runs fail on B/op movement in
+# either direction (see bench_gate_check.py). ns/op is reported via
 # benchstat when available and never fails the gate on a shared runner.
 # Writes base.txt, pr.txt, summary.md, heap escape files, and a static
 # index.html report (bench_report.py) into the output directory.
@@ -284,7 +286,7 @@ fi
     echo '```'
     echo
   fi
-  echo "### Allocation gate (median allocs/op must not increase)"
+  echo "### Allocation gate (allocs/op; B/op also gates in claim and A/A modes)"
   echo
 } >"$OUT_DIR/summary.md"
 
