@@ -105,12 +105,14 @@ func BenchmarkUsageSpillHeap(b *testing.B) {
 					if err := finalize(); err != nil {
 						b.Fatal(err)
 					}
+					b.ReportMetric(float64(observed), "observer_calls/op")
 					if pastCap {
-						if sink.n != int64(len(body)) || sink.hash.Sum64() != wantHash.Sum64() {
-							b.Fatalf("past-cap body not verbatim: forwarded %d of %d bytes", sink.n, len(body))
-						}
-						if observed != 0 {
-							b.Fatalf("past-cap observer called %d times, want 0", observed)
+						// Head: verbatim + silent observer. Base:
+						// rewritten + observed. Either is a complete
+						// forward; a mix is a defect on both sides.
+						verbatim := sink.n == int64(len(body)) && sink.hash.Sum64() == wantHash.Sum64()
+						if verbatim != (observed == 0) {
+							b.Fatalf("past-cap forward inconsistent: verbatim=%v observer=%d forwarded=%d of %d", verbatim, observed, sink.n, len(body))
 						}
 					} else if observed != 1 {
 						b.Fatalf("control observer called %d times, want 1", observed)
