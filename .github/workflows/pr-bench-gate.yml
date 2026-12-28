@@ -109,9 +109,15 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          set -o pipefail
           pkgs=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
             | python3 pr/hack/select_bench_packages.py --root pr --cap 3 \
-              2>selector.err || true)
+              2>selector.err) || {
+            cat selector.err >&2
+            echo "::error::benchmark package selector failed; refusing to run core-only and pass" >&2
+            exit 1
+          }
+          cat selector.err >&2
           if grep -q 'capped at' selector.err; then
             cat selector.err >&2
             echo "::error::changed benchmark packages exceed cap 3; split the PR or dispatch extra_selection per package - refusing to silently skip packages" >&2
