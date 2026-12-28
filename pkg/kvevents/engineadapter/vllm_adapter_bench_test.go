@@ -17,11 +17,13 @@ limitations under the License.
 package engineadapter //nolint:testpackage // Benchmarks access unexported functions
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/vmihailenco/msgpack/v5"
+	"github.com/vmihailenco/msgpack/v5/msgpcode"
 )
 
 // buildBlockStoredPayload creates a BlockStored event with the given number of
@@ -239,6 +241,101 @@ func BenchmarkParseMessage_Batch(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				_, _, _, err := adapter.ParseMessage(msg)
 				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// buildMapKeyShapePayload hand-encodes the same 12-field BlockStored map
+// event as buildMapBlockStoredPayload, with control over key order and key
+// encoding. typeLast moves the "type" field to the end, so every other field
+// is deferred by name before its schema is known. str8 writes every key with
+// the Str8 header instead of the fixed-string header.
+func buildMapKeyShapePayload(b *testing.B, typeLast, str8 bool) []byte {
+	b.Helper()
+
+	hashes := make([]any, 64)
+	for i := range hashes {
+		hashes[i] = uint64(1000 + i) //#nosec G115 -- bench test data, no overflow risk
+	}
+	tokens := make([]uint32, 64)
+	for i := range tokens {
+		tokens[i] = uint32(i + 1) //#nosec G115 -- bench test data, no overflow risk
+	}
+	extraKeys := make([]any, 64)
+	for i := range extraKeys {
+		extraKeys[i] = []any{"uuid-" + fmt.Sprint(i), "salt"}
+	}
+
+	fields := []struct {
+		key   string
+		value any
+	}{
+		{"type", "BlockStored"},
+		{"block_hashes", hashes},
+		{"parent_block_hash", uint64(999)},
+		{"token_ids", tokens},
+		{"block_size", 64},
+		{"lora_id", 42},
+		{"medium", "gpu"},
+		{"lora_name", "lora-a"},
+		{"extra_keys", extraKeys},
+		{"group_idx", 0},
+		{"kv_cache_spec_kind", "sliding_window"},
+		{"kv_cache_spec_sliding_window", 4096},
+	}
+	if typeLast {
+		fields = append(fields[1:], fields[0])
+	}
+
+	var payload bytes.Buffer
+	encoder := msgpack.NewEncoder(&payload)
+	if err := encoder.EncodeMapLen(len(fields)); err != nil {
+		b.Fatal(err)
+	}
+	for _, field := range fields {
+		if str8 {
+			payload.WriteByte(msgpcode.Str8)
+			payload.WriteByte(byte(len(field.key))) //#nosec G115 -- keys are at most 28 bytes
+			payload.WriteString(field.key)
+		} else if err := encoder.EncodeString(field.key); err != nil {
+			b.Fatal(err)
+		}
+		if err := encoder.Encode(field.value); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return payload.Bytes()
+}
+
+// BenchmarkDecodeVLLMEvent_MapKeyShapes measures map-key decoding cost for
+// the key orders and encodings the map decoder handles: type tag first,
+// type tag last (all other fields deferred by name), and Str8-encoded keys.
+func BenchmarkDecodeVLLMEvent_MapKeyShapes(b *testing.B) {
+	adapter := NewVLLMAdapter()
+	shapes := []struct {
+		name     string
+		typeLast bool
+		str8     bool
+	}{
+		{"type_first", false, false},
+		{"type_last", true, false},
+		{"str8_type_first", false, true},
+		{"str8_type_last", true, true},
+	}
+	for _, shape := range shapes {
+		b.Run(shape.name, func(b *testing.B) {
+			payload := buildMapKeyShapePayload(b, shape.typeLast, shape.str8)
+			if _, err := adapter.decodeVLLMEvent(payload); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := adapter.decodeVLLMEvent(payload); err != nil {
 					b.Fatal(err)
 				}
 			}
