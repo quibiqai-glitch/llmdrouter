@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"k8s.io/utils/ptr"
@@ -206,9 +207,13 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 	// as the previous whole-body map decode did. Discarded fields are still
 	// syntax-checked, but no longer converted: a number outside usage that
 	// overflows float64 (1e999) no longer errors, matching the streaming
-	// path's struct decode.
+	// path's struct decode. A number that underflows float64 to zero
+	// (1e-999) still errors, as the map decode did.
 	var envelope usageEnvelope
 	if err := request.UnmarshalExactCase(responseBytes, &envelope); err != nil {
+		return nil, err
+	}
+	if err := rejectUnderflowNumbers(responseBytes); err != nil {
 		return nil, err
 	}
 	if !envelope.Usage.present {
@@ -324,4 +329,97 @@ func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 	disjoint := fwkrh.DisjointInputTokens(tokens.MessagesInput)
 	resp.DisjointInputTokens = &disjoint
 	return resp
+}
+
+// rejectUnderflowNumbers reports the first number token in body that
+// underflows float64 to zero, with the error the whole-body map decode
+// produced for it. The body is already known to be valid JSON. Strings are
+// skipped without scanning their bytes one by one when they contain no
+// escape, and only a token whose exponent or fraction length can underflow
+// is converted, so the scan allocates nothing on ordinary bodies.
+func rejectUnderflowNumbers(body []byte) error {
+	for i := 0; i < len(body); {
+		switch c := body[i]; {
+		case c == '"':
+			i = skipJSONString(body, i)
+		case c == '-' || (c >= '0' && c <= '9'):
+			end, underflows := scanNumberUnderflow(body, i)
+			if underflows {
+				return fmt.Errorf("json: cannot unmarshal number %s into Go value of type float64", body[i:end])
+			}
+			i = end
+		default:
+			i++
+		}
+	}
+	return nil
+}
+
+// skipJSONString returns the offset just past the string starting at body[i],
+// which must be a quote in valid JSON.
+func skipJSONString(body []byte, i int) int {
+	rest := body[i+1:]
+	for {
+		j := bytes.IndexByte(rest, '"')
+		if j < 0 {
+			return len(body)
+		}
+		// An even run of backslashes before the quote leaves it unescaped.
+		slashes := 0
+		for k := j - 1; k >= 0 && rest[k] == '\\'; k-- {
+			slashes++
+		}
+		if slashes%2 == 0 {
+			return i + 1 + j + 1
+		}
+		rest = rest[j+1:]
+		i += j + 1
+	}
+}
+
+// scanNumberUnderflow returns the offset just past the number token starting
+// at body[i] and whether it underflows float64 to zero. A zero mantissa
+// never underflows, and a subnormal result is not an underflow error.
+func scanNumberUnderflow(body []byte, i int) (int, bool) {
+	j := i
+	if body[j] == '-' {
+		j++
+	}
+	nonzero := false
+	for j < len(body) && body[j] >= '0' && body[j] <= '9' {
+		nonzero = nonzero || body[j] != '0'
+		j++
+	}
+	fracDigits := 0
+	if j < len(body) && body[j] == '.' {
+		j++
+		for j < len(body) && body[j] >= '0' && body[j] <= '9' {
+			nonzero = nonzero || body[j] != '0'
+			fracDigits++
+			j++
+		}
+	}
+	exponent := 0
+	if j < len(body) && (body[j] == 'e' || body[j] == 'E') {
+		j++
+		negative := false
+		if j < len(body) && (body[j] == '+' || body[j] == '-') {
+			negative = body[j] == '-'
+			j++
+		}
+		for j < len(body) && body[j] >= '0' && body[j] <= '9' {
+			if exponent < 10000 {
+				exponent = exponent*10 + int(body[j]-'0')
+			}
+			j++
+		}
+		if negative {
+			exponent = -exponent
+		}
+	}
+	if !nonzero || (exponent >= -320 && fracDigits <= 330) {
+		return j, false
+	}
+	f, err := strconv.ParseFloat(string(body[i:j]), 64)
+	return j, f == 0 && errors.Is(err, strconv.ErrRange)
 }
