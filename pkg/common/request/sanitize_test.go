@@ -446,8 +446,8 @@ func TestNestedTransferGroupedWalk(t *testing.T) {
 			raw:  `{"extra_args":{"kv_transfer_params":{}},"extra_args":{"k":1}}`,
 		},
 		{
-			name: "duplicate_parent_dirty_both",
-			raw:  `{"extra_args":{"kv_transfer_params":{}},"extra_args":{"ec_transfer_params":{},"k":1}}`,
+			name:      "duplicate_parent_dirty_both",
+			raw:       `{"extra_args":{"kv_transfer_params":{}},"extra_args":{"ec_transfer_params":{},"k":1}}`,
 			wantNames: []string{"sampling_params.extra_args.ec_transfer_params"},
 			wantRaw:   `{"extra_args":{"k":1}}`,
 		},
