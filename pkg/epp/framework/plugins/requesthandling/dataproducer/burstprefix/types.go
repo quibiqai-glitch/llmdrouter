@@ -138,9 +138,10 @@ type entry struct {
 // together once sealed.
 type batch struct {
 	entries []*entry
-	// live counts entries not marked cancelled; MaxBatchSize is checked
-	// against it so a cancellation frees its slot immediately. Retained
-	// entries stay within twice live: cancellation compacts the slice
+	// live counts entries not marked cancelled while the batch is open;
+	// MaxBatchSize is checked against it so a cancellation frees its slot
+	// immediately. After close, cancels mark only and live is not read.
+	// Retained entries stay within twice live: cancellation compacts the slice
 	// once cancelled entries outnumber live ones.
 	live   int
 	sealed chan struct{}

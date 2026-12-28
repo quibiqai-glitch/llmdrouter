@@ -509,6 +509,101 @@ func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
 	})
 }
 
+// A cancellation landing after seal starts must mark only: it must not
+// decrement live or compact the slice seal is about to prune outside the
+// lock. The deterministic phase models seal's detach step exactly and
+// fails if the closed guard is removed (live drops and compaction shrinks
+// the slice); the concurrent phase races real cancellations against the
+// seal timer so the race detector covers the same boundary.
+func TestProduce_CancelRacingSealMarksOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultConfig
+		cfg.BlockSizeTokens = 4
+		cfg.MaxPerReplica = unlimitedPerReplica
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+
+		cancels := make([]context.CancelFunc, 0, 2)
+		done := make(chan error, 3)
+		for i := range 3 {
+			ctx := t.Context()
+			if i < 2 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancels = append(cancels, cancel)
+			}
+			pods := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
+		}
+		synctest.Wait()
+
+		// Model the interval after seal detaches the batch but before it
+		// prunes: closed is set under the lock, prune runs outside it.
+		p.mu.Lock()
+		b := p.batch
+		require.NotNil(t, b)
+		b.closed = true
+		p.batch = nil
+		p.mu.Unlock()
+
+		for _, cancel := range cancels {
+			cancel()
+		}
+		for range 2 {
+			require.ErrorIs(t, <-done, context.Canceled)
+		}
+
+		p.mu.Lock()
+		retained, live := len(b.entries), b.live
+		p.mu.Unlock()
+		assert.Equal(t, 3, retained, "cancel after seal starts must not compact the slice seal prunes")
+		assert.Equal(t, 3, live, "cancel after seal starts must not decrement live")
+
+		entries := slices.DeleteFunc(b.entries, func(e *entry) bool { return e.cancelled.Load() })
+		assign(entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, p.config.BalanceBy == balanceByTokens)
+		close(b.sealed)
+		require.NoError(t, <-done)
+	})
+
+	for range 20 {
+		cfg := defaultConfig
+		cfg.WindowDurationMs = 2
+		cfg.BlockSizeTokens = 4
+		cfg.MaxPerReplica = unlimitedPerReplica
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+
+		const n = 32
+		cancels := make([]context.CancelFunc, n)
+		done := make(chan error, n)
+		for i := range n {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancels[i] = cancel
+			pods := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
+		}
+		var wg sync.WaitGroup
+		for i := range n {
+			if i%2 != 0 {
+				continue
+			}
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				cancels[i]()
+			}(i)
+		}
+		wg.Wait()
+		for range n {
+			err := <-done
+			assert.True(t, err == nil || err == context.Canceled, "unexpected Produce error: %v", err)
+		}
+		for _, cancel := range cancels {
+			cancel()
+		}
+	}
+}
+
 // A cancelled entry must not create affinity for its sole live peer: after
 // pruning, the survivor is a singleton and gets no assignment.
 func TestSeal_PrunesCancelledEntries(t *testing.T) {
@@ -596,21 +691,32 @@ func BenchmarkCancelChurnCompaction(b *testing.B) {
 	}
 }
 
-// BenchmarkCancelEnqueueContention measures lock hold time when
-// cancellations race enqueues on the same batch mutex.
+// BenchmarkCancelEnqueueContention races enqueues against cancellations on
+// the same batch mutex: each iteration appends a fresh entry under the lock
+// (the enqueue critical section in Produce), then cancels it under the lock
+// (mark, live--, and the compaction check), so goroutines contend on both
+// paths with entries that are not pre-cancelled.
 func BenchmarkCancelEnqueueContention(b *testing.B) {
-	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
-	entries := group(1000, []prefixhash.BlockHash{1, 2, 3}, replicas)
 	var mu sync.Mutex
+	var entries []*entry
+	live := 0
 	b.ReportAllocs()
-	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		i := 0
 		for pb.Next() {
+			e := &entry{}
 			mu.Lock()
-			entries[i%len(entries)].cancelled.Swap(true)
+			entries = append(entries, e)
+			live++
 			mu.Unlock()
-			i++
+
+			mu.Lock()
+			if !e.cancelled.Swap(true) {
+				live--
+				if len(entries) > 2*live {
+					entries = slices.DeleteFunc(entries, func(other *entry) bool { return other.cancelled.Load() })
+				}
+			}
+			mu.Unlock()
 		}
 	})
 }
