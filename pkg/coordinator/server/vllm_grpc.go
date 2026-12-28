@@ -399,6 +399,12 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 				return -1, nil
 			}
 			if i := reqcommon.SkipJSONSpace(p, 0); i >= len(p) || p[i] != '[' {
+				// A scalar the decoded body could not hold (for example an
+				// overflowing number) failed as invalid JSON on the base path.
+				var scalar any
+				if err := json.Unmarshal(p, &scalar); err != nil {
+					return 0, errors.New("invalid JSON body")
+				}
 				return 0, errors.New("prompt must be a string or token array")
 			}
 			ids, err := parseUint32Array(p, "prompt", false)

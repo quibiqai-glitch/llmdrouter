@@ -19,6 +19,7 @@ package request
 import (
 	"encoding/json"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -141,6 +142,24 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 		if _, err := ParseTokenIDList([]byte(input)); err == nil {
 			t.Fatalf("ParseTokenIDList(%q) accepted, want error", input)
 		}
+	}
+}
+
+// TestParseTokenIDListCommaStringDoesNotAmplify pins the allocation bound:
+// commas inside a rejected string element are not elements, so they must
+// not size the result slice.
+func TestParseTokenIDListCommaStringDoesNotAmplify(t *testing.T) {
+	data := []byte(`[0,"` + strings.Repeat(",", 4<<20) + `"]`)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := ParseTokenIDList(data)
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "index 1") {
+		t.Fatalf("ParseTokenIDList comma string err = %v, want index 1 error", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 8<<20 {
+		t.Fatalf("ParseTokenIDList comma string allocated %d bytes, want <= %d", delta, 8<<20)
 	}
 }
 

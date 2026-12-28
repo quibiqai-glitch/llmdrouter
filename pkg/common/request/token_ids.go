@@ -56,8 +56,13 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 		return nil, fmt.Errorf("expected JSON array of token ids, got %s", RawJSONTypeName(data))
 	}
 	i = skipJSONSpace(data, i+1)
-	// The comma count bounds the element count, so the result allocates once.
-	ids := make([]uint32, 0, bytes.Count(data, []byte{','})+1)
+	// Size from the actual element count: commas inside a string or nested
+	// value must not amplify the allocation before that element is rejected.
+	count, ok := JSONArrayLen(data)
+	if !ok {
+		count = 0
+	}
+	ids := make([]uint32, 0, count)
 	if i < len(data) && data[i] == ']' {
 		return ids, nil
 	}

@@ -641,8 +641,8 @@ func TestDecodeRequestBody(t *testing.T) {
 	require.Equal(t, map[string]any{
 		"model":           "m",
 		"stream":          true,
-		"prompt":          "hi",
-		"token_ids":       []any{1.0},
+		"prompt":          json.RawMessage(`"hi"`),
+		"token_ids":       json.RawMessage(`[1]`),
 		"sampling_params": map[string]any{"max_tokens": 5.0},
 		"features":        map[string]any{},
 		"tools":           json.RawMessage(tools),

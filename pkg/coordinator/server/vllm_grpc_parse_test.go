@@ -95,6 +95,7 @@ func TestApplyHTTPPromptRawFields(t *testing.T) {
 		{name: "both_null", parsed: map[string]any{"token_ids": json.RawMessage(`null`), "prompt": json.RawMessage(`null`)}, wantErr: "token_ids or prompt is required"},
 		{name: "empty_prompt_array", parsed: map[string]any{"prompt": json.RawMessage(`[]`)}, wantErr: "prompt must not be empty"},
 		{name: "numeric_prompt", parsed: map[string]any{"prompt": json.RawMessage(`123`)}, wantErr: "prompt must be a string or token array"},
+		{name: "overflowing_numeric_prompt", parsed: map[string]any{"prompt": json.RawMessage(`1e999`)}, wantErr: "invalid JSON body"},
 		{name: "bad_token_element", parsed: map[string]any{"token_ids": json.RawMessage(`[1,"x"]`)}, wantErr: "token_ids: token id at index 1"},
 	}
 	for _, tt := range tests {
