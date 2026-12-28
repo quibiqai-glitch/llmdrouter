@@ -179,7 +179,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 			// retained entries stay within twice the live count instead
 			// of growing with cancellation churn inside one window. Each
 			// compaction removes more than half the slice, so the scan
-			// is amortised O(1) per cancellation.
+			// is amortized O(1) per cancellation.
 			if len(b.entries) > 2*b.live {
 				b.entries = slices.DeleteFunc(b.entries, func(e *entry) bool { return e.cancelled.Load() })
 			}

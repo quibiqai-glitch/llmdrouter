@@ -561,7 +561,7 @@ func BenchmarkCancelMarkAndPrune(b *testing.B) {
 }
 
 // BenchmarkCancelChurnCompaction cancels past the compaction threshold
-// (k > n/2), so the amortised DeleteFunc scan under the lock is included,
+// (k > n/2), so the amortized DeleteFunc scan under the lock is included,
 // unlike the k=n/2 shapes above which never compact.
 func BenchmarkCancelChurnCompaction(b *testing.B) {
 	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}

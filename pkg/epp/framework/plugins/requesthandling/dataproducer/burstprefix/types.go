@@ -130,7 +130,7 @@ type entry struct {
 	// pruned at seal so it cannot influence joint placement. Cancellation
 	// marks the entry under the batch lock and compacts the slice only
 	// once cancelled entries outnumber live ones, so the cost is
-	// amortised O(1) per cancellation.
+	// amortized O(1) per cancellation.
 	cancelled atomic.Bool
 }
 
