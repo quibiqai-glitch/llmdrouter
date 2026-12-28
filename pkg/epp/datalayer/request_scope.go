@@ -47,7 +47,7 @@ func (s *invocationScope) AllowPut(key fwkplugin.DataKey, generation uint64) boo
 	if allowed || !active {
 		return allowed
 	}
-	s.reject(metrics.DataScopeAccessWrite, key,
+	s.reject(metrics.DataScopeAccessWrite, key, generation,
 		"wrote undeclared request attribute %q; add it to Produces()")
 	return false
 }
@@ -57,7 +57,7 @@ func (s *invocationScope) AllowGet(key fwkplugin.DataKey, generation uint64) boo
 	if allowed || !active {
 		return allowed
 	}
-	s.reject(metrics.DataScopeAccessRead, key,
+	s.reject(metrics.DataScopeAccessRead, key, generation,
 		"read undeclared request attribute %q; add it to Consumes()")
 	return false
 }

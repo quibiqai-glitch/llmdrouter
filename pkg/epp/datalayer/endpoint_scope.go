@@ -180,7 +180,7 @@ func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
 		return
 	}
 	if !allowed {
-		e.scope.reject(metrics.DataScopeAccessWrite, key,
+		e.scope.reject(metrics.DataScopeAccessWrite, key, e.generation,
 			"wrote undeclared DataKey %q; add it to Produces()")
 		return
 	}
@@ -193,7 +193,7 @@ func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 		return nil, false
 	}
 	if !allowed {
-		e.scope.reject(metrics.DataScopeAccessRead, key,
+		e.scope.reject(metrics.DataScopeAccessRead, key, e.generation,
 			"read undeclared DataKey %q; add it to Consumes()")
 		return nil, false
 	}
@@ -209,7 +209,7 @@ func (e *ScopedEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 		return nil, false
 	}
 	if !allowed {
-		e.scope.reject(metrics.DataScopeAccessRead, key,
+		e.scope.reject(metrics.DataScopeAccessRead, key, e.generation,
 			"read undeclared DataKey %q; add it to Consumes()")
 		return nil, false
 	}
@@ -231,8 +231,15 @@ func (e *ScopedEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 // and the violation recorded under violations.mu, the same lock initScope
 // holds while it rewrites them for the next invocation, so a handle retained
 // past its invocation cannot race the buffer's next call.
-func (s *invocationScope) reject(access string, key fwkplugin.DataKey, detail string) {
+func (s *invocationScope) reject(access string, key fwkplugin.DataKey, generation uint64, detail string) {
 	s.violations.mu.Lock()
+	if !s.active(generation) {
+		// The invocation moved on between the check and this lock; the
+		// attribution fields and violations now belong to a later
+		// invocation, so record nothing, as for any stale access.
+		s.violations.mu.Unlock()
+		return
+	}
 	typedName, extensionPoint, logger := s.typedName, s.extensionPoint, s.logger
 	err := fmt.Errorf("plugin %q "+detail, typedName.String(), key)
 	first := false
@@ -512,6 +519,10 @@ func (b *ScopeBuffer) ScopeInvocationDetached(logger logr.Logger, extensionPoint
 	scope := newInvocationScope(logger, extensionPoint, p)
 	b.generation++
 	scope.generation.Store(b.generation)
+	// The embedded scope's generation moves too, so a request or wrapper
+	// copy retained from the previous sequential invocation fails closed
+	// during the detached call instead of staying active under it.
+	b.scope.generation.Store(b.generation)
 	var scopedReq *fwksched.InferenceRequest
 	if request != nil {
 		scopedReq = request.WithAttributeScope(scope, b.generation)

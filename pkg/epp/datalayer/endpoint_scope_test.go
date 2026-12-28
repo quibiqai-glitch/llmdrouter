@@ -650,3 +650,42 @@ func TestScopeBuffer_RetainedRequestFailsClosedWithoutRace(t *testing.T) {
 	_, found = req.GetAttribute(producedKey)
 	assert.False(t, found, "a retained request must fail closed after its invocation")
 }
+
+// A copy retained from a sequential invocation must fail closed once the
+// buffer moves to a detached invocation: the detached call advances the
+// embedded scope's generation as well as the buffer's.
+func TestScopeBuffer_RetainedCopyFailsClosedDuringDetached(t *testing.T) {
+	first := &producerConsumerPlugin{}
+	first.name = "buffer-retained-before-detached"
+	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	second := &producerConsumerPlugin{}
+	second.name = "buffer-detached-second"
+	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
+	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
+
+	endpoint := newEndpoint(t)
+	req := &fwksched.InferenceRequest{RequestID: "req"}
+	req.PutAttribute(undeclaredKey, "secret")
+	var buf ScopeBuffer
+	logger := logr.Discard()
+	scopedReq, scoped, _ := buf.ScopeInvocation(logger, "Scorer", first, req, []fwksched.Endpoint{endpoint})
+	retainedReq := *scopedReq
+	retainedWrapper := *scoped[0].(*ScopedEndpoint)
+
+	_, _, detachedViolations := buf.ScopeInvocationDetached(
+		logger, "DataProducer", second, req, []fwksched.Endpoint{endpoint})
+	retainedReq.PutAttribute(producedKey, "stale")
+	retainedReq.PutAttribute(undeclaredKey, "overwritten")
+	_, found := retainedReq.GetAttribute(undeclaredKey)
+	assert.False(t, found, "a retained request copy must fail closed during a detached invocation")
+	retainedWrapper.Put(producedKey, cloneableStr("stale"))
+	assert.NoError(t, detachedViolations.Write(),
+		"stale accesses during a detached invocation must not record violations")
+	value, ok := req.GetAttribute(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, "secret", value)
+	_, found = req.GetAttribute(producedKey)
+	assert.False(t, found, "a retained request copy must not write during a detached invocation")
+}
