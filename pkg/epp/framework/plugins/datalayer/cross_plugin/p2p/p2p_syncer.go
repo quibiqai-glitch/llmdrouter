@@ -706,7 +706,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		// re-derives and re-sends the type descriptor for every value.
 		// unchangedSinceSent rejects values whose encoding can differ
 		// despite DeepEqual: GobEncoder and EncodedValue implementations
-		// can encode state DeepEqual does not see, and gob preserves
+		// can encode state DeepEqual does not see, and gob can preserve
 		// the sign of a zero float that DeepEqual equates. Those values
 		// take the encode path and are suppressed by the byte
 		// comparison only when the bytes match. Values containing NaN
@@ -720,6 +720,12 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			continue
 		}
 		if prev := recent[i]; prev != nil && bytes.Equal(prev.data, data) {
+			// The wire form is unchanged, so nothing is resent. Refresh
+			// the retained clone anyway: gob omits zero struct fields,
+			// so a +0 to -0 change encodes to the same bytes, and a
+			// stale clone would fail the sign check above and force a
+			// re-encode on every republication.
+			s.refreshSentClone(spec.StateKey, endpointID, prev, value.Clone())
 			continue
 		}
 		if prototype == nil {
@@ -847,6 +853,18 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 		return math.Signbit(a.Float()) == math.Signbit(b.Float())
 	}
 	return true
+}
+
+// refreshSentClone replaces the retained clone for a value whose encoded
+// bytes did not change, keeping the sent bytes and send time. The entry is
+// replaced rather than mutated so concurrent publishers holding the old
+// pointer keep reading an immutable value.
+func (s *P2PSyncer) refreshSentClone(key fwkdl.StateKey, endpointID string, prev *sentValue, clone fwkdl.Cloneable) {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.sent[key][endpointID] == prev {
+		s.sent[key][endpointID] = &sentValue{data: prev.data, value: clone, sentAt: prev.sentAt}
+	}
 }
 
 // recordSent records the values about to be queued, read at now, and returns
