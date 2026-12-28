@@ -438,6 +438,20 @@ func TestNestedTransferGroupedWalk(t *testing.T) {
 			wantRaw:   `{"extra_args":{}}`,
 		},
 		{
+			// Duplicate parent, dirty first and clean last: decoding keeps
+			// the last value, so no leaf is found and the raw bytes pass
+			// through verbatim. This pins the pre-existing last-wins decode
+			// semantics of both the grouped walk and its predecessor.
+			name: "duplicate_parent_dirty_first_clean_last",
+			raw:  `{"extra_args":{"kv_transfer_params":{}},"extra_args":{"k":1}}`,
+		},
+		{
+			name: "duplicate_parent_dirty_both",
+			raw:  `{"extra_args":{"kv_transfer_params":{}},"extra_args":{"ec_transfer_params":{},"k":1}}`,
+			wantNames: []string{"sampling_params.extra_args.ec_transfer_params"},
+			wantRaw:   `{"extra_args":{"k":1}}`,
+		},
+		{
 			name:      "untouched_sibling_verbatim",
 			raw:       `{"extra_args":{"kv_transfer_params":{},"k":1},"vllm_xargs":{ "k" : 1, "k" : 2, "e" : "\u0061" }}`,
 			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
@@ -503,22 +517,24 @@ var sanitizeBenchSink []string
 func BenchmarkFindStripSanitize(b *testing.B) {
 	cases := []struct {
 		name  string
+		field string
 		raw   string
 		strip bool
 	}{
-		{"find_clean_raw", `{"max_tokens":4,"extra_args":{"temperature":0.7},"vllm_xargs":{"k":"v"}}`, false},
-		{"find_backslash_raw", `{"extra_args":{"k":"a\/b"},"vllm_xargs":{"k":"x\"y"}}`, false},
-		{"find_dirty_raw", `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, false},
-		{"strip_dirty_raw", `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, true},
+		{"find_clean_raw", FieldSamplingParams, `{"max_tokens":4,"extra_args":{"temperature":0.7},"vllm_xargs":{"k":"v"}}`, false},
+		{"find_backslash_raw", FieldSamplingParams, `{"extra_args":{"k":"a\/b"},"vllm_xargs":{"k":"x\"y"}}`, false},
+		{"find_dirty_raw", FieldSamplingParams, `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, false},
+		{"strip_dirty_raw", FieldSamplingParams, `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, true},
+		{"strip_dirty_top_level_raw", FieldVLLMXArgs, `{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":"v"}`, true},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			raw := json.RawMessage(tc.raw)
-			body := map[string]any{"model": "m", FieldSamplingParams: raw}
+			body := map[string]any{"model": "m", tc.field: raw}
 			b.ReportAllocs()
 			for b.Loop() {
 				if tc.strip {
-					body[FieldSamplingParams] = raw
+					body[tc.field] = raw
 				}
 				sanitizeBenchSink = nestedTransferParamsIn(body, tc.strip)
 			}
@@ -613,6 +629,7 @@ func FuzzNestedTransferGroupedWalkMatchesOracle(f *testing.F) {
 		{`{"extra_args":{"k":"kv_transfer_params","p":"a\/b"}}`, `{"k":"v"}`},
 		{`{"extra\u005fargs":{"\u006bv_transfer_params":{}}}`, `{"kv\u005fcache_report_mode":"full"}`},
 		{`{"extra_args":{"kv_transfer_params":{},"kv_transfer_params":null}}`, `{}`},
+		{`{"extra_args":{"kv_transfer_params":{}},"extra_args":{"k":1}}`, `{"kv_transfer_params":{},"kv_transfer_params":null}`},
 		{`{"extra_args":{"kv_transfer_params":null,"kv_transfer_params":{}}}`, `null`},
 		{`{"extra_args":{"kv_transfer_params":}`, `{"kv_transfer_params":}`},
 		{`{"extra_args":[1,2],"vllm_xargs":"kv_transfer_params"}`, `[{"kv_transfer_params":{}}]`},
