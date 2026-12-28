@@ -50,6 +50,10 @@ func (s *hashSink) Write(p []byte) (int, error) {
 	return s.hash.Write(p)
 }
 func (s *hashSink) WriteHeader(int) {}
+func (s *hashSink) Flush()           {}
+func (s *hashSink) ReadFrom(src io.Reader) (int64, error) {
+	return io.Copy(struct{ io.Writer }{s}, src)
+}
 
 func spillBenchBody(size int) []byte {
 	prefix := `{"choices":[],"pad":"`
