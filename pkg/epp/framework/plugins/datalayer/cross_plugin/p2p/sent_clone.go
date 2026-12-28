@@ -75,32 +75,58 @@ func mapKeyDeterministic(t reflect.Type, seen map[reflect.Type]bool) bool {
 	return true
 }
 
+// opaqueValueType reports whether values of type t encode through an
+// opaque encoder or keep their own encoding, so DeepEqual cannot predict
+// their encoded bytes.
+func opaqueValueType(t reflect.Type) bool {
+	return opaqueEncoder(t) || t.Implements(encodedValueType) ||
+		reflect.PointerTo(t).Implements(encodedValueType)
+}
+
 // unchangedSinceSent reports whether value is equal to the clone of the
 // value last sent and gob would encode both to the same bytes.
 func unchangedSinceSent(value, prev fwkdl.Cloneable) bool {
+	// Reject opaque and self-encoded values before DeepEqual: an
+	// EncodedValue such as the metrics scrape clones to itself and its
+	// Encoded method renews state under its own lock, so comparing the
+	// whole value first would pay a full walk of a large value on every
+	// republication, read state Encoded writes, and still take the
+	// encode path.
+	if t := reflect.TypeOf(value); t == nil || opaqueValueType(t) {
+		return false
+	}
 	if !reflect.DeepEqual(value, prev) {
 		return false
 	}
-	return gobDeterministic(reflect.ValueOf(value), reflect.ValueOf(prev), 0)
+	unchanged, _ := gobDeterministic(reflect.ValueOf(value), reflect.ValueOf(prev), 0, walkBudget)
+	return unchanged
 }
 
+// walkBudget bounds the nodes gobDeterministic visits. The depth bound
+// alone does not bound a value whose substructure is shared: a node
+// reachable by many paths is walked once per path, so a shallow DAG can
+// still expand exponentially. A value that exhausts the budget takes the
+// encode path, which is always correct; the budget is far above the node
+// count of the flat snapshot values this check exists for.
+const walkBudget = 16384
+
 // gobDeterministic walks two DeepEqual values and rejects shapes whose gob
-// encoding DeepEqual cannot predict. The depth bound keeps cyclic values on
-// the encode path.
-func gobDeterministic(a, b reflect.Value, depth int) bool {
-	if depth > 32 || !a.IsValid() || !b.IsValid() {
-		return false
+// encoding DeepEqual cannot predict, returning the remaining budget. The
+// depth bound keeps cyclic values on the encode path.
+func gobDeterministic(a, b reflect.Value, depth, budget int) (bool, int) {
+	budget--
+	if depth > 32 || budget < 0 || !a.IsValid() || !b.IsValid() {
+		return false, budget
 	}
-	if opaqueEncoder(a.Type()) ||
-		a.Type().Implements(encodedValueType) || reflect.PointerTo(a.Type()).Implements(encodedValueType) {
-		return false
+	if opaqueValueType(a.Type()) {
+		return false, budget
 	}
 	switch a.Kind() {
 	case reflect.Pointer, reflect.Interface:
 		if a.IsNil() || b.IsNil() {
-			return a.IsNil() && b.IsNil()
+			return a.IsNil() && b.IsNil(), budget
 		}
-		return gobDeterministic(a.Elem(), b.Elem(), depth+1)
+		return gobDeterministic(a.Elem(), b.Elem(), depth+1, budget)
 	case reflect.Struct:
 		for i := range a.NumField() {
 			// gob ignores unexported fields; embedded fields are walked
@@ -108,13 +134,14 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 			if field := a.Type().Field(i); field.PkgPath != "" && !field.Anonymous {
 				continue
 			}
-			if !gobDeterministic(a.Field(i), b.Field(i), depth+1) {
-				return false
+			var ok bool
+			if ok, budget = gobDeterministic(a.Field(i), b.Field(i), depth+1, budget); !ok {
+				return false, budget
 			}
 		}
 	case reflect.Slice, reflect.Array:
 		if a.Len() != b.Len() {
-			return false
+			return false, budget
 		}
 		// DeepEqual already compared primitive elements; only float
 		// sign and encoder shapes below need the walk. Walking a large
@@ -124,33 +151,38 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 			case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
 				reflect.String:
-				return true
+				return true, budget
 			}
 		}
 		for i := range a.Len() {
-			if !gobDeterministic(a.Index(i), b.Index(i), depth+1) {
-				return false
+			var ok bool
+			if ok, budget = gobDeterministic(a.Index(i), b.Index(i), depth+1, budget); !ok {
+				return false, budget
 			}
 		}
 	case reflect.Map:
 		if a.Len() != b.Len() || !mapKeyDeterministic(a.Type().Key(), nil) {
-			return false
+			return false, budget
 		}
 		iter := a.MapRange()
 		for iter.Next() {
 			bv := b.MapIndex(iter.Key())
-			if !bv.IsValid() || !gobDeterministic(iter.Value(), bv, depth+1) {
-				return false
+			if !bv.IsValid() {
+				return false, budget
+			}
+			var ok bool
+			if ok, budget = gobDeterministic(iter.Value(), bv, depth+1, budget); !ok {
+				return false, budget
 			}
 		}
 	case reflect.Float32, reflect.Float64:
-		return math.Signbit(a.Float()) == math.Signbit(b.Float())
+		return math.Signbit(a.Float()) == math.Signbit(b.Float()), budget
 	case reflect.Complex64, reflect.Complex128:
 		ac, bc := a.Complex(), b.Complex()
 		return math.Signbit(real(ac)) == math.Signbit(real(bc)) &&
-			math.Signbit(imag(ac)) == math.Signbit(imag(bc))
+			math.Signbit(imag(ac)) == math.Signbit(imag(bc)), budget
 	}
-	return true
+	return true, budget
 }
 
 // sentClones drops the clones of values that failed to encode or fit.
@@ -158,6 +190,16 @@ func gobDeterministic(a, b reflect.Value, depth int) bool {
 // encoded, so a contributor that returns a live, later-mutated value
 // cannot make a changed value look unchanged.
 func sentClones(clones map[string]fwkdl.Cloneable, failures map[string]error) map[string]fwkdl.Cloneable {
+	dropped := false
+	for endpointID := range failures {
+		if _, ok := clones[endpointID]; ok {
+			dropped = true
+			break
+		}
+	}
+	if !dropped {
+		return clones
+	}
 	kept := make(map[string]fwkdl.Cloneable, len(clones))
 	for endpointID, clone := range clones {
 		if _, failed := failures[endpointID]; !failed {

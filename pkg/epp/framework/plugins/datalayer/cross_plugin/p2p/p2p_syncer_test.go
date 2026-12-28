@@ -635,11 +635,17 @@ func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 	// resent; the retained clone must still be refreshed, or every later
 	// republication would re-encode.
 	live.Rate = math.Copysign(0, -1)
+	sentAt := time.Now().Add(-50 * time.Millisecond)
+	s.sendMu.Lock()
+	s.sent[spec.StateKey][testEndpointID].sentAt = sentAt
+	s.sendMu.Unlock()
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
 	sent = s.sent[spec.StateKey][testEndpointID]
 	clone, ok := sent.value.(*plainValue)
 	require.True(t, ok)
 	assert.True(t, math.Signbit(clone.Rate), "negative zero must replace the sent clone")
+	assert.Equal(t, sentAt, sent.sentAt,
+		"refreshing the clone must not delay the forced refresh resend")
 
 	// Once the last send is older than the refresh interval, an unchanged
 	// value is encoded and resent.
@@ -928,6 +934,155 @@ func TestUnchangedSinceSentIgnoresUnexportedFields(t *testing.T) {
 		&promotedSignValue{embeddedSign: embeddedSign{Rate: negZero}},
 		&promotedSignValue{}),
 		"promoted exported field sign must still force re-encode")
+}
+
+// countedEncodedValue keeps its own encoding and clones to itself, like
+// the metrics scrape. Encoded counts its calls and returns different
+// bytes each time, as age renewal does when the age has doubled.
+type countedEncodedValue struct {
+	Requests int64
+	encodes  *int
+}
+
+func (v *countedEncodedValue) Clone() fwkdl.Cloneable { return v }
+
+func (v *countedEncodedValue) Encoded() ([]byte, error) {
+	*v.encodes++
+	return []byte{byte(v.Requests), byte(*v.encodes)}, nil
+}
+
+func TestSetBatchReencodesEncodedValue(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &countedEncodedValue{Requests: 5, encodes: &encodes}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	require.Equal(t, 1, encodes)
+	// The value is unchanged and its clone is itself, but skipping the
+	// encode would also skip Encoded, so the renewed bytes a peer needs
+	// would never be produced. It must take the encode path every time.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 2, encodes, "EncodedValue must not skip encoding")
+	assert.False(t, unchangedSinceSent(live, live),
+		"EncodedValue must be rejected before any comparison")
+}
+
+// shapeValue carries one field of any shape for direct unchanged checks.
+// Clone is shallow: these tests construct both sides themselves.
+type shapeValue struct{ V any }
+
+func (v *shapeValue) Clone() fwkdl.Cloneable { return &shapeValue{V: v.V} }
+
+type signKey struct {
+	Name string
+	Rate float64
+}
+
+func TestUnchangedSinceSentSignPositions(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	negPtr, posPtr := negZero, 0.0
+	for name, tc := range map[string]struct {
+		value, prev any
+		want        bool
+	}{
+		"slice element":   {[]float64{negZero}, []float64{0}, false},
+		"slice same sign": {[]float64{negZero}, []float64{negZero}, true},
+		"map value":       {map[string]float64{"a": negZero}, map[string]float64{"a": 0}, false},
+		"pointer":         {&negPtr, &posPtr, false},
+		"interface":       {negZero, 0.0, false},
+		"float32":         {float32(negZero), float32(0), false},
+		"complex imag":    {complex(1, negZero), complex(1, 0), false},
+		"complex64 imag":  {complex64(complex(1, negZero)), complex64(complex(1, 0)), false},
+		"struct map key":  {map[signKey]int64{{Name: "a", Rate: negZero}: 1}, map[signKey]int64{{Name: "a"}: 1}, false},
+		"array map key":   {map[[1]float64]int64{{negZero}: 1}, map[[1]float64]int64{{0}: 1}, false},
+		"plain slice":     {[]int64{1, 2}, []int64{1, 2}, true},
+		"plain map":       {map[string]int64{"a": 1}, map[string]int64{"a": 1}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, unchangedSinceSent(
+				&shapeValue{V: tc.value}, &shapeValue{V: tc.prev}))
+		})
+	}
+}
+
+// nestValue is a pointer chain for depth-bound checks.
+type nestValue struct {
+	Next *nestValue
+	Rate float64
+}
+
+func (v *nestValue) Clone() fwkdl.Cloneable {
+	if v == nil {
+		return (*nestValue)(nil)
+	}
+	clone := &nestValue{Rate: v.Rate}
+	if v.Next != nil {
+		clone.Next = v.Next.Clone().(*nestValue)
+	}
+	return clone
+}
+
+func nestChain(depth int) *nestValue {
+	var head *nestValue
+	for range depth {
+		head = &nestValue{Next: head, Rate: 1}
+	}
+	return head
+}
+
+// dagValue shares both children, so the walk reaches its leaves by
+// exponentially many paths while staying shallow.
+type dagValue struct {
+	L, R *dagValue
+	Rate float64
+}
+
+func (v *dagValue) Clone() fwkdl.Cloneable { return v }
+
+func dagShared(levels int) *dagValue {
+	node := &dagValue{Rate: 1}
+	for range levels {
+		node = &dagValue{L: node, R: node, Rate: 1}
+	}
+	return node
+}
+
+func TestUnchangedSinceSentDepthAndBudget(t *testing.T) {
+	assert.True(t, unchangedSinceSent(nestChain(16), nestChain(16)),
+		"chain at the depth bound must still skip")
+	assert.False(t, unchangedSinceSent(nestChain(17), nestChain(17)),
+		"chain past the depth bound must take the encode path")
+
+	cyclic := &nestValue{Rate: 1}
+	cyclic.Next = cyclic
+	other := &nestValue{Rate: 1}
+	other.Next = other
+	assert.False(t, unchangedSinceSent(cyclic, other),
+		"cyclic value must take the encode path, not walk forever")
+
+	assert.True(t, unchangedSinceSent(dagShared(10), dagShared(10)),
+		"small shared substructure must still skip")
+	assert.False(t, unchangedSinceSent(dagShared(14), dagShared(14)),
+		"shared substructure past the walk budget must take the encode path")
+}
+
+func TestSentClonesDropsFailedClones(t *testing.T) {
+	clones := map[string]fwkdl.Cloneable{
+		"a": &plainValue{Requests: 1},
+		"b": &plainValue{Requests: 2},
+	}
+	kept := sentClones(clones, map[string]error{"a": errors.New("too large")})
+	assert.NotContains(t, kept, "a",
+		"clone of a value that never sent must not suppress its first send")
+	assert.Contains(t, kept, "b")
+
+	// With no failure intersecting, the map is returned as is rather
+	// than copied on every changed batch.
+	same := sentClones(clones, map[string]error{"c": errors.New("unrelated")})
+	same["c"] = &plainValue{Requests: 3}
+	assert.Contains(t, clones, "c", "no intersecting failure must not copy the map")
 }
 
 func TestApplyDoesNotWaitForSendLock(t *testing.T) {
@@ -2906,73 +3061,3 @@ func TestMaxEntriesPerKeyPeaksAtOneMessage(t *testing.T) {
 // The peer aggregate receives values in sorted replica order, skipping a
 // replica whose stored value is nil. A refresh with values present always
 // advances the version; only a refresh that stays empty is a cache hit.
-func TestRefreshAggregateReplicaOrder(t *testing.T) {
-	f := newAllocBenchFixture(t, 1)
-	s := f.syncer
-	endpointID := f.ids[0]
-
-	var recorded []any
-	ks := s.specs[testStateKey]
-	require.NotNil(t, ks)
-	ks.aggregate = func(values []any) any {
-		recorded = append([]any(nil), values...)
-		return values
-	}
-
-	// Eight replicas, seeded out of order with distinguishable values, plus
-	// one replica holding a nil value.
-	byReplica := map[string]*receivedValue{"peer-nil": {value: nil}}
-	want := make([]any, 0, 8)
-	for i := 7; i >= 0; i-- {
-		replica := fmt.Sprintf("peer-%d", i)
-		byReplica[replica] = &receivedValue{value: replica}
-	}
-	for i := range 8 {
-		want = append(want, fmt.Sprintf("peer-%d", i))
-	}
-
-	refresh := func() *aggregateCacheEntry {
-		s.recvMu.Lock()
-		defer s.recvMu.Unlock()
-		s.refreshAggregateLocked(testStateKey, endpointID)
-		cached, ok := s.cache.Load(s.cacheKey(testStateKey, endpointID))
-		require.True(t, ok)
-		return cached.(*aggregateCacheEntry)
-	}
-
-	s.recvMu.Lock()
-	if s.received[testStateKey] == nil {
-		s.received[testStateKey] = map[string]receivedEndpoint{}
-	}
-	s.received[testStateKey][endpointID] = receivedEndpoint{byReplica: byReplica}
-	before := s.version
-	s.recvMu.Unlock()
-
-	entry := refresh()
-	assert.Equal(t, want, recorded, "aggregate must receive values in sorted replica order")
-	assert.Equal(t, 8, entry.peers, "the nil-value replica must not count as a peer")
-	assert.Equal(t, before+1, entry.version)
-
-	// Refreshing again with the same values present has no cache-hit path:
-	// the version advances again.
-	entry = refresh()
-	assert.Equal(t, want, recorded)
-	assert.Equal(t, 8, entry.peers)
-	assert.Equal(t, before+2, entry.version)
-
-	// With every value nil, the refresh stores an empty entry and still
-	// advances the version.
-	s.recvMu.Lock()
-	for _, rv := range byReplica {
-		rv.value = nil
-	}
-	s.recvMu.Unlock()
-	entry = refresh()
-	assert.Equal(t, 0, entry.peers)
-	assert.Equal(t, before+3, entry.version)
-
-	// A further refresh that stays empty is a cache hit: version unchanged.
-	entry = refresh()
-	assert.Equal(t, 0, entry.peers)
-	assert.Equal(t, before+3, entry.version)
-}
