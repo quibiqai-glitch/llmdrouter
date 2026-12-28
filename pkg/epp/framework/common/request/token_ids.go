@@ -127,9 +127,13 @@ func ParseCanonicalTokenIDs(data []byte) ([]uint32, bool) {
 // into []uint32 rejects every other form, so reading one here would pass on
 // input it would otherwise have refused, and it must keep using
 // ParseCanonicalTokenIDs.
+// The parser lives in pkg/common/request, shared with the coordinator.
 func ParseTokenIDList(data []byte) ([]uint32, bool) {
-	tokenIDs, ok, _ := parseCanonicalTokenIDs(data, true)
-	return tokenIDs, ok
+	tokenIDs, err := reqcommon.ParseTokenIDList(data)
+	if err != nil || len(tokenIDs) == 0 {
+		return nil, false
+	}
+	return tokenIDs, true
 }
 
 // parseCanonicalTokenIDs parses one flat array. ok is false when data is not

@@ -215,6 +215,17 @@ func (s *RenderStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 func (s *RenderStep) executeGenerate(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	logger := log.FromContext(ctx).WithName(RenderStepName)
 
+	// Count raw elements first so an over-limit array is rejected before
+	// extractTokenIDs allocates the []uint32 for it.
+	if s.maxTotalTokens > 0 {
+		if raw, ok := reqCtx.Body["token_ids"].(json.RawMessage); ok {
+			if n, isArray := reqcommon.JSONArrayLen(raw); isArray {
+				if err := s.checkTokenLimit(n); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	tokenIDs, err := extractTokenIDs(reqCtx.Body["token_ids"])
 	if err != nil {
 		return fmt.Errorf("render: %w", err)
@@ -281,28 +292,19 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 
 	switch p := prompt.(type) {
 	case string:
-		// /v1/completions/render returns an array with one element per prompt.
-		// We reject batched prompts above, so we always expect length 1. We
-		// decode into a minimal struct so completions stays decoupled from the
-		// chat-completions response shape.
-		var renderResp []completionsRenderResponse
-		if _, err := s.postRender(ctx, reqCtx, reqcommon.PathCompletions, &renderResp); err != nil {
-			return err
+		return s.executeCompletionsTextPrompt(ctx, reqCtx)
+
+	case json.RawMessage:
+		// The prompt stays raw (see inspectedRequestFields); every shape
+		// keeps the decoded path's accept/reject and error text.
+		i := reqcommon.SkipJSONSpace(p, 0)
+		if i < len(p) && p[i] == '"' {
+			return s.executeCompletionsTextPrompt(ctx, reqCtx)
 		}
-		if len(renderResp) != 1 {
-			return fmt.Errorf("render: expected 1 response element, got %d", len(renderResp))
+		if i < len(p) && p[i] == '[' {
+			return s.executeCompletionsRawArrayPrompt(ctx, reqCtx, p)
 		}
-		tokenIDs := renderResp[0].TokenIDs
-		reqCtx.TokenIDs = tokenIDs
-		reqCtx.PreTokenized = nil
-		if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
-			return err
-		}
-		if forwardsCompletionsTokenIDs(reqCtx) {
-			reqCtx.Body[reqcommon.FieldPrompt] = tokenIDs
-		}
-		logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(tokenIDs))
-		return nil
+		return fmt.Errorf("render: prompt must be a string or token array, got %s: %w", reqcommon.RawJSONTypeName(p), pipeline.ErrBadRequest)
 
 	case []any:
 		// OpenAI /v1/completions accepts four prompt shapes: string, []string,
@@ -344,6 +346,75 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 
 	default:
 		return fmt.Errorf("render: prompt must be a string or token array, got %T: %w", prompt, pipeline.ErrBadRequest)
+	}
+}
+
+// executeCompletionsTextPrompt renders a string prompt. The prompt text
+// itself is never read here: postRender forwards the body, raw or decoded,
+// to the render service.
+func (s *RenderStep) executeCompletionsTextPrompt(ctx context.Context, reqCtx *pipeline.RequestContext) error {
+	logger := log.FromContext(ctx).WithName(RenderStepName)
+	// /v1/completions/render returns an array with one element per prompt.
+	// We reject batched prompts above, so we always expect length 1. We
+	// decode into a minimal struct so completions stays decoupled from the
+	// chat-completions response shape.
+	var renderResp []completionsRenderResponse
+	if _, err := s.postRender(ctx, reqCtx, reqcommon.PathCompletions, &renderResp); err != nil {
+		return err
+	}
+	if len(renderResp) != 1 {
+		return fmt.Errorf("render: expected 1 response element, got %d", len(renderResp))
+	}
+	tokenIDs := renderResp[0].TokenIDs
+	reqCtx.TokenIDs = tokenIDs
+	reqCtx.PreTokenized = nil
+	if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
+		return err
+	}
+	if forwardsCompletionsTokenIDs(reqCtx) {
+		reqCtx.Body[reqcommon.FieldPrompt] = tokenIDs
+	}
+	logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(tokenIDs))
+	return nil
+}
+
+// executeCompletionsRawArrayPrompt is the []any prompt case over the raw
+// bytes, with the same shapes, limit pre-check and error text.
+func (s *RenderStep) executeCompletionsRawArrayPrompt(ctx context.Context, reqCtx *pipeline.RequestContext, raw json.RawMessage) error {
+	logger := log.FromContext(ctx).WithName(RenderStepName)
+	n, _ := reqcommon.JSONArrayLen(raw)
+	if n == 0 {
+		reqCtx.TokenIDs = []uint32{}
+		reqCtx.PreTokenized = nil
+		logger.V(logutil.DEFAULT).Info("prompt is empty array, skipping render", "token_ids_len", 0)
+		return nil
+	}
+	var first json.RawMessage
+	_, _ = reqcommon.VisitJSONArrayElements(raw, func(elem json.RawMessage) error {
+		first = elem
+		return errors.New("first element")
+	})
+	i := reqcommon.SkipJSONSpace(first, 0)
+	switch c := first[i]; {
+	case c == '-' || (c >= '0' && c <= '9'):
+		// Reject oversized arrays before parsing allocates the []uint32.
+		if err := s.checkTokenLimit(n); err != nil {
+			return err
+		}
+		tokenIDs, err := reqcommon.ParseTokenIDList(raw)
+		if err != nil {
+			return fmt.Errorf("render: %w: %w", err, pipeline.ErrBadRequest)
+		}
+		reqCtx.TokenIDs = tokenIDs
+		reqCtx.PreTokenized = nil
+		logger.V(logutil.DEFAULT).Info("prompt is token array, skipping render", "token_ids_len", len(tokenIDs))
+		return nil
+	case c == '"':
+		return fmt.Errorf("render: batched string prompts ([]string) are not supported: %w", pipeline.ErrBadRequest)
+	case c == '[':
+		return fmt.Errorf("render: batched token prompts ([][]int) are not supported: %w", pipeline.ErrBadRequest)
+	default:
+		return fmt.Errorf("render: invalid prompt array element: %s: %w", reqcommon.RawJSONTypeName(first), pipeline.ErrBadRequest)
 	}
 }
 

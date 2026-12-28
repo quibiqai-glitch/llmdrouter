@@ -19,6 +19,7 @@ package request
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -88,6 +89,228 @@ func TestParseTokenIDsNamesTheOffendingIndex(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "index 2") {
 				t.Fatalf("error should name index 2, got: %v", err)
+			}
+		})
+	}
+}
+
+// TestParseTokenIDListParityWithDecoded pins the raw parser to the decoded
+// oracle (json.Unmarshal into []any + ParseTokenIDs): same values, same
+// error text. The corpus is the Cubic boundary/mutant set for this change:
+// float forms a naive integer parser rejects (1e3, 100.0, -0), float64
+// rounding at the uint32 and 2^53 boundaries, and heterogeneous tails a
+// first-element-only shape check would accept.
+func TestParseTokenIDListParityWithDecoded(t *testing.T) {
+	corpus := []string{
+		`[]`, `[0]`, `[1,2,3]`, `[4294967295]`, `[4294967296]`,
+		`[1e2]`, `[100.0]`, `[-0]`, `[1E+3]`, `[1.5]`, `[-1]`,
+		`["1"]`, `[[1]]`, `[true]`, `[null]`, `[{}]`,
+		`[1,"a"]`, `["a",1]`, `[1,null]`, `[ 1 , 2 ]`,
+		`[9007199254740992]`, `[9007199254740993]`,
+		`[10000000000e-9]`, `[12345.000]`, `[0.0]`,
+	}
+	for i, input := range corpus {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			var decoded []any
+			if err := json.Unmarshal([]byte(input), &decoded); err != nil {
+				t.Fatalf("oracle decode %s: %v", input, err)
+			}
+			want, wantErr := ParseTokenIDs(decoded)
+			got, gotErr := ParseTokenIDList([]byte(input))
+			if (wantErr == nil) != (gotErr == nil) {
+				t.Fatalf("ParseTokenIDList(%s) err=%v, oracle err=%v", input, gotErr, wantErr)
+			}
+			if wantErr != nil {
+				if gotErr.Error() != wantErr.Error() {
+					t.Fatalf("ParseTokenIDList(%s) error %q, oracle %q", input, gotErr, wantErr)
+				}
+				return
+			}
+			if len(got) != len(want) {
+				t.Fatalf("ParseTokenIDList(%s) = %v, oracle %v", input, got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("ParseTokenIDList(%s)[%d] = %d, oracle %d", input, i, got[i], want[i])
+				}
+			}
+		})
+	}
+	// Inputs the decoded oracle cannot even unmarshal must still reject.
+	for _, input := range []string{`[1e999]`, `[01]`, `[+1]`, `[1,]`, `"x"`, `123`, `null`, ``} {
+		if _, err := ParseTokenIDList([]byte(input)); err == nil {
+			t.Fatalf("ParseTokenIDList(%q) accepted, want error", input)
+		}
+	}
+}
+
+// TestRawPromptClassificationParity pins raw prompt classification
+// (IsExternalTextRoute over json.RawMessage) to the decoded oracle. Empty
+// arrays and null are external-text (sanitization applies); a heterogeneous
+// or mixed-shape array is not a token array; values above uint32 still
+// classify as token arrays, as they do decoded.
+func TestRawPromptClassificationParity(t *testing.T) {
+	corpus := []string{
+		`"hello"`, `""`, `[]`, `[0]`, `[1,2]`, `["a","b"]`, `[[1,2]]`,
+		`[[1],[2,3]]`, `[[1],[]]`, `[1,[2]]`, `[[1],2]`, `[1,"a"]`,
+		`["a",1]`, `[1.5]`, `[-1]`, `[-0]`, `[1e3]`, `[100.0]`,
+		`[4294967296]`, `[9007199254740993]`, `[9223372036854775807]`,
+		`[true]`, `[null]`, `[{}]`, `null`, `123`, `{}`, `true`,
+	}
+	for i, input := range corpus {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			var decoded any
+			if err := json.Unmarshal([]byte(input), &decoded); err != nil {
+				t.Fatalf("oracle decode %s: %v", input, err)
+			}
+			want := IsExternalTextRoute(APITypeCompletions, decoded)
+			got := IsExternalTextRoute(APITypeCompletions, json.RawMessage(input))
+			if got != want {
+				t.Fatalf("raw classification of %s = %v, decoded oracle %v", input, got, want)
+			}
+		})
+	}
+}
+
+// TestRawTokenFieldsLastWinsAndEscapedKeys covers the duplicate-key
+// sanitization boundary: classification and parsing read the last
+// occurrence (as the decoded map did), escaped keys are found, a raw null
+// is absent-like, and a re-marshalled (sanitized) body carries each field
+// once with the last value.
+func TestRawTokenFieldsLastWinsAndEscapedKeys(t *testing.T) {
+	inspected := map[string]struct{}{FieldModel: {}}
+	body := []byte(`{"model":"m","prompt":[1,2],"prompt":"hello","token_ids":"bad","token_ids":[3],"kv_transfer_params":{"x":1}}`)
+	parsed, err := DecodeRequestBody(body, inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
+		t.Fatal("last prompt is a string: want external text route")
+	}
+	ids, err := ParseTokenIDList(parsed["token_ids"].(json.RawMessage))
+	if err != nil || len(ids) != 1 || ids[0] != 3 {
+		t.Fatalf("last token_ids wins: ids=%v err=%v", ids, err)
+	}
+	out, err := MarshalRequestBody(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(out), `"prompt"`) != 1 || !strings.Contains(string(out), `"prompt":"hello"`) {
+		t.Fatalf("re-marshalled body not deduplicated last-wins: %s", out)
+	}
+
+	parsed, err = DecodeRequestBody([]byte(`{"prompt":"hello","prompt":[1,2]}`), inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
+		t.Fatal("last prompt is a token array: want token route")
+	}
+
+	parsed, err = DecodeRequestBody([]byte(`{"token\u005fids":[7],"prom\u0070t":[8]}`), inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err = ParseTokenIDList(parsed["token_ids"].(json.RawMessage))
+	if err != nil || len(ids) != 1 || ids[0] != 7 {
+		t.Fatalf("escaped token_ids key: ids=%v err=%v", ids, err)
+	}
+	if IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
+		t.Fatal("escaped prompt key holding [8]: want token route")
+	}
+
+	parsed, err = DecodeRequestBody([]byte(`{"token_ids":null,"prompt":null}`), inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsJSONNull(parsed["token_ids"]) || !IsJSONNull(parsed[FieldPrompt]) || !IsJSONNull(nil) {
+		t.Fatal("raw null must be absent-like")
+	}
+	if !IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
+		t.Fatal("null prompt: want external text route")
+	}
+}
+
+// TestParseTokenIDListAllocationsAndAliasing pins the mechanism: parsing a
+// 32K array allocates the result only (no per-token boxing), counting for
+// the limit pre-check allocates nothing per element, and the result does
+// not alias the body buffer.
+func TestParseTokenIDListAllocationsAndAliasing(t *testing.T) {
+	data := tokenArrayFixture(32768)
+	if allocs := testing.AllocsPerRun(10, func() {
+		ids, err := ParseTokenIDList(data)
+		if err != nil || len(ids) != 32768 {
+			t.Fatalf("ids=%d err=%v", len(ids), err)
+		}
+	}); allocs > 2 {
+		t.Fatalf("ParseTokenIDList 32K allocs/run = %v, want <= 2", allocs)
+	}
+	if allocs := testing.AllocsPerRun(10, func() {
+		n, ok := JSONArrayLen(data)
+		if !ok || n != 32768 {
+			t.Fatalf("n=%d ok=%v", n, ok)
+		}
+	}); allocs > 1 {
+		t.Fatalf("JSONArrayLen 32K allocs/run = %v, want <= 1", allocs)
+	}
+	ids, err := ParseTokenIDList(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range data {
+		data[i] = '9'
+	}
+	if ids[0] != 12345 || ids[32767] != 12345 {
+		t.Fatal("result aliases the input buffer")
+	}
+}
+
+func tokenArrayFixture(n int) []byte {
+	var sb strings.Builder
+	sb.WriteByte('[')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString("12345")
+	}
+	sb.WriteByte(']')
+	return []byte(sb.String())
+}
+
+var tokenIDListSink []uint32
+
+// BenchmarkParseTokenIDList compares the raw parse with the boxed decode it
+// replaces (json.Unmarshal into []any + ParseTokenIDs) at small, 32K and
+// 128K sizes. Fixtures are built outside the timed region and results are
+// consumed into a sink.
+func BenchmarkParseTokenIDList(b *testing.B) {
+	for _, n := range []int{16, 32768, 131072} {
+		data := tokenArrayFixture(n)
+		b.Run("raw_"+strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				ids, err := ParseTokenIDList(data)
+				if err != nil {
+					b.Fatal(err)
+				}
+				tokenIDListSink = ids
+			}
+		})
+		b.Run("boxed_"+strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				var decoded []any
+				if err := json.Unmarshal(data, &decoded); err != nil {
+					b.Fatal(err)
+				}
+				ids, err := ParseTokenIDs(decoded)
+				if err != nil {
+					b.Fatal(err)
+				}
+				tokenIDListSink = ids
 			}
 		})
 	}

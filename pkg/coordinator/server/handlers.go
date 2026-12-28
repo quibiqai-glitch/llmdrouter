@@ -385,12 +385,12 @@ func inferenceRoute(path string) string {
 // inspectedRequestFields lists the top-level request fields the handler and
 // the pipeline steps read as Go values; see reqcommon.DecodeRequestBody for why
 // every other field stays raw. The steps that read messages or input decode
-// them on use (promptItems).
+// them on use (promptItems). prompt and token_ids stay raw too: consumers
+// parse a token array on use (reqcommon.ParseTokenIDList) instead of boxing
+// it into []any, and a string prompt is decoded only where its text is read.
 var inspectedRequestFields = map[string]struct{}{
 	reqcommon.FieldModel:          {},
 	reqcommon.FieldStream:         {},
-	"prompt":                      {},
-	"token_ids":                   {},
 	reqcommon.FieldSamplingParams: {},
 	"features":                    {},
 }
