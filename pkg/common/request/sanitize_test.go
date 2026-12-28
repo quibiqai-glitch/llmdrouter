@@ -542,7 +542,6 @@ func BenchmarkFindStripSanitize(b *testing.B) {
 	}
 }
 
-
 // oracleNestedTransferParamsIn is the pre-grouped-walk implementation: one
 // nestedKey walk per leaf, decoding a raw group once per leaf it may hold.
 var oracleNestedTransferParams = []struct {
