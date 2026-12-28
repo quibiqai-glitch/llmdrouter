@@ -27,6 +27,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
@@ -823,6 +824,35 @@ func TestResolveSessionID_BoundsLongIdentifiers(t *testing.T) {
 		upper := "SHA256:" + strings.Repeat("a", 64)
 		if got := fromHeader(upper); got != upper {
 			t.Errorf("ResolveSessionID(%q) = %q, want unchanged", upper, got)
+		}
+	})
+
+	// A short identifier trimmed out of a huge padded header must not
+	// retain the header's backing allocation as a binding key.
+	t.Run("trimmed_short_identifier_is_cloned", func(t *testing.T) {
+		raw := strings.Repeat(" ", 8192) + "session-1" + strings.Repeat(" ", 8192)
+		got := fromHeader(raw)
+		if got != "session-1" {
+			t.Fatalf("ResolveSessionID(padded) = %q, want %q", got, "session-1")
+		}
+		if unsafe.StringData(got) == unsafe.StringData(raw[8192:]) {
+			t.Errorf("trimmed identifier retains padded header backing allocation")
+		}
+	})
+
+	t.Run("whitespace_only_header_falls_through_to_attribute", func(t *testing.T) {
+		req := &scheduling.InferenceRequest{Headers: map[string]string{"x-session-id": "   "}}
+		req.PutAttribute(attrKey, "from-attribute")
+		got := ResolveSessionID(context.Background(), req,
+			[]SessionIDSource{{Header: "x-session-id"}, {Attribute: attr}})
+		if got != "from-attribute" {
+			t.Errorf("ResolveSessionID = %q, want attribute value", got)
+		}
+	})
+
+	t.Run("bare_hashed_prefix_literal_is_rehashed", func(t *testing.T) {
+		if got := fromHeader("sha256:"); got != hashOf("sha256:") {
+			t.Errorf("ResolveSessionID(%q) = %q, want %q", "sha256:", got, hashOf("sha256:"))
 		}
 	})
 }

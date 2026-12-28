@@ -263,14 +263,15 @@ func ResolveSessionID(ctx context.Context, request *scheduling.InferenceRequest,
 	}
 	for _, source := range sources {
 		if source.Header != "" {
-			if id := strings.TrimSpace(request.Headers[NormalizeHeader(source.Header)]); id != "" {
-				return boundedSessionID(id)
+			raw := request.Headers[NormalizeHeader(source.Header)]
+			if id := strings.TrimSpace(raw); id != "" {
+				return boundedSessionID(id, len(id) != len(raw))
 			}
 			continue
 		}
-		if id, ok := attributeString(ctx, request, source); ok {
-			if id = strings.TrimSpace(id); id != "" {
-				return boundedSessionID(id)
+		if raw, ok := attributeString(ctx, request, source); ok {
+			if id := strings.TrimSpace(raw); id != "" {
+				return boundedSessionID(id, len(id) != len(raw))
 			}
 		}
 	}
@@ -281,9 +282,15 @@ func ResolveSessionID(ctx context.Context, request *scheduling.InferenceRequest,
 // maxSessionIDLength. The mapping is deterministic, so every request of a
 // session resolves to the same value from any source. An id already carrying
 // the hashed prefix is hashed as well: returned as is, it would collide with
-// the hashed form of the longer identifier it names.
-func boundedSessionID(id string) string {
+// the hashed form of the longer identifier it names. When trimming shrank
+// the raw value, id is a substring view retaining the raw backing
+// allocation; clone it so a short identifier padded inside a huge header
+// does not pin that header as a binding key.
+func boundedSessionID(id string, trimmed bool) string {
 	if len(id) <= maxSessionIDLength && !strings.HasPrefix(id, hashedSessionIDPrefix) {
+		if trimmed {
+			return strings.Clone(id)
+		}
 		return id
 	}
 	sum := sha256.Sum256([]byte(id))
