@@ -19,6 +19,7 @@ package request
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -61,11 +62,16 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 	// the speculative allocation at most two thirds of the input size, so
 	// commas inside a rejected string element cannot amplify it. Append
 	// growth covers denser arrays.
-	hint := min(len(data)/6+1, 1<<17)
+	hint := len(data) / 6
+	if hint < 1<<17 {
+		hint++
+	} else {
+		hint = 1 << 17
+	}
 	ids := make([]uint32, 0, hint)
 	if i < len(data) && data[i] == ']' {
 		if skipJSONSpace(data, i+1) != len(data) {
-			return nil, fmt.Errorf("trailing data after JSON array of token ids")
+			return nil, errors.New("trailing data after JSON array of token ids")
 		}
 		return ids, nil
 	}
@@ -77,16 +83,16 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 		ids = append(ids, id)
 		i = skipJSONSpace(data, end)
 		if i >= len(data) {
-			return nil, fmt.Errorf("unexpected end of JSON array of token ids")
+			return nil, errors.New("unexpected end of JSON array of token ids")
 		}
 		if data[i] == ']' {
 			if skipJSONSpace(data, i+1) != len(data) {
-				return nil, fmt.Errorf("trailing data after JSON array of token ids")
+				return nil, errors.New("trailing data after JSON array of token ids")
 			}
 			return ids, nil
 		}
 		if data[i] != ',' {
-			return nil, fmt.Errorf("expected ',' or ']' in JSON array of token ids")
+			return nil, errors.New("expected ',' or ']' in JSON array of token ids")
 		}
 		i = skipJSONSpace(data, i+1)
 	}
@@ -116,7 +122,7 @@ func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 		// through to the decoded read and its float64 semantics. The fast
 		// bound is MaxInt on 32-bit platforms, where the decoded read
 		// rejects values above it even though they fit uint32.
-		if value <= maxFastTokenID && j < len(data) && isJSONNumberDelimiter(data[j]) && !(data[i] == '0' && j-i > 1) {
+		if value <= maxFastTokenID && j < len(data) && isJSONNumberDelimiter(data[j]) && (data[i] != '0' || j-i <= 1) {
 			return uint32(value), j, nil //#nosec G115 -- guarded by [0, MaxUint32] above
 		}
 	}
