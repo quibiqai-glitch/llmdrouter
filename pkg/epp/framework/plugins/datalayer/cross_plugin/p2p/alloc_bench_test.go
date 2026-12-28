@@ -41,6 +41,7 @@ var allocBenchSink any
 
 type allocBenchFixture struct {
 	syncer *P2PSyncer
+	loads  *loads
 	spec   fwkdl.CrossReplicaSpec
 	ids    []string
 	raw    []byte
@@ -63,7 +64,7 @@ func newAllocBenchFixture(tb testing.TB, endpoints int) *allocBenchFixture {
 	require.Empty(tb, s.SetBatch(context.Background(), spec, ids, time.Second))
 	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
 	require.NoError(tb, err)
-	return &allocBenchFixture{syncer: s, spec: spec, ids: ids, raw: raw, now: time.Now()}
+	return &allocBenchFixture{syncer: s, loads: loads, spec: spec, ids: ids, raw: raw, now: time.Now()}
 }
 
 // applyFromPeers stores the same value from peers replicas for ids[0].
@@ -120,26 +121,18 @@ func BenchmarkSetBatchMixed(b *testing.B) {
 
 func benchmarkSetBatchChurn(b *testing.B, changing int) {
 	b.Helper()
-	s := newP2PSyncer(context.Background(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
-	loads := newLoads()
-	ids := make([]string, 32)
-	for i := range ids {
-		ids[i] = fmt.Sprintf("vortex/backend-rank-%d", i)
-		loads.set(ids[i], 5)
-	}
-	spec := loads.spec()
-	require.Empty(b, s.SetBatch(context.Background(), spec, ids, time.Second))
+	f := newAllocBenchFixture(b, 32)
 	b.Run(fmt.Sprintf("endpoints=32/changing=%d", changing), func(b *testing.B) {
 		b.ReportAllocs()
 		requests := int64(5)
 		for b.Loop() {
 			b.StopTimer()
 			requests = 11 - requests
-			for _, id := range ids[:changing] {
-				loads.set(id, requests)
+			for _, id := range f.ids[:changing] {
+				f.loads.set(id, requests)
 			}
 			b.StartTimer()
-			allocBenchSink = s.SetBatch(context.Background(), spec, ids, time.Second)
+			allocBenchSink = f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second)
 		}
 	})
 }
