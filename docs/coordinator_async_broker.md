@@ -17,6 +17,8 @@ The step is optional and must run first in the pipeline when enabled. Queued req
 
 Everything is communicated through headers on a standard OpenAI request, and payloads are not parsed. The step resolves the tenant from a header, classifies the request reserved or overflow against Redis quota counters using the same key scheme as the AP's redis-quota gate (one quota account per tenant across all modes when both sides use the same attribute), and expresses priority as InferenceObjective names the EPP understands. Objective and fairness headers are always stamped server side, so clients cannot self-assign priority.
 
+The tenant value is limited to 128 bytes and must not contain `:`. A request, fetch, or delete carrying a longer tenant is rejected with a 400 error. When upgrading, note that results queued before the upgrade under a tenant longer than 128 bytes can no longer be fetched or deleted through these endpoints; they remain in Redis until their TTL expires. Shorten such tenant names before upgrading if those results must stay reachable.
+
 ```
 POST http://gateway:8081/v1/chat/completions
 Content-Type: application/json
