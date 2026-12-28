@@ -1088,8 +1088,18 @@ func TestNewRenderTransport_TLSSessionCache(t *testing.T) {
 			require.NotNil(t, transport.TLSClientConfig)
 			assert.NotNil(t, transport.TLSClientConfig.ClientSessionCache)
 			assert.Equal(t, cfg.InsecureSkipVerify, transport.TLSClientConfig.InsecureSkipVerify)
+			// Neither shape sets a root pool: system roots verify, and
+			// insecureSkipVerify skips verification.
+			assert.Nil(t, transport.TLSClientConfig.RootCAs)
 		})
 	}
+
+	caCert, _ := generateTestCert(t, t.TempDir())
+	customCA, err := newRenderTransport(&vllmConfig{CACertPath: caCert})
+	require.NoError(t, err)
+	assert.NotNil(t, customCA.TLSClientConfig.RootCAs)
+	assert.NotNil(t, customCA.TLSClientConfig.ClientSessionCache,
+		"custom-CA endpoints without a client certificate still resume sessions")
 
 	clientCert, clientKey := generateTestCert(t, t.TempDir())
 	mtls, err := newRenderTransport(&vllmConfig{ClientCertPath: clientCert, ClientKeyPath: clientKey})
@@ -1104,6 +1114,15 @@ func TestNewRenderTransport_TLSSessionCache(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, first.TLSClientConfig.ClientSessionCache != second.TLSClientConfig.ClientSessionCache,
 		"each transport must own its session cache")
+
+	cache := first.TLSClientConfig.ClientSessionCache
+	for i := range renderTLSSessionCacheEntries + 1 {
+		cache.Put(fmt.Sprintf("host-%d", i), &tls.ClientSessionState{})
+	}
+	_, ok := cache.Get("host-0")
+	assert.False(t, ok, "the cache must evict past its entry bound")
+	_, ok = cache.Get(fmt.Sprintf("host-%d", renderTLSSessionCacheEntries))
+	assert.True(t, ok)
 }
 
 // TestRenderTransport_ResumesTLSSessionOnNewConnection forces a fresh TCP
