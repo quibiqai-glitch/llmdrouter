@@ -172,6 +172,26 @@ fi
 
 slug() { echo "$1" | tr '/' '_'; }
 
+# Validate requested regexes before compiling or running anything:
+# an invalid regex must fail here with a clear message, not exit
+# mid-benchmark before the checker can report it.
+if [ -n "$EXTRA_SELECTION" ]; then
+  python3 - "$SCRIPT_DIR" $EXTRA_SELECTION <<'PYEOF' || exit 2
+import sys
+sys.path.insert(0, sys.argv[1])
+import bench_gate_check as check
+bad = []
+for entry in sys.argv[2:]:
+    try:
+        check.selection_matches(entry, {})
+    except Exception as exc:  # re.error and friends
+        bad.append(f"{entry}: bad regex: {exc}")
+if bad:
+    print("\n".join(bad), file=sys.stderr)
+    sys.exit(1)
+PYEOF
+fi
+
 phase_start=$SECONDS
 phase() {
   echo "phase $1: $((SECONDS - phase_start))s elapsed"
