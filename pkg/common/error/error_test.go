@@ -364,3 +364,36 @@ func TestFormatError_HeaderBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatError_HeaderFloodAndCaseVariant(t *testing.T) {
+	// Exact contract spelling beats a case variant that sorts earlier.
+	got, err := FormatError(Error{Code: ResourceExhausted, Msg: "x", Headers: map[string]string{
+		"RETRY-AFTER": "evil", RetryAfterHeaderKey: "5"}}, reqcommon.APITypeCompletions, "")
+	if err != nil || got.Headers[RetryAfterHeaderKey] != "5" || len(got.Headers) != 1 {
+		t.Errorf("case variant: headers = %v err %v, want only retry-after=5", got.Headers, err)
+	}
+	// A flood keeps only the contract headers, exact spelling winning.
+	headers := map[string]string{"RETRY-AFTER": "evil", RetryAfterHeaderKey: "5",
+		RequestDroppedReasonHeaderKey: "rejected"}
+	for i := range 5000 {
+		headers[fmt.Sprintf("aaa-%04d", i)] = "v"
+	}
+	got, err = FormatError(Error{Code: ResourceExhausted, Msg: "x", Headers: headers},
+		reqcommon.APITypeCompletions, "")
+	if err != nil || len(got.Headers) != 2 || got.Headers[RetryAfterHeaderKey] != "5" {
+		t.Errorf("flood: headers = %v err %v, want 2 contract headers", got.Headers, err)
+	}
+}
+
+func BenchmarkValidHeadersFlood(b *testing.B) {
+	headers := map[string]string{RetryAfterHeaderKey: "5"}
+	for i := range 100000 {
+		headers[fmt.Sprintf("aaa-%06d", i)] = "v"
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := validHeaders(headers); len(got) != 1 {
+			b.Fatalf("headers = %v, want only retry-after", got)
+		}
+	}
+}

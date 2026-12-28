@@ -227,6 +227,9 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 // failure_mode_allow. Oversized headers are dropped whole, never truncated.
 const (
 	maxErrorHeaders          = 16
+	// Above this many input headers only the contract headers are kept:
+	// sorting a flood to pick 16 would cost more than the reply it bounds.
+	maxErrorHeaderScan       = 1024
 	maxErrorHeaderBytes      = 8192
 	maxErrorHeaderKeyBytes   = 128
 	maxErrorHeaderValueBytes = 2048
@@ -234,12 +237,35 @@ const (
 
 // validHeaders copies headers within the bounds above, dropping any Envoy or
 // net/http cannot serialize (empty or non-token key, control character in the
-// value). Contract headers go first, then sorted order, so a flood cannot
-// push retry-after past the caps; over-cap headers are skipped and smaller
-// later ones may fit. Case variants collapse to the first valid one.
+// value). Contract headers go first (exact spelling before case variants),
+// then sorted order, so a flood cannot push retry-after past the caps;
+// over-cap headers are skipped and smaller later ones may fit. Case variants
+// collapse to the first valid one. A flood over maxErrorHeaderScan keeps
+// only the contract headers, found by one map scan with no sort.
 func validHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return maps.Clone(headers)
+	}
+	if len(headers) > maxErrorHeaderScan {
+		contract := make(map[string]string, 2)
+		for key := range headers {
+			if headerPriority(key) < 2 {
+				if prev, ok := contract[strings.ToLower(key)]; !ok || key < prev {
+					contract[strings.ToLower(key)] = key
+				}
+			}
+		}
+		// Exact spelling wins over any case variant.
+		for _, name := range []string{RetryAfterHeaderKey, RequestDroppedReasonHeaderKey} {
+			if _, ok := headers[name]; ok {
+				contract[name] = name
+			}
+		}
+		kept := make(map[string]string, len(contract))
+		for _, key := range contract {
+			kept[key] = headers[key]
+		}
+		headers = kept
 	}
 	keys := slices.Sorted(maps.Keys(headers))
 	slices.SortStableFunc(keys, func(a, b string) int {
@@ -268,11 +294,15 @@ func validHeaders(headers map[string]string) map[string]string {
 }
 
 func headerPriority(key string) int {
-	switch strings.ToLower(key) {
+	switch key {
 	case RetryAfterHeaderKey, RequestDroppedReasonHeaderKey:
 		return 0
-	default:
+	}
+	switch strings.ToLower(key) {
+	case RetryAfterHeaderKey, RequestDroppedReasonHeaderKey:
 		return 1
+	default:
+		return 2
 	}
 }
 
