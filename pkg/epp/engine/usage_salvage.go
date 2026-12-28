@@ -59,10 +59,13 @@ func salvageDroppedSSELine(ctx context.Context, s *Session, dropped []byte, line
 			s.salvagedUsage = &fwkrequest.Usage{}
 		}
 		mergeUsage(s.salvagedUsage, *usage)
+		// A negative accumulator poisons the sum: once the salvaged total
+		// is unrepresentable, later events must not restart it as a
+		// partial count. mergeSampleCompletionTokens drops it.
 		if sum, ok := checkedTokenSum(s.salvagedCompletionTokens, usage.CompletionTokens); ok {
 			s.salvagedCompletionTokens = sum
 		} else {
-			s.salvagedCompletionTokens = 0
+			s.salvagedCompletionTokens = -1
 		}
 		// A salvaged event of a parser that reports per-sample counts is one
 		// sample's final event. Start the per-sample sum here so it also applies
@@ -261,7 +264,13 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 	if err := json.Unmarshal(obj, &fields); err != nil {
 		return nil
 	}
-	prompt, _ := usagepkg.PromptTokens(fields)
+	prompt, promptOK := usagepkg.PromptTokens(fields)
+	_, promptField := fields[reqcommon.FieldPromptTokens]
+	_, inputField := fields[reqcommon.FieldInputTokens]
+	// A prompt field that does not validate (including a bucket sum that
+	// overflows) makes the prompt count unknown, not zero: no total may
+	// be derived from it.
+	promptUnknown := !promptOK && (promptField || inputField)
 	var completion int
 	for _, key := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
 		if n, ok := usagepkg.Count(fields[key]); ok {
@@ -278,15 +287,15 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 	}
 	if total, ok := usagepkg.Count(fields[reqcommon.FieldTotalTokens]); ok && total != 0 {
 		usage.TotalTokens = total
-	} else if total, ok := checkedTokenSum(usage.PromptTokens, usage.CompletionTokens); ok {
+	} else if total, ok := checkedTokenSum(usage.PromptTokens, usage.CompletionTokens); ok && !promptUnknown {
 		usage.TotalTokens = total
 	}
-	if cached, ok := usagepkg.CachedTokens(fields); ok {
+	if cached, ok := usagepkg.CachedTokens(fields); ok && !promptUnknown {
 		usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: min(cached, prompt)}
 	}
 	// Anthropic reports the cache read at the root of the usage object.
 	if usage.PromptTokenDetails == nil {
-		if cached, ok := usagepkg.Count(fields[reqcommon.FieldCacheReadInputTokens]); ok && cached != 0 {
+		if cached, ok := usagepkg.Count(fields[reqcommon.FieldCacheReadInputTokens]); ok && cached != 0 && !promptUnknown {
 			usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: min(cached, prompt)}
 		}
 	}

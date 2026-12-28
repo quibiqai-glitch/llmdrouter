@@ -373,10 +373,18 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	if src.CacheCreation > 0 {
 		acc.CacheCreation = src.CacheCreation
 	}
-	if prompt, ok := checkedTokenSum(acc.Uncached, acc.CacheRead); ok {
-		if prompt, ok := checkedTokenSum(prompt, acc.CacheCreation); ok && prompt > 0 {
-			dst.PromptTokens = prompt
-		}
+	prompt, ok := checkedTokenSum(acc.Uncached, acc.CacheRead)
+	if ok {
+		prompt, ok = checkedTokenSum(prompt, acc.CacheCreation)
+	}
+	if !ok {
+		// The prompt count is unrepresentable, so no total can be derived
+		// from it; the previously recorded prompt is left as measured.
+		dst.TotalTokens = 0
+		return
+	}
+	if prompt > 0 {
+		dst.PromptTokens = prompt
 	}
 	if total, ok := checkedTokenSum(dst.PromptTokens, dst.CompletionTokens); ok {
 		dst.TotalTokens = total
@@ -396,13 +404,19 @@ func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src ma
 		(*acc)[index] = tokens
 	}
 	completion := unindexed
+	valid := completion >= 0
 	for _, tokens := range *acc {
-		sum, ok := checkedTokenSum(completion, tokens)
-		if !ok {
-			completion = 0
+		if !valid {
 			break
 		}
-		completion = sum
+		completion, valid = checkedTokenSum(completion, tokens)
+	}
+	if !valid {
+		// The completion count is unrepresentable, so neither it nor a
+		// total derived from it can be recorded.
+		dst.CompletionTokens = 0
+		dst.TotalTokens = 0
+		return
 	}
 	dst.CompletionTokens = completion
 	if total, ok := checkedTokenSum(dst.PromptTokens, dst.CompletionTokens); ok {

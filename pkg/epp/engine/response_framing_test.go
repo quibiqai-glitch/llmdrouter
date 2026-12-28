@@ -1497,12 +1497,12 @@ func TestMergeUsageCheckedSums(t *testing.T) {
 	dst = fwkrequest.Usage{CompletionTokens: 5}
 	acc = fwkrh.DisjointInputTokens{Uncached: math.MaxInt, CacheRead: 1}
 	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
-	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5, TotalTokens: 5}, dst)
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5}, dst)
 
 	dst = fwkrequest.Usage{PromptTokens: 10}
 	samples := map[int]int{0: math.MaxInt, 1: 1}
 	mergeSampleCompletionTokens(&dst, &samples, nil, 0)
-	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}, dst)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10}, dst)
 
 	// A sum that lands exactly on math.MaxInt is representable and kept.
 	dst = fwkrequest.Usage{PromptTokens: math.MaxInt - 1}
@@ -1518,12 +1518,18 @@ func TestMergeUsageCheckedSums(t *testing.T) {
 	dst = fwkrequest.Usage{CompletionTokens: 5}
 	acc = fwkrh.DisjointInputTokens{Uncached: -4, CacheRead: 10}
 	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
-	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5, TotalTokens: 5}, dst)
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5}, dst)
 
 	dst = fwkrequest.Usage{PromptTokens: 10}
 	samples = map[int]int{0: -3}
 	mergeSampleCompletionTokens(&dst, &samples, nil, 0)
-	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}, dst)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10}, dst)
+
+	// A poisoned (negative) unindexed salvaged sum drops completion and total.
+	dst = fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+	samples = map[int]int{}
+	mergeSampleCompletionTokens(&dst, &samples, nil, -1)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10}, dst)
 
 	// A negative source count never replaces the accumulated value.
 	dst = fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55}
@@ -1531,9 +1537,10 @@ func TestMergeUsageCheckedSums(t *testing.T) {
 		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: -4}})
 	assert.Equal(t, fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55}, dst)
 
-	// Invalid disjoint buckets leave prior prompt (stale) and recompute total.
-	dst = fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5}
+	// Invalid disjoint buckets leave the prior prompt as measured but drop
+	// the derived total rather than recompute it from a stale prompt.
+	dst = fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55}
 	acc = fwkrh.DisjointInputTokens{Uncached: math.MaxInt, CacheRead: 1}
 	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
-	assert.Equal(t, fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55}, dst)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5}, dst)
 }

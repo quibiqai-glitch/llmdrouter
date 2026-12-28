@@ -18,6 +18,8 @@ package engine
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -817,7 +819,9 @@ func TestSalvageUsageRejectsInvalidCounts(t *testing.T) {
 		{"string grammar decimal", `{"prompt_tokens":10,"completion_tokens":"100.0"}`, usage(10, 100, 110, -1)},
 		{"invalid total falls back to sum", `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":-1}`, usage(10, 5, 15, -1)},
 		{"string total kept", `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":"99"}`, usage(10, 5, 99, -1)},
-		{"sum overflow drops total", `{"prompt_tokens":"9223372036854775807","completion_tokens":1}`, usage(9223372036854775807, 1, 0, -1)},
+		{"sum overflow drops total", `{"prompt_tokens":"` + strconv.Itoa(math.MaxInt) + `","completion_tokens":1}`, usage(math.MaxInt, 1, 0, -1)},
+		{"prompt bucket overflow drops derived total", `{"input_tokens":"` + strconv.Itoa(math.MaxInt) + `","cache_read_input_tokens":1,"output_tokens":5}`, usage(0, 5, 0, -1)},
+		{"invalid prompt drops derived total", `{"prompt_tokens":-1,"completion_tokens":5}`, usage(0, 5, 0, -1)},
 		{"invalid primary falls through to alias", `{"prompt_tokens":10,"completion_tokens":-5,"output_tokens":7}`, usage(10, 7, 17, -1)},
 		{"valid zero primary wins over alias", `{"prompt_tokens":10,"completion_tokens":0,"output_tokens":7}`, usage(10, 0, 10, -1)},
 		{"negative cache read dropped", `{"input_tokens":30,"output_tokens":5,"cache_read_input_tokens":-3}`, usage(30, 5, 35, -1)},
