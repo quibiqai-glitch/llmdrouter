@@ -297,6 +297,36 @@ func TestResponseDetectorJSON(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "duplicate choices empty then tool calls",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[],"choices":[{"message":{"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate message empty then tool calls",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{},"message":{"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate content empty then tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content":[],"content":[{"type":"tool_use"}]}`,
+			want:    true,
+		},
+		{
+			name:    "escaped messages context keys",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"con\u0074ent":[{"ty\u0070e":"tool_use"}]}`,
+			want:    true,
+		},
+		{
+			name:    "escaped content block key",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content\u005fblock":{"type":"tool_use"}}`,
+			want:    true,
+		},
+		{
 			name:       "malformed response",
 			surface:    reqcommon.APITypeChatCompletions,
 			body:       `{"choices":[`,
