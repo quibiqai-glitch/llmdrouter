@@ -79,8 +79,8 @@ const (
 // bootstrap_room at the top level and pulls the KV blocks of that room from
 // that host and port. routed_dp_rank and disagg_prefill_dp_rank name the
 // data-parallel rank a request leg runs on.
-// FindExternalTextFields and StripExternalTextFields also cover the copies of
-// the transfer fields in nestedTransferParams.
+// FindExternalTextFields and StripExternalTextFields also cover the
+// nested copies of the transfer fields.
 var ExternalTextRouteSanitizedFields = []string{
 	FieldPromptTokenIDs,
 	FieldPromptRenderFingerprint,
@@ -120,100 +120,180 @@ var SGLangOverrideHeaderKeys = []string{
 	SGLangOverrideDisaggPrefillDPRankHeaderKey,
 }
 
-// nestedTransferParams lists router-owned keys inside nested vLLM extra-arg
-// maps. The vLLM engine reads kv_transfer_params, ec_transfer_params, and
-// kv_cache_report_mode from SamplingParams.extra_args. A client writes that
-// map as sampling_params.extra_args on /inference/v1/generate. vllm-rs also
-// accepts the name vllm_xargs there, and accepts any JSON value in the
-// top-level vllm_xargs of the OpenAI routes. Client-supplied
-// kv_cache_report_mode=full causes vLLM to re-announce cached blocks, which
-// inflates eventDedupFilter reference counts and retains evicted blocks in the
+// The nested copies of the transfer fields live in vLLM extra-arg maps:
+// the engine reads the three leaf keys below from SamplingParams.extra_args,
+// written by clients as sampling_params.extra_args (vllm-rs also accepts
+// vllm_xargs there and at the top level). Client kv_cache_report_mode=full
+// makes vLLM re-announce cached blocks, retaining evicted blocks in the
 // prefix-cache index.
-var nestedTransferParams = []struct {
-	parents []string
-	key     string
-	name    string
-}{
-	{parents: []string{FieldVLLMXArgs}, key: FieldKVTransferParams, name: "vllm_xargs.kv_transfer_params"},
-	{parents: []string{FieldVLLMXArgs}, key: FieldECTransferParams, name: "vllm_xargs.ec_transfer_params"},
-	{parents: []string{FieldVLLMXArgs}, key: FieldKVCacheReportMode, name: "vllm_xargs.kv_cache_report_mode"},
-	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldKVTransferParams, name: "sampling_params.extra_args.kv_transfer_params"},
-	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldECTransferParams, name: "sampling_params.extra_args.ec_transfer_params"},
-	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldKVCacheReportMode, name: "sampling_params.extra_args.kv_cache_report_mode"},
-	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldKVTransferParams, name: "sampling_params.vllm_xargs.kv_transfer_params"},
-	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldECTransferParams, name: "sampling_params.vllm_xargs.ec_transfer_params"},
-	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldKVCacheReportMode, name: "sampling_params.vllm_xargs.kv_cache_report_mode"},
+var nestedLeafKeys = []string{FieldKVTransferParams, FieldECTransferParams, FieldKVCacheReportMode}
+var nestedLeafNeedles = [][]byte{[]byte(nestedLeafKeys[0]), []byte(nestedLeafKeys[1]), []byte(nestedLeafKeys[2])}
+
+type nestedGroup struct {
+	segment  string
+	names    [3]string // prefix + "." + nestedLeafKeys[i], precomputed
+	children []nestedGroup
 }
 
-// nestedKey reports whether the object at path parents inside value holds key.
-// With strip it also returns value without key. An object is a decoded
-// map[string]any, which is edited in place, or a json.RawMessage, which is
-// encoded again. Any other value holds no key.
-func nestedKey(value any, parents []string, key string, strip bool) (any, bool) {
+func leafGroup(segment, prefix string) nestedGroup {
+	return nestedGroup{segment: segment, names: [3]string{
+		prefix + "." + nestedLeafKeys[0],
+		prefix + "." + nestedLeafKeys[1],
+		prefix + "." + nestedLeafKeys[2],
+	}}
+}
+
+var nestedGroups = []nestedGroup{
+	leafGroup(FieldVLLMXArgs, FieldVLLMXArgs),
+	{segment: FieldSamplingParams, children: []nestedGroup{
+		leafGroup(FieldExtraArgs, FieldSamplingParams+"."+FieldExtraArgs),
+		leafGroup(FieldVLLMXArgs, FieldSamplingParams+"."+FieldVLLMXArgs)}},
+}
+
+// processNested reports leaf copies under one group, deleting on strip.
+// changed means strip removed a leaf here or below; the caller writes out
+// back. Find never mutates. Maps are edited in place; raw JSON is decoded
+// at most once, re-encoded only when changed, else returned verbatim.
+func processNested(value any, group nestedGroup, strip bool) (any, []string, bool) {
 	switch obj := value.(type) {
 	case map[string]any:
-		if len(parents) == 0 {
-			if _, ok := obj[key]; !ok {
-				return value, false
+		found, changed := []string(nil), false
+		if len(group.children) > 0 {
+			for _, child := range group.children {
+				out, names, childChanged := processNested(obj[child.segment], child, strip)
+				found = append(found, names...)
+				if childChanged {
+					obj[child.segment] = out
+					changed = true
+				}
 			}
-			if strip {
-				delete(obj, key)
+		} else {
+			for i, key := range nestedLeafKeys {
+				if _, ok := obj[key]; ok {
+					found = append(found, group.names[i])
+					if strip {
+						delete(obj, key)
+						changed = true
+					}
+				}
 			}
-			return value, true
 		}
-		child, found := nestedKey(obj[parents[0]], parents[1:], key, strip)
-		if found && strip {
-			obj[parents[0]] = child
-		}
-		return value, found
+		return value, found, changed
 	case json.RawMessage:
-		// A key that is not written literally has an escape, and an escape
-		// has a backslash. An object without both cannot hold key, so most
-		// requests skip the decoding.
-		if !bytes.Contains(obj, []byte(key)) && bytes.IndexByte(obj, '\\') < 0 {
-			return value, false
+		if len(obj) == 0 { // absent child of a raw parent
+			return value, nil, false
+		}
+		// A leaf key is written literally (needle present) or with an
+		// escape. Only a \u escape can produce a letter or underscore of
+		// a leaf key; the other JSON escapes cannot. Absence
+		// needs no needle and no \u in the complete object. Segment
+		// names are not needles: an escaped segment still leaves a
+		// literal leaf needle, or a \u in the leaf key itself.
+		if !bytes.Contains(obj, nestedLeafNeedles[0]) && !bytes.Contains(obj, nestedLeafNeedles[1]) &&
+			!bytes.Contains(obj, nestedLeafNeedles[2]) && !bytes.Contains(obj, []byte(`\u`)) {
+			return value, nil, false
 		}
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(obj, &fields) != nil || fields == nil {
-			return value, false
+			return value, nil, false
 		}
-		if len(parents) == 0 {
-			if _, ok := fields[key]; !ok {
-				return value, false
+		found, changed := []string(nil), false
+		if len(group.children) > 0 {
+			for _, child := range group.children {
+				out, names, childChanged := processNested(fields[child.segment], child, strip)
+				found = append(found, names...)
+				if childChanged {
+					fields[child.segment], _ = out.(json.RawMessage)
+					changed = true
+				}
 			}
-			delete(fields, key)
 		} else {
-			child, found := nestedKey(fields[parents[0]], parents[1:], key, strip)
-			if !found {
-				return value, false
+			for i, key := range nestedLeafKeys {
+				if _, ok := fields[key]; ok {
+					found = append(found, group.names[i])
+					if strip {
+						delete(fields, key)
+						changed = true
+					}
+				}
 			}
-			fields[parents[0]], _ = child.(json.RawMessage)
 		}
-		// The fields come from valid JSON, so the encoding cannot fail. A nil
-		// result would encode as null, which also removes the key. Without
-		// strip, the caller does not use the encoded object.
-		encoded, _ := json.Marshal(fields)
-		return json.RawMessage(encoded), true
+		if !changed {
+			// Decoding keeps the last duplicate key, so a dirty first
+			// copy of a segment or leaf key followed by a clean last
+			// copy reports nothing found; returning the raw bytes
+			// verbatim would still forward the dirty copy to any
+			// consumer that does not decode last-wins. On strip,
+			// re-encode the decoded object so only the surviving
+			// copy is forwarded. Find stays semantic and unmutated.
+			if strip && hasDuplicateKeys(obj, group) {
+				encoded, _ := json.Marshal(fields)
+				return json.RawMessage(encoded), found, true
+			}
+			return value, found, false
+		}
+		encoded, _ := json.Marshal(fields) // fields are valid JSON; cannot fail
+		return json.RawMessage(encoded), found, true
 	default:
-		return value, false
+		return value, nil, false
 	}
 }
 
-// nestedTransferParamsIn returns the names of the nestedTransferParams copies
-// in body, and deletes them when strip is true.
+// hasDuplicateKeys reports whether the raw object repeats a key this group
+// acts on: a child segment name, or a leaf key. Escaped and literal spellings
+// of the same key count as duplicates. Other repeated keys are left alone.
+func hasDuplicateKeys(obj json.RawMessage, group nestedGroup) bool {
+	keys := nestedLeafKeys
+	if len(group.children) > 0 {
+		keys = make([]string, len(group.children))
+		for i, child := range group.children {
+			keys[i] = child.segment
+		}
+	}
+	seen := make(map[string]bool, len(keys))
+	dec := json.NewDecoder(bytes.NewReader(obj))
+	if _, err := dec.Token(); err != nil { // opening brace
+		return false
+	}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if key, ok := tok.(string); ok {
+			for _, want := range keys {
+				if key == want {
+					if seen[key] {
+						return true
+					}
+					seen[key] = true
+				}
+			}
+		}
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// nestedTransferParamsIn returns the nested copies in body, deleting on strip.
 func nestedTransferParamsIn(body map[string]any, strip bool) []string {
 	var found []string
-	for _, field := range nestedTransferParams {
-		if _, ok := nestedKey(body, field.parents, field.key, strip); ok {
-			found = append(found, field.name)
+	for _, group := range nestedGroups {
+		out, names, changed := processNested(body[group.segment], group, strip)
+		found = append(found, names...)
+		if changed {
+			body[group.segment] = out
 		}
 	}
 	return found
 }
 
 // FindTransferParams returns the names of the client copies of the
-// transferParams in body: the top-level fields and the nestedTransferParams
-// copies. Returns nil when none are present.
+// transferParams in body: the top-level fields and the nested copies.
+// Returns nil when none are present.
 func FindTransferParams(body map[string]any) []string {
 	var found []string
 	for _, field := range transferParams {
@@ -289,7 +369,7 @@ func IsExternalTextRoute(apiType APIType, completionsPrompt any) bool {
 
 // FindExternalTextFields returns the names of any forbidden external text-route
 // fields present in body: the ExternalTextRouteSanitizedFields in their order,
-// then the nestedTransferParams copies. Returns nil when none are present.
+// then the nested copies. Returns nil when none are present.
 func FindExternalTextFields(body map[string]any) []string {
 	var found []string
 	for _, field := range ExternalTextRouteSanitizedFields {
