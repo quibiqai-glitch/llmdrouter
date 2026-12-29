@@ -141,6 +141,8 @@ func benchmarkSetBatchChurn(b *testing.B, changing int) {
 // and one encoded copy per endpoint and spec.
 func TestSentCloneRetention(t *testing.T) {
 	f := newAllocBenchFixture(t, 32)
+	// One unchanged republication establishes the retained clones.
+	require.Empty(t, f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second))
 	sent := f.syncer.sent[testStateKey]
 	require.Len(t, sent, 32)
 	dataBytes := 0

@@ -615,6 +615,9 @@ func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 	firstData := sent.data
 
 	require.Greater(t, len(firstData), 8192, "encoded form must dwarf the unchanged check")
+	// The first unchanged republication establishes the retained clone
+	// through the byte comparison; later republications skip the encode.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
@@ -1279,7 +1282,34 @@ func TestSetBatchV2FramingFailureRetainsNoClone(t *testing.T) {
 	require.Empty(t, s.SetBatch(t.Context(), spec, []string{"x/a"}, time.Second))
 	sent := s.sent[spec.StateKey]["x/a"]
 	require.NotNil(t, sent)
-	assert.NotNil(t, sent.value, "a sent value that can skip encoding retains its clone")
+	assert.Nil(t, sent.value,
+		"a first send retains no clone until an unchanged republication")
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{"x/a"}, time.Second))
+	assert.NotNil(t, s.sent[spec.StateKey]["x/a"].value,
+		"an unchanged republication retains the clone")
+}
+
+// A value that changes on every cycle must not retain a clone: the clone
+// and the comparison against it can only skip an encode for a value that
+// republishes unchanged, so retaining one taxes the changed path. The
+// first unchanged republication establishes the clone instead.
+func TestSetBatchChangedValueRetainsNoClone(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	loads := newLoads()
+	spec := loads.spec()
+	for requests := int64(5); requests < 9; requests++ {
+		loads.set(testEndpointID, requests)
+		require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+		assert.Nil(t, s.sent[spec.StateKey][testEndpointID].value,
+			"changed value at requests=%d must not retain a clone", requests)
+	}
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotNil(t, s.sent[spec.StateKey][testEndpointID].value,
+		"unchanged republication must retain the clone")
+	loads.set(testEndpointID, 9)
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotNil(t, s.sent[spec.StateKey][testEndpointID].value,
+		"a change after republication replaces the retained clone")
 }
 
 func TestApplyDoesNotWaitForSendLock(t *testing.T) {

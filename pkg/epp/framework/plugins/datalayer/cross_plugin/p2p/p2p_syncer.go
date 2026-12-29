@@ -745,14 +745,24 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		}
 		if values == nil {
 			values = make(map[string][]byte)
-			clones = make(map[string]fwkdl.Cloneable)
 		}
 		values[endpointID] = data
-		// Clone now, while the value still matches the bytes just
-		// encoded: cloning after the rest of the batch would retain
-		// any mutation made in between as if it had been sent. The
-		// clone is discarded below if framing the value fails.
-		clones[endpointID] = retainedClone(value)
+		// Retain a clone only once an unchanged republication has
+		// shown the endpoint republishes: the byte-equal path above
+		// establishes the first clone, and a changed value after that
+		// replaces it. An endpoint that changes on every cycle never
+		// pays for a clone, or for the comparison against one, that
+		// cannot skip an encode. Clone now, while the value still
+		// matches the bytes just encoded: cloning after the rest of
+		// the batch would retain any mutation made in between as if
+		// it had been sent. The clone is discarded below if framing
+		// the value fails.
+		if prev := recent[i]; prev != nil && prev.value != nil {
+			if clones == nil {
+				clones = make(map[string]fwkdl.Cloneable)
+			}
+			clones[endpointID] = retainedClone(value)
+		}
 	}
 
 	if len(unheld) > 0 {
