@@ -603,7 +603,7 @@ func TestCancelEntryLocked_DoubleCancelAndInvariant(t *testing.T) {
 	cancelEntryLocked(b, entries[1])
 	assert.Equal(t, 3, b.live)
 	assert.Len(t, b.entries, 4)
-	for _, e := range entries {
+	for _, e := range slices.Clone(entries) {
 		cancelEntryLocked(b, e)
 		cancelEntryLocked(b, e)
 	}
