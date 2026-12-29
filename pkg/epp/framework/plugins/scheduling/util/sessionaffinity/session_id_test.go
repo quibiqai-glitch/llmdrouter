@@ -18,6 +18,8 @@ package sessionaffinity
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"math"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
@@ -934,6 +937,165 @@ func TestSessionIDHeader_Consumes(t *testing.T) {
 				if _, ok := consumes.Optional[key]; !ok {
 					t.Errorf("Optional is missing %v", key)
 				}
+			}
+		})
+	}
+}
+
+func TestResolveSessionID_BoundsLongIdentifiers(t *testing.T) {
+	const attr = "agent-identity"
+	attrKey := plugin.NewDataKey(attr, "")
+	headerSources := []SessionIDSource{{Header: "x-session-id"}}
+	fromHeader := func(value string) string {
+		req := &scheduling.InferenceRequest{Headers: map[string]string{"x-session-id": value}}
+		return ResolveSessionID(context.Background(), req, headerSources)
+	}
+	hashOf := func(value string) string {
+		sum := sha256.Sum256([]byte(value))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	atBound := strings.Repeat("a", 128)
+	overBound := strings.Repeat("a", 129)
+
+	t.Run("identifier_at_bound_is_unchanged", func(t *testing.T) {
+		if got := fromHeader(atBound); got != atBound {
+			t.Errorf("ResolveSessionID(%d bytes) = %q, want unchanged", len(atBound), got)
+		}
+	})
+
+	// Oracle rows pin the chunked digest against the one-shot hash at and
+	// around every chunk boundary, so a dropped or duplicated chunk fails.
+	for _, n := range []int{129, 255, 256, 257, 511, 512, 513, 8192, 65536} {
+		id := strings.Repeat("a", n)
+		if got := fromHeader(id); got != hashOf(id) {
+			t.Errorf("ResolveSessionID(%d bytes) = %q, want oracle %q", n, got, hashOf(id))
+		}
+		if got := fromHeader(id); len(got) != 71 {
+			t.Errorf("hashed %d-byte identifier is %d bytes, want 71", n, len(got))
+		}
+	}
+
+	t.Run("multibyte_straddling_chunk_boundary", func(t *testing.T) {
+		// é is two bytes at offsets 255 and 256, split across chunks.
+		id := strings.Repeat("a", 255) + "é" + strings.Repeat("b", 64)
+		if len(id) != 321 {
+			t.Fatalf("fixture is %d bytes, want 321", len(id))
+		}
+		if got := fromHeader(id); got != hashOf(id) {
+			t.Errorf("straddling identifier = %q, want oracle %q", got, hashOf(id))
+		}
+	})
+
+	t.Run("distinct_long_identifiers_stay_distinct", func(t *testing.T) {
+		other := strings.Repeat("a", 128) + "b"
+		if fromHeader(overBound) == fromHeader(other) {
+			t.Errorf("long identifiers differing in the last byte resolved to the same value")
+		}
+	})
+
+	t.Run("attribute_and_header_sources_hash_identically", func(t *testing.T) {
+		req := &scheduling.InferenceRequest{Headers: map[string]string{}}
+		req.PutAttribute(attrKey, overBound)
+		got := ResolveSessionID(context.Background(), req, []SessionIDSource{{Attribute: attr}})
+		if got != fromHeader(overBound) {
+			t.Errorf("attribute resolve = %q, want header resolve %q", got, fromHeader(overBound))
+		}
+	})
+
+	t.Run("whitespace_is_trimmed_before_bounding", func(t *testing.T) {
+		if got := fromHeader("  " + overBound + "  "); got != hashOf(overBound) {
+			t.Errorf("padded long identifier = %q, want %q", got, hashOf(overBound))
+		}
+		if got := fromHeader("  sha256:" + strings.Repeat("a", 64) + "  "); got != hashOf("sha256:"+strings.Repeat("a", 64)) {
+			t.Errorf("padded literal hashed form = %q, want rehashed", got)
+		}
+	})
+
+	t.Run("literal_hashed_form_does_not_collide_with_hashed_identifier", func(t *testing.T) {
+		literal := hashOf(overBound)
+		if got := fromHeader(literal); got == literal {
+			t.Errorf("literal %q resolved to itself, colliding with the hashed long identifier", literal)
+		} else if got != hashOf(literal) {
+			t.Errorf("literal hashed form = %q, want %q", got, hashOf(literal))
+		}
+		// Exactly at the bound but carrying the prefix: still rehashed.
+		exact := "sha256:" + strings.Repeat("a", 121)
+		if len(exact) != 128 {
+			t.Fatalf("fixture is %d bytes, want 128", len(exact))
+		}
+		if got := fromHeader(exact); got != hashOf(exact) {
+			t.Errorf("128-byte prefixed identifier = %q, want %q", got, hashOf(exact))
+		}
+		if got := fromHeader("sha256:"); got != hashOf("sha256:") {
+			t.Errorf("bare prefix = %q, want %q", got, hashOf("sha256:"))
+		}
+	})
+
+	// The bound counts bytes, the unit retained as a binding key: 64
+	// two-byte runes sit exactly at it and pass through, 65 hash.
+	t.Run("bound_counts_bytes_not_runes", func(t *testing.T) {
+		atBoundRunes := strings.Repeat("é", 64)
+		if got := fromHeader(atBoundRunes); got != atBoundRunes {
+			t.Errorf("ResolveSessionID(%d bytes) = %q, want unchanged", len(atBoundRunes), got)
+		}
+		overBoundRunes := strings.Repeat("é", 65)
+		if got := fromHeader(overBoundRunes); got != hashOf(overBoundRunes) {
+			t.Errorf("ResolveSessionID(%d bytes) = %q, want %q", len(overBoundRunes), got, hashOf(overBoundRunes))
+		}
+	})
+
+	// Only the exact lowercase prefix the hashed form carries is rehashed;
+	// a differently-cased short identifier cannot collide with it and is
+	// returned unchanged.
+	t.Run("uppercase_prefix_is_unchanged", func(t *testing.T) {
+		upper := "SHA256:" + strings.Repeat("a", 64)
+		if got := fromHeader(upper); got != upper {
+			t.Errorf("ResolveSessionID(%q) = %q, want unchanged", upper, got)
+		}
+	})
+
+	// A short identifier trimmed out of a huge padded header must not
+	// retain the header's backing allocation as a binding key.
+	t.Run("trimmed_short_identifier_is_cloned", func(t *testing.T) {
+		raw := strings.Repeat(" ", 8192) + "session-1" + strings.Repeat(" ", 8192)
+		got := fromHeader(raw)
+		if got != "session-1" {
+			t.Fatalf("ResolveSessionID(padded) = %q, want %q", got, "session-1")
+		}
+		if unsafe.StringData(got) == unsafe.StringData(raw[8192:]) {
+			t.Errorf("trimmed identifier retains padded header backing allocation")
+		}
+	})
+
+	t.Run("whitespace_only_header_falls_through_to_attribute", func(t *testing.T) {
+		req := &scheduling.InferenceRequest{Headers: map[string]string{"x-session-id": "   "}}
+		req.PutAttribute(attrKey, "from-attribute")
+		got := ResolveSessionID(context.Background(), req,
+			[]SessionIDSource{{Header: "x-session-id"}, {Attribute: attr}})
+		if got != "from-attribute" {
+			t.Errorf("ResolveSessionID = %q, want attribute value", got)
+		}
+	})
+}
+
+var resolveSessionIDSink string
+
+func BenchmarkResolveSessionID(b *testing.B) {
+	sources := []SessionIDSource{{Header: DefaultHeader}}
+	for _, tc := range []struct{ name, id string }{
+		{"short_36", strings.Repeat("a", 36)},
+		{"exact_128", strings.Repeat("a", 128)},
+		{"long_1024", strings.Repeat("a", 1024)},
+		{"long_8192", strings.Repeat("a", 8192)},
+		{"long_65536", strings.Repeat("a", 65536)},
+		{"prefixed_71", "sha256:" + strings.Repeat("a", 64)},
+		{"padded_short", strings.Repeat(" ", 8192) + strings.Repeat("a", 36) + strings.Repeat(" ", 8192)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := &scheduling.InferenceRequest{Headers: map[string]string{DefaultHeader: tc.id}}
+			b.ReportAllocs()
+			for b.Loop() {
+				resolveSessionIDSink = ResolveSessionID(context.Background(), req, sources)
 			}
 		})
 	}
