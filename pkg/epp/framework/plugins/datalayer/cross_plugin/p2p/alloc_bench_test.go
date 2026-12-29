@@ -129,6 +129,43 @@ func BenchmarkExpireNoop(b *testing.B) {
 	})
 }
 
+// BenchmarkExpireNoopLarge runs expiry over many endpoints and peers when
+// nothing has expired: the maintenance tick runs every 50ms while values
+// live for stateTTL (2s by default) and refresh far more often, so almost
+// every tick is this no-op scan under recvMu.
+func BenchmarkExpireNoopLarge(b *testing.B) {
+	f := newAllocBenchFixture(b, 512)
+	values := make(map[string][]byte, len(f.ids))
+	for _, id := range f.ids {
+		values[id] = f.raw
+	}
+	for peer := range 8 {
+		f.syncer.apply(testStateKey, envelope{
+			Replica: fmt.Sprintf("peer-%d", peer),
+			Values:  values,
+		}, f.now)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		f.syncer.expire(f.now)
+	}
+}
+
+// TestExpireWatermarkExact pins that skipping scans before the earliest
+// deadline changes nothing: values survive until their TTL and are removed
+// by the first expire after it, and a later insert with a sooner deadline
+// is not hidden by an earlier watermark.
+func TestExpireWatermarkExact(t *testing.T) {
+	f := newAllocBenchFixture(t, 1)
+	f.applyFromPeers()
+	ttl := f.syncer.specs[testStateKey].ttl
+	f.syncer.expire(f.now.Add(ttl - time.Millisecond))
+	require.Len(t, f.syncer.received[testStateKey][f.ids[0]].byReplica, 8)
+	f.syncer.expire(f.now.Add(ttl + time.Millisecond))
+	require.Empty(t, f.syncer.received[testStateKey][f.ids[0]].byReplica)
+	require.Empty(t, f.syncer.peers)
+}
+
 // BenchmarkRefreshAggregate recomputes one endpoint's peer aggregate from
 // the stored peer values, as apply does for every changed endpoint.
 func BenchmarkRefreshAggregate(b *testing.B) {

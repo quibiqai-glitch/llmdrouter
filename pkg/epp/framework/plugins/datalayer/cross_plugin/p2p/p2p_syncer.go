@@ -193,6 +193,12 @@ type P2PSyncer struct {
 	seqLimits     sequencedLimits
 	// peers includes silent replicas with retained values, up to maxPeers.
 	peers map[string]*peerState
+	// nextExpire is a lower bound on the earliest time expire can change
+	// anything: every received value's receivedAt+ttl and every peer's
+	// heardAt+stateTTL is at or after it. Refreshes only extend deadlines,
+	// so inserts note their deadline and each scan recomputes the bound.
+	// Zero means scan. Guarded by recvMu.
+	nextExpire time.Time
 	// peerStreams tracks the highest stream sequence per replica while any stream
 	// for that replica is open or an older inbound stream has not yet identified
 	// itself, so expiry cannot revive a superseded stream.
@@ -1145,6 +1151,7 @@ func (s *P2PSyncer) acceptPeerStreamLocked(protocol int32, replica, pod string, 
 		}
 		peer = &peerState{pod: pod}
 		s.peers[replica] = peer
+		s.noteExpiryLocked(now.Add(s.stateTTL))
 		s.newPeerLog.Do(func() {
 			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: receiving from peer", "pod", pod, "replica", replica)
 		})
@@ -1286,6 +1293,7 @@ func (s *P2PSyncer) applyValueLocked(
 	}
 	s.releaseSequencedBytesLocked(replica, ep.byReplica[replica])
 	ep.byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
+	s.noteExpiryLocked(now.Add(ks.ttl))
 	if now.After(ep.newestAt) {
 		ep.newestAt = now
 	}
@@ -1451,9 +1459,26 @@ func (s *P2PSyncer) maintain() {
 
 // Each value expires independently of peer heartbeats. A silent peer must
 // keep its slot while any of its values count toward the aggregate.
+// noteExpiryLocked lowers the expire watermark to deadline if sooner.
+// recvMu must be held.
+func (s *P2PSyncer) noteExpiryLocked(deadline time.Time) {
+	if s.nextExpire.IsZero() || deadline.Before(s.nextExpire) {
+		s.nextExpire = deadline
+	}
+}
+
 func (s *P2PSyncer) expire(now time.Time) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
+	if !s.nextExpire.IsZero() && now.Before(s.nextExpire) {
+		return
+	}
+	var next time.Time
+	note := func(deadline time.Time) {
+		if next.IsZero() || deadline.Before(next) {
+			next = deadline
+		}
+	}
 	retained := make(map[string]struct{})
 	for key, byEndpoint := range s.received {
 		ttl := s.specs[key].ttl
@@ -1467,8 +1492,11 @@ func (s *P2PSyncer) expire(now time.Time) {
 						expired = true
 					}
 					delete(ep.byReplica, replica)
-				} else if age > s.stateTTL && rv.value != nil {
-					retained[replica] = struct{}{}
+				} else {
+					note(rv.receivedAt.Add(ttl))
+					if age > s.stateTTL && rv.value != nil {
+						retained[replica] = struct{}{}
+					}
 				}
 			}
 			if len(ep.byReplica) == 0 {
@@ -1486,8 +1514,13 @@ func (s *P2PSyncer) expire(now time.Time) {
 				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: no message from peer for stateTTL", "pod", peer.pod, "replica", replica,
 					"stateTTL", s.stateTTL)
 			})
+		} else if !keep {
+			// A retained peer becomes deletable when its retained values
+			// expire, and those deadlines are already noted above.
+			note(peer.heardAt.Add(s.stateTTL))
 		}
 	}
+	s.nextExpire = next
 }
 
 // reconcileLinks opens a link to each discovered peer and closes links to

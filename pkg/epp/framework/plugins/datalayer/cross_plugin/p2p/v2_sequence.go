@@ -257,6 +257,9 @@ func (s *P2PSyncer) applySequencePageLocked(
 			seq:        &sequencedState{epoch: epoch},
 		}
 		byReplica[replica] = rv
+		if ks := s.specs[key]; ks != nil {
+			s.noteExpiryLocked(now.Add(ks.ttl))
+		}
 		replaced = false
 		return hadValue
 	}
