@@ -31,6 +31,7 @@ Supports two algorithms, selected by the `strategy` parameter:
 | `sources` | list | one `header` source `x-session-id` | Where the session identifier is read from, in priority order; the first non-empty match wins. Each source sets exactly one of `header` (a request header name) or `attribute` (a request-attribute key published by an upstream plugin). |
 | `evictionTtlSeconds` | float | `300` | How long a session binding survives unused. A request of the session running on the bound pod uses the binding until its stream ends. |
 | `evictionSweepSeconds` | float | `10` | How often expired bindings are swept. |
+| `maxBindings` | int | `100000` | Maximum number of session bindings held at once. A new session arriving at the bound is not bound and expresses no preference until a binding expires. Set to `0` to disable the bound. |
 
 ### Default Configuration (without PD disaggregation)
 

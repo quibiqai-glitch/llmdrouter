@@ -19,6 +19,7 @@ package sessionaffinity
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ const testPluginKey = plugin.StateKey("session-affinity-test")
 type testOptions struct {
 	profileName        string
 	evictionTTLSeconds float64
+	maxBindings        *int
 }
 
 func newTestSessionIDHeader(t *testing.T, overrides func(*testOptions)) *SessionIDHeader {
@@ -54,6 +56,7 @@ func newTestSessionIDHeader(t *testing.T, overrides func(*testOptions)) *Session
 		Sources:              []SessionIDSource{{Header: DefaultHeader}},
 		EvictionTTLSeconds:   opts.evictionTTLSeconds,
 		EvictionSweepSeconds: 10,
+		MaxBindings:          opts.maxBindings,
 	}
 	s, err := NewSessionIDHeader(
 		config, opts.profileName, testPluginKey,
@@ -937,4 +940,171 @@ func TestSessionIDHeader_Consumes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func maxBindingsOption(n int) func(*testOptions) {
+	return func(opts *testOptions) { opts.maxBindings = &n }
+}
+
+// At the binding bound a new session is not bound and expresses no
+// preference, while bound sessions keep their bindings.
+func TestSessionIDHeader_MaxBindings_NewSessionNotBoundAtBound(t *testing.T) {
+	s := newTestSessionIDHeader(t, maxBindingsOption(2))
+	endpointA := newTestEndpoint("pod-a")
+	endpointB := newTestEndpoint("pod-b")
+
+	s.PreRequest(context.Background(), requestWithSession("s1"), schedulingResultFor(endpointA))
+	s.PreRequest(context.Background(), requestWithSession("s2"), schedulingResultFor(endpointB))
+	s.PreRequest(context.Background(), requestWithSession("s3"), schedulingResultFor(endpointA))
+
+	if got := s.boundPod("s3"); got != "" {
+		t.Errorf("boundPod(s3) = %q, want unbound at the bound", got)
+	}
+	if _, ok := s.Choose(context.Background(), requestWithSession("s3"),
+		[]scheduling.Endpoint{endpointA, endpointB}); ok {
+		t.Error("Choose(s3) reported a preference, want abstain at the bound")
+	}
+	// Bound sessions still refresh on their bound pod at the bound.
+	s.PreRequest(context.Background(), requestWithSession("s1"), schedulingResultFor(endpointA))
+	if got, want := s.boundPod("s1"), podKey("pod-a"); got != want {
+		t.Errorf("boundPod(s1) = %q, want %q", got, want)
+	}
+	if got, want := s.boundPod("s2"), podKey("pod-b"); got != want {
+		t.Errorf("boundPod(s2) = %q, want %q", got, want)
+	}
+	if s.bindingCount != 2 {
+		t.Errorf("bindingCount = %d, want 2", s.bindingCount)
+	}
+}
+
+// An expired binding frees its slot, so a later session can bind.
+func TestSessionIDHeader_MaxBindings_ExpiryFreesSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSessionIDHeader(t, maxBindingsOption(1))
+		endpointA := newTestEndpoint("pod-a")
+
+		s.PreRequest(context.Background(), requestWithSession("s1"), schedulingResultFor(endpointA))
+		s.PreRequest(context.Background(), requestWithSession("s2"), schedulingResultFor(endpointA))
+		if got := s.boundPod("s2"); got != "" {
+			t.Fatalf("boundPod(s2) = %q, want unbound at the bound", got)
+		}
+
+		time.Sleep(pastTTL)
+		if got := s.boundPod("s1"); got != "" {
+			t.Fatalf("boundPod(s1) = %q, want expired", got)
+		}
+		s.PreRequest(context.Background(), requestWithSession("s2"), schedulingResultFor(endpointA))
+		if got, want := s.boundPod("s2"), podKey("pod-a"); got != want {
+			t.Errorf("boundPod(s2) after expiry = %q, want %q", got, want)
+		}
+		if s.bindingCount != 1 {
+			t.Errorf("bindingCount = %d, want 1", s.bindingCount)
+		}
+	})
+}
+
+// An explicit zero bound disables the limit.
+func TestSessionIDHeader_MaxBindings_ZeroIsUnbounded(t *testing.T) {
+	s := newTestSessionIDHeader(t, maxBindingsOption(0))
+	endpointA := newTestEndpoint("pod-a")
+	for i := range 100 {
+		s.PreRequest(context.Background(), requestWithSession(fmt.Sprintf("s%d", i)), schedulingResultFor(endpointA))
+	}
+	if s.bindingCount != 100 {
+		t.Errorf("bindingCount = %d, want 100", s.bindingCount)
+	}
+}
+
+// Concurrent first binds never exceed the bound.
+func TestSessionIDHeader_MaxBindings_ConcurrentFirstBinds(t *testing.T) {
+	s := newTestSessionIDHeader(t, maxBindingsOption(10))
+	endpointA := newTestEndpoint("pod-a")
+
+	var wg sync.WaitGroup
+	for i := range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.PreRequest(context.Background(), requestWithSession(fmt.Sprintf("s%d", i)), schedulingResultFor(endpointA))
+		}()
+	}
+	wg.Wait()
+
+	bound := 0
+	s.bindings.Range(func(_, _ any) bool { bound++; return true })
+	if bound != 10 || s.bindingCount != 10 {
+		t.Errorf("bound = %d, bindingCount = %d, want both 10", bound, s.bindingCount)
+	}
+}
+
+func TestSessionIDConfig_MaxBindingsDefaultsAndValidation(t *testing.T) {
+	c := SessionIDConfig{}
+	c.ApplyDefaults()
+	if c.MaxBindings == nil || *c.MaxBindings != defaultMaxBindings {
+		t.Errorf("MaxBindings after ApplyDefaults = %v, want %d", c.MaxBindings, defaultMaxBindings)
+	}
+
+	zero := 0
+	c = SessionIDConfig{MaxBindings: &zero}
+	c.ApplyDefaults()
+	if c.MaxBindings == nil || *c.MaxBindings != 0 {
+		t.Errorf("explicit zero MaxBindings = %v, want preserved 0", c.MaxBindings)
+	}
+
+	negative := -1
+	c = SessionIDConfig{
+		Sources:              []SessionIDSource{{Header: DefaultSessionIDHeader}},
+		EvictionTTLSeconds:   300,
+		EvictionSweepSeconds: 10,
+		MaxBindings:          &negative,
+	}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "maxBindings must be >= 0") {
+		t.Errorf("Validate with negative maxBindings error = %v, want maxBindings error", err)
+	}
+	if _, err := NewSessionIDHeader(c, "", testPluginKey,
+		utils.NewTestHandle(utils.NewTestContext(t))); err == nil ||
+		!strings.Contains(err.Error(), "maxBindings must be >= 0") {
+		t.Errorf("NewSessionIDHeader with negative maxBindings error = %v, want maxBindings error", err)
+	}
+}
+
+// BenchmarkSessionIDHeaderPreRequest measures the two steady-state
+// PreRequest paths the binding bound touches: refreshing a bound session
+// and turning away a new session at the bound.
+func BenchmarkSessionIDHeaderPreRequest(b *testing.B) {
+	endpointA := newTestEndpoint("pod-a")
+	result := schedulingResultFor(endpointA)
+	newHeader := func(maxBindings int) *SessionIDHeader {
+		return &SessionIDHeader{
+			sources:     []SessionIDSource{{Header: DefaultHeader}},
+			pluginKey:   testPluginKey,
+			ttl:         300 * time.Second,
+			maxBindings: maxBindings,
+			running:     map[placement]int{},
+			pluginState: plugin.NewPluginState(context.Background()),
+		}
+	}
+
+	b.Run("refresh_bound_session", func(b *testing.B) {
+		s := newHeader(defaultMaxBindings)
+		req := requestWithSession("s1")
+		s.PreRequest(context.Background(), req, result)
+		b.ReportAllocs()
+		for b.Loop() {
+			s.PreRequest(context.Background(), req, result)
+		}
+	})
+
+	b.Run("new_session_at_bound", func(b *testing.B) {
+		s := newHeader(1)
+		s.PreRequest(context.Background(), requestWithSession("s1"), result)
+		req := requestWithSession("s2")
+		b.ReportAllocs()
+		for b.Loop() {
+			s.PreRequest(context.Background(), req, result)
+		}
+		if s.bindingCount != 1 {
+			b.Fatalf("bindingCount = %d, want 1", s.bindingCount)
+		}
+	})
 }
