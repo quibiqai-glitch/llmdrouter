@@ -271,12 +271,24 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 // client before the server closes it under a request.
 const renderIdleConnTimeout = 4 * time.Second
 
+// renderTLSSessionCacheEntries bounds the TLS session cache. The render
+// endpoint is one host, so this covers its address rotation with room to
+// spare while keeping the retained session tickets small.
+const renderTLSSessionCacheEntries = 32
+
 // newRenderTransport returns an http.Transport tuned for the render endpoint:
 // HTTP/2 is disabled (vLLM doesn't support it) and the idle-connection pool
 // is sized for the in-pod sidecar case while still being reasonable for a
-// dedicated render Service. When the config carries TLS fields (caCertPath,
-// clientCertPath/clientKeyPath, insecureSkipVerify), the transport is
-// configured for https.
+// dedicated render Service. The TLS client config is always set, including
+// for an https URL verified against the system roots, because it carries the
+// session cache: crypto/tls disables session resumption when
+// ClientSessionCache is nil, so every connection opened after the idle pool
+// expires or fills would otherwise pay a full handshake. The cache belongs
+// to this transport alone, so a session established under one plugin's CA is
+// never offered by another plugin. A client-certificate (mTLS) config gets
+// no cache: a resumed session does not present the client certificate again,
+// so the endpoint could not re-check a revoked or expired certificate until
+// the session ticket expires.
 func newRenderTransport(cfg *vllmConfig) (*http.Transport, error) {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConns = 0
@@ -287,13 +299,11 @@ func newRenderTransport(cfg *vllmConfig) (*http.Transport, error) {
 	t.ForceAttemptHTTP2 = false
 	t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 
-	if cfg.hasTLS() {
-		tlsCfg, err := renderTLSConfig(cfg)
-		if err != nil {
-			return nil, err
-		}
-		t.TLSClientConfig = tlsCfg
+	tlsCfg, err := renderTLSConfig(cfg)
+	if err != nil {
+		return nil, err
 	}
+	t.TLSClientConfig = tlsCfg
 	return t, nil
 }
 
@@ -302,7 +312,12 @@ func (c *vllmConfig) hasTLS() bool {
 }
 
 func renderTLSConfig(cfg *vllmConfig) (*tls.Config, error) {
-	tc := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify} //#nosec
+	tc := &tls.Config{
+		InsecureSkipVerify: cfg.InsecureSkipVerify, //#nosec G402 -- operator-supplied insecureSkipVerify config, same as before
+	}
+	if cfg.ClientCertPath == "" && cfg.ClientKeyPath == "" {
+		tc.ClientSessionCache = tls.NewLRUClientSessionCache(renderTLSSessionCacheEntries)
+	}
 
 	if !cfg.InsecureSkipVerify && cfg.CACertPath != "" {
 		pem, err := os.ReadFile(cfg.CACertPath)
