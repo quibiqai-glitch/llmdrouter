@@ -100,6 +100,8 @@ jobs:
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
           TRACE: ${{ inputs.trace && '1' || '0' }}
           PROFILE: '0' # demoted: rent budget exceeded in CI, dispatch only
+          EXTRA_SELECTION: 'pkg/common/request|BenchmarkParseTokenIDList'
+          BENCH_GATE_ALLOW_MISSING: 'pkg/common/request'
         run: |
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"
