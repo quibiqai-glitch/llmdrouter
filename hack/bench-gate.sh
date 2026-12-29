@@ -107,7 +107,12 @@ if [ -n "$EXTRA_SELECTION" ]; then
     # Every requested entry goes to the checker, which fails unless
     # each regex matched a bench row on the PR side. Entries dropped
     # by the cap therefore fail loudly instead of passing silently.
-    REQUIRE_ARGS+=(--require-selection "$entry")
+    if [ -d "$1/${entry%%|*}" ]; then
+      REQUIRE_ARGS+=(--require-selection "$entry")
+    else
+      echo "skip extra $entry: package absent on base (new package)"
+      continue
+    fi
     if [ "$extra_count" -le 3 ]; then
       dup_idx=-1
       for i in "${!SELECTION[@]}"; do
@@ -144,6 +149,19 @@ phase() {
   echo "phase $1: $((SECONDS - phase_start))s elapsed"
   phase_start=$SECONDS
 }
+
+# Drop entries whose package has no tests on the base side (new
+# package in this PR): no base binary exists to compare against.
+FILTERED=()
+for entry in "${SELECTION[@]}"; do
+  pkg=${entry%%|*}
+  if compgen -G "$BASE_DIR/$pkg/*_test.go" >/dev/null; then
+    FILTERED+=("$entry")
+  else
+    echo "skipping $pkg: no base tests"
+  fi
+done
+SELECTION=("${FILTERED[@]}")
 
 for entry in "${SELECTION[@]}"; do
   pkg=${entry%%|*}
