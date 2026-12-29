@@ -170,11 +170,12 @@ jobs:
   concurrency:
     # Race/shuffle/fuzz signal for the gate packages, in parallel with
     # the benchmark job. Origin-only, same guard as above. Budget: the
-    # 5-minute job timeout caps the added wall time; fuzz steps run
-    # only when their paths change, 30s per target.
+    # 8-minute job timeout caps the added wall time (race count=2 plus
+    # bench smoke across all gate packages exceeds 5 minutes); fuzz
+    # steps run only when their paths change, 30s per target.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -192,6 +193,7 @@ jobs:
               - 'pkg/common/request/**'
               - 'pkg/common/testutils/**'
               - 'pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/**'
+              - 'pkg/coordinator/steps/asyncbroker/**'
               - 'go.mod'
               - 'go.sum'
               - '.github/workflows/pr-bench-gate.yml'
@@ -217,6 +219,7 @@ jobs:
           ./pkg/common/request/...
           ./pkg/common/testutils/...
           ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
+          ./pkg/coordinator/steps/asyncbroker/...
 
       - name: Race benchmark bodies (1x smoke)
         if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
@@ -226,6 +229,7 @@ jobs:
           ./pkg/epp/flowcontrol/queue/...
           ./pkg/common/request/...
           ./pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/...
+          ./pkg/coordinator/steps/asyncbroker/...
 
       - name: Fuzz request targets
         if: steps.filter.outputs.fuzz-request == 'true'
