@@ -1827,12 +1827,58 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
     --set router.epp.extProcPort=19002 --set router.epp.grpcHealthPort=19003 --set router.metricsPort=19090 \
     > "${epp_ports_output}" || exit 1
-  for want_port in 19002 19003 19090; do
-    if ! grep -q -- "${want_port}" "${epp_ports_output}"; then
-      echo "${chart} did not render custom EPP port ${want_port}"
-      exit 1
-    fi
-  done
+  # Per-reader assertions: each named reader must carry its own custom
+  # port, so a reader wired to a wrong port fails even when the correct
+  # port appears elsewhere in the render.
+  if ! awk '
+    function want(field, value) { pending_field = field; pending_value = value; pending_ttl = 3 }
+    /- name: grpc$/ { want("containerPort:", 19002) }
+    /- name: grpc-health$/ { health_ttl = 3 }
+    /- name: metrics$/ { want("containerPort:", 19090) }
+    /- name: grpc-ext-proc$/ { want("port:", 19002) }
+    /- name: http-metrics$/ { want("port:", 19090) }
+    /(startup|liveness|readiness)Probe:/ { probe = $1; probe_ttl = 3 }
+    /endpointPickerRef:/ { pool_ttl = 4 }
+    /--grpc-health-port$/ { health_arg = 1; next }
+    health_arg { if ($0 ~ /- "19003"$/) health_arg_ok = 1; health_arg = 0 }
+    /--grpc-port=19002$/ { grpc_arg_ok = 1 }
+    /--metrics-port=19090$/ { metrics_arg_ok = 1 }
+    {
+      if (pending_ttl > 0) {
+        if ($1 == pending_field) {
+          if ($2 != pending_value) bad = 1; else seen[pending_field pending_value] = 1
+          pending_ttl = 0
+        } else if (--pending_ttl == 0) bad = 1
+      }
+      if (health_ttl > 0) {
+        if ($1 == "containerPort:" || $1 == "port:") {
+          if ($2 != 19003) bad = 1
+          else if ($1 == "containerPort:") seen["containerPort:19003"] = 1
+          health_ttl = 0
+        } else if (--health_ttl == 0) bad = 1
+      }
+      if (probe_ttl > 0) {
+        if ($1 == "port:") {
+          if ($2 != 19003) bad = 1; else probes[probe] = 1
+          probe_ttl = 0
+        } else if (--probe_ttl == 0) bad = 1
+      }
+      if (pool_ttl > 0) {
+        if ($1 == "number:") {
+          if ($2 != 19002) bad = 1; else pool_ok = 1
+          pool_ttl = 0
+        } else if (--pool_ttl == 0) bad = 1
+      }
+    }
+    END {
+      if (bad || !health_arg_ok || !grpc_arg_ok || !metrics_arg_ok || !pool_ok) exit 1
+      if (!seen["containerPort:19002"] || !seen["containerPort:19003"] || !seen["containerPort:19090"]) exit 1
+      if (!seen["port:19002"] || !seen["port:19090"]) exit 1
+      if (!probes["startupProbe:"] || !probes["livenessProbe:"] || !probes["readinessProbe:"]) exit 1
+    }' "${epp_ports_output}"; then
+    echo "${chart} custom EPP ports missing or wrong at a named reader (containerPort, probe, arg, Service, InferencePool)"
+    exit 1
+  fi
   expect_reject "${chart}" 'EPP built-in ports must differ' \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.extProcPort=9003
   expect_reject "${chart}" 'EPP built-in ports must differ' \
@@ -1849,7 +1895,41 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-port=9003
   expect_reject "${chart}" 'router.epp.grpcHealthPort must be numeric' \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.grpcHealthPort=abc
+  expect_reject "${chart}" 'router.epp.extProcPort must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.extProcPort=-1
+  expect_reject "${chart}" 'router.epp.grpcHealthPort must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.grpcHealthPort=9003.5
 done
+# Valid range edges render at their named containerPorts.
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  epp_edge_output="${TEMP_DIR}/${chart}-epp-edge-render.yaml"
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.extProcPort=1 --set router.epp.grpcHealthPort=65535 \
+    > "${epp_edge_output}" || exit 1
+  if ! awk '
+    /- name: grpc$/ { want = 1; ttl = 3 }
+    /- name: grpc-health$/ { want = 65535; ttl = 3 }
+    ttl > 0 && $1 == "containerPort:" { if ($2 != want) bad = 1; else seen[want] = 1; ttl = 0 }
+    ttl > 0 && $1 == "port:" { ttl = 0 }
+    ttl > 0 { ttl-- }
+    END { exit (bad || !seen[1] || !seen[65535]) }' "${epp_edge_output}"; then
+    echo "${chart} valid EPP port edges 1/65535 missing or wrong at containerPort"
+    exit 1
+  fi
+done
+# The GKE HealthCheckPolicy reader carries the custom health port.
+epp_gke_output="${TEMP_DIR}/llm-d-router-gateway-epp-gke-render.yaml"
+${HELM} template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --set provider.name=gke \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.grpcHealthPort=19003 \
+  > "${epp_gke_output}" || exit 1
+if ! awk '
+  /grpcHealthCheck:/ { ttl = 4 }
+  ttl > 0 && $1 == "port:" { if ($2 != 19003) bad = 1; else ok = 1; ttl = 0 }
+  ttl > 0 { ttl-- }
+  END { exit (bad || !ok) }' "${epp_gke_output}"; then
+  echo "llm-d-router-gateway GKE HealthCheckPolicy did not render grpc health port 19003"
+  exit 1
+fi
 
 echo "Verifying router.epp.metricsDataSource.filterByQueryParam renders into both built-in configs only when set..."
 for chart in llm-d-router-gateway llm-d-router-standalone; do

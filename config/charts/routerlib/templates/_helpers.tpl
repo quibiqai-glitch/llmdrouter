@@ -896,6 +896,7 @@ true
 {{- end -}}
 
 {{- define "llm-d-router.validations.epp" -}}
+{{- include "llm-d-router.validations.epp.ports" . }}
 {{- include "llm-d-router.validations.deprecations" . }}
 {{- include "llm-d-router.validations.epp.haMode" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}
