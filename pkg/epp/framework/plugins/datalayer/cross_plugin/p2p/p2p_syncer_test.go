@@ -1263,7 +1263,7 @@ func TestSetBatchNeverRetainsUnskippableOrNilClone(t *testing.T) {
 func TestSetBatchV2FramingFailureRetainsNoClone(t *testing.T) {
 	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
 	s.protocolVersion = protocolVersionV2
-	size := maxMessageBytes
+	size := maxV2MessageBytes
 	spec := fwkdl.CrossReplicaSpec{
 		StateKey:  "blob",
 		Read:      func(string) fwkdl.Cloneable { return &blob{Data: make([]byte, size)} },
@@ -2215,7 +2215,7 @@ func (b *blob) Clone() fwkdl.Cloneable {
 
 func TestBatchOverMessageLimitFailsItsEndpointsUntilItFits(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	size := maxMessageBytes
+	size := maxV2MessageBytes
 	spec := fwkdl.CrossReplicaSpec{
 		StateKey:  "blob",
 		Read:      func(string) fwkdl.Cloneable { return &blob{Data: make([]byte, size)} },
