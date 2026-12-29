@@ -70,6 +70,14 @@ const waitPollInterval = 200 * time.Millisecond
 // recovered on the next backup tick rather than never.
 const waitBackupPollInterval = 2 * time.Second
 
+// maxForwardedValueLen caps a client header value copied onto a queued
+// message (forward_headers entries and traceparent). The value is retained
+// in Redis until dispatch or TTL expiry, so it gets the same treatment as
+// the tenant bound: an over-long value is dropped, never truncated (a
+// truncated SLO or trace value would be silently wrong), and the request
+// itself still queues.
+const maxForwardedValueLen = 1024
+
 // waitGraceFloor is the shortest mailbox TTL a wait delivery sets. It
 // exceeds waitBackupPollInterval, so a waiter attached to the same id that
 // missed the wake-up still reads the result on its next poll.
@@ -236,9 +244,8 @@ func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) err
 	if tenant == "" {
 		tenant = defaultAsyncTenant
 	}
-	if strings.Contains(tenant, ":") {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
-			fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":"))
+	if msg := s.tenantValidationError(tenant); msg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest, msg)
 		return responded(http.StatusBadRequest, pipeline.ErrBadRequest)
 	}
 
@@ -362,11 +369,22 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 
 	metadata := map[string]string{s.cfg.Quota.Attribute: tenant}
 	if tp := reqCtx.OriginalHeaders.Get("traceparent"); tp != "" {
-		metadata["traceparent"] = tp
+		if len(tp) > maxForwardedValueLen {
+			log.FromContext(ctx).WithName(StepName).Info(
+				"dropping oversized traceparent value from queued message", "bytes", len(tp))
+		} else {
+			metadata["traceparent"] = tp
+		}
 	}
 	var fwd map[string]string
 	for _, h := range s.cfg.ForwardHeaders {
 		if v := reqCtx.OriginalHeaders.Get(h); v != "" {
+			if len(v) > maxForwardedValueLen {
+				log.FromContext(ctx).WithName(StepName).Info(
+					"dropping oversized forwarded header value from queued message",
+					"header", h, "bytes", len(v))
+				continue
+			}
 			if fwd == nil {
 				fwd = map[string]string{}
 			}

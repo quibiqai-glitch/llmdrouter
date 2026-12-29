@@ -27,6 +27,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -193,7 +194,15 @@ type asyncQuotaConfig struct {
 	// Limits maps tenant name to reserved concurrency. Tenants without an
 	// entry are always classified reserved. Keys are lowercased at parse
 	// time, since the config loader lowercases map keys, and looked up with
-	// the lowercased tenant.
+	// the lowercased tenant. That lookup is the one case-insensitive step:
+	// the quota counter key, result keys, route matching, and the fairness
+	// identity all keep the tenant exactly as sent, matching the AP's
+	// redis-quota gate key. Case variants of one tenant ("TeamA", "teama")
+	// therefore share a configured limit but hold separate counters, each
+	// with the full reserved allowance. Operators must send one canonical
+	// case per tenant; canonicalizing here would rename result and counter
+	// keys for mixed-case tenants and diverge from the AP gate, so it is a
+	// deliberate non-goal of this validation.
 	Limits map[string]int `json:"limits,omitempty"`
 	// WindowSeconds is the counter TTL, matching the gate's window.
 	WindowSeconds int `json:"window_seconds,omitempty"`
@@ -344,6 +353,49 @@ func (c *asyncBrokerConfig) applyDefaults() {
 	}
 }
 
+// validConfiguredTenant rejects a configured tenant name no request can
+// ever carry: requests with an empty tenant fall back to the default
+// tenant, and a tenant over maxTenantLen bytes, containing ":", or with
+// leading or trailing whitespace is refused, so such a quota limit would
+// silently never match. Route tenants use the same check for non-empty
+// values; empty there is the wildcard. Failing at startup surfaces the
+// dead config instead.
+func validConfiguredTenant(tenant string) error {
+	if tenant == "" {
+		return errors.New("tenant must not be empty")
+	}
+	if len(tenant) > maxTenantLen {
+		return fmt.Errorf("tenant must be at most %d bytes, got %d", maxTenantLen, len(tenant))
+	}
+	if strings.TrimSpace(tenant) != tenant {
+		return errors.New("tenant must not have leading or trailing whitespace")
+	}
+	if strings.Contains(tenant, ":") {
+		return errors.New(`tenant must not contain ":"`)
+	}
+	return nil
+}
+
+// validHeaderName reports whether name is an RFC 9110 field name (a token).
+// A configured header name that is not one can never be read from or
+// written to a request, so it is dead config of the same kind as an
+// unmatchable tenant name.
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (c *asyncBrokerConfig) validate() error {
 	if c.RedisURL == "" {
 		return errors.New("redis_url is required")
@@ -352,6 +404,21 @@ func (c *asyncBrokerConfig) validate() error {
 	case "auto", "notify", "poll":
 	default:
 		return fmt.Errorf("wakeup_mode must be auto, notify, or poll, got %q", c.WakeupMode)
+	}
+	if !validHeaderName(c.TenantHeader) {
+		return fmt.Errorf("tenant_header %q is not a valid header name", c.TenantHeader)
+	}
+	// The tenant must not be read from a header the step or the AP stamps:
+	// the mode value, or the objective/fairness identity, would become the
+	// tenant for every request.
+	for _, other := range []struct{ field, header string }{
+		{"mode_header", c.ModeHeader},
+		{"objective_header", c.ObjectiveHeader},
+		{"fairness_header", c.FairnessHeader},
+	} {
+		if strings.EqualFold(c.TenantHeader, other.header) {
+			return fmt.Errorf("tenant_header must differ from %s", other.field)
+		}
 	}
 	if c.FetchGraceSeconds != nil && *c.FetchGraceSeconds < 0 {
 		return fmt.Errorf("fetch_grace_seconds must not be negative, got %d", *c.FetchGraceSeconds)
@@ -374,16 +441,51 @@ func (c *asyncBrokerConfig) validate() error {
 		return fmt.Errorf("quota.window_seconds must not be negative, got %d", c.Quota.WindowSeconds)
 	}
 	for tenant, limit := range c.Quota.Limits {
+		if err := validConfiguredTenant(tenant); err != nil {
+			return fmt.Errorf("quota.limits: %w", err)
+		}
 		if limit < 0 {
 			return fmt.Errorf("quota.limits.%s must not be negative, got %d", tenant, limit)
 		}
 	}
+	for i, r := range c.Routes {
+		if r.Tenant != "" {
+			if err := validConfiguredTenant(r.Tenant); err != nil {
+				return fmt.Errorf("routes[%d].tenant: %w", i, err)
+			}
+		}
+	}
+	for i := range c.MirroringConfig {
+		for j, r := range c.MirroringConfig[i].Routes {
+			if r.Tenant != "" {
+				if err := validConfiguredTenant(r.Tenant); err != nil {
+					return fmt.Errorf("mirroring_config[%d].routes[%d].tenant: %w", i, j, err)
+				}
+			}
+		}
+	}
+	seenForward := make(map[string]string, len(c.ForwardHeaders))
 	for _, h := range c.ForwardHeaders {
+		if !validHeaderName(h) {
+			return fmt.Errorf("forward_headers entry %q is not a valid header name", h)
+		}
+		if prev, dup := seenForward[strings.ToLower(h)]; dup {
+			return fmt.Errorf("forward_headers entries %q and %q differ only in case", prev, h)
+		}
+		seenForward[strings.ToLower(h)] = h
 		// The mode header must never ride a queued message: the AP forwards
 		// message headers at dispatch, and a forwarded mode header would make
 		// the dispatched request re-enter the step. Identity headers are
-		// stamped by the step or the AP and cannot be forwarded from clients.
-		for _, banned := range []string{c.ModeHeader, c.ObjectiveHeader, c.FairnessHeader} {
+		// stamped by the step or the AP and cannot be forwarded from clients:
+		// the objective and fairness headers, the tenant header (the queued
+		// message already carries the validated tenant in its metadata, and
+		// a forwarded copy would re-assert the raw client value at
+		// dispatch), and the request-id header (stamped server-side when
+		// mirroring is on, and a client copy would alias another request).
+		for _, banned := range []string{
+			c.ModeHeader, c.ObjectiveHeader, c.FairnessHeader,
+			c.TenantHeader, reqcommon.RequestIDHeaderKey,
+		} {
 			if strings.EqualFold(h, banned) {
 				return fmt.Errorf("forward_headers must not include %s", h)
 			}
@@ -550,6 +652,17 @@ func parseAsyncBrokerConfig(params map[string]any) (*asyncBrokerConfig, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("invalid params: %w", err)
+	}
+	// Validate quota tenant names as written, before lowercasing can shrink
+	// them under the byte bound (a 129-byte name of Kelvin signs lowercases
+	// to 43 bytes, while requests carrying it are refused). A config file
+	// loaded through config.Load has its map keys lowercased by the loader
+	// before they reach here, so for file config this checks the lowered
+	// form; validate() re-checks either way.
+	for tenant := range cfg.Quota.Limits {
+		if err := validConfiguredTenant(tenant); err != nil {
+			return nil, fmt.Errorf("quota.limits: %w", err)
+		}
 	}
 	if cfg.Quota.Limits, err = lowerKeys("quota.limits", cfg.Quota.Limits); err != nil {
 		return nil, err

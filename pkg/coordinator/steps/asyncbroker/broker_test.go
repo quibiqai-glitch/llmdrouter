@@ -170,6 +170,129 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			wantErr: "quota.limits.team-a",
 		},
 		{
+			name: "quota limit tenant too long",
+			mutate: func(p map[string]any) {
+				p["quota"] = map[string]any{"limits": map[string]any{strings.Repeat("a", 129): 1}}
+			},
+			wantErr: "quota.limits: tenant must be at most 128 bytes",
+		},
+		{
+			name: "quota limit tenant with colon",
+			mutate: func(p map[string]any) {
+				p["quota"] = map[string]any{"limits": map[string]any{"a:b": 1}}
+			},
+			wantErr: `quota.limits: tenant must not contain ":"`,
+		},
+		{
+			name: "route tenant too long",
+			mutate: func(p map[string]any) {
+				p["routes"] = []any{map[string]any{"tenant": strings.Repeat("a", 129)}}
+			},
+			wantErr: "routes[0].tenant: tenant must be at most 128 bytes",
+		},
+		{
+			name: "mirror route tenant with colon",
+			mutate: func(p map[string]any) {
+				p["mirroring_config"] = []any{map[string]any{
+					"routes": []any{map[string]any{"tenant": "a:b"}},
+				}}
+			},
+			wantErr: `mirroring_config[0].routes[0].tenant: tenant must not contain ":"`,
+		},
+		{
+			name: "route tenant with colon",
+			mutate: func(p map[string]any) {
+				p["routes"] = []any{map[string]any{"tenant": "a:b"}}
+			},
+			wantErr: `routes[0].tenant: tenant must not contain ":"`,
+		},
+		{
+			name: "mirror route tenant too long",
+			mutate: func(p map[string]any) {
+				p["mirroring_config"] = []any{map[string]any{
+					"routes": []any{map[string]any{"tenant": strings.Repeat("a", 129)}},
+				}}
+			},
+			wantErr: "mirroring_config[0].routes[0].tenant: tenant must be at most 128 bytes",
+		},
+		{
+			name: "quota limit tenant empty",
+			mutate: func(p map[string]any) {
+				p["quota"] = map[string]any{"limits": map[string]any{"": 1}}
+			},
+			wantErr: "quota.limits: tenant must not be empty",
+		},
+		{
+			name: "quota limit tenant with leading whitespace",
+			mutate: func(p map[string]any) {
+				p["quota"] = map[string]any{"limits": map[string]any{" team-a": 1}}
+			},
+			wantErr: "quota.limits: tenant must not have leading or trailing whitespace",
+		},
+		{
+			name: "route tenant with trailing whitespace",
+			mutate: func(p map[string]any) {
+				p["routes"] = []any{map[string]any{"tenant": "team-a "}}
+			},
+			wantErr: "routes[0].tenant: tenant must not have leading or trailing whitespace",
+		},
+		{
+			name: "mirror route tenant all whitespace",
+			mutate: func(p map[string]any) {
+				p["mirroring_config"] = []any{map[string]any{
+					"routes": []any{map[string]any{"tenant": "   "}},
+				}}
+			},
+			wantErr: "mirroring_config[0].routes[0].tenant: tenant must not have leading or trailing whitespace",
+		},
+		{
+			name:    "forward_headers must not include the tenant header",
+			mutate:  func(p map[string]any) { p["forward_headers"] = []any{"X-LLM-D-Tenant"} },
+			wantErr: "forward_headers must not include",
+		},
+		{
+			name: "forward_headers must not include the request id header",
+			mutate: func(p map[string]any) {
+				p["forward_headers"] = []any{reqcommon.RequestIDHeaderKey}
+			},
+			wantErr: "forward_headers must not include",
+		},
+		{
+			name:    "forward_headers empty entry",
+			mutate:  func(p map[string]any) { p["forward_headers"] = []any{""} },
+			wantErr: "forward_headers entry",
+		},
+		{
+			name:    "forward_headers duplicate differing only in case",
+			mutate:  func(p map[string]any) { p["forward_headers"] = []any{"x-custom", "X-Custom"} },
+			wantErr: "differ only in case",
+		},
+		{
+			name:    "forward_headers invalid header name",
+			mutate:  func(p map[string]any) { p["forward_headers"] = []any{"x custom"} },
+			wantErr: "forward_headers entry",
+		},
+		{
+			name:    "tenant_header invalid header name",
+			mutate:  func(p map[string]any) { p["tenant_header"] = "x tenant" },
+			wantErr: "tenant_header",
+		},
+		{
+			name:    "tenant_header with surrounding whitespace",
+			mutate:  func(p map[string]any) { p["tenant_header"] = " x-tenant " },
+			wantErr: "tenant_header",
+		},
+		{
+			name:    "tenant_header equals mode header",
+			mutate:  func(p map[string]any) { p["tenant_header"] = "X-LLM-D-Async-Mode" },
+			wantErr: "tenant_header must differ from mode_header",
+		},
+		{
+			name:    "tenant_header equals fairness header",
+			mutate:  func(p map[string]any) { p["tenant_header"] = "x-llm-d-inference-fairness-id" },
+			wantErr: "tenant_header must differ from fairness_header",
+		},
+		{
 			name: "quota limits differing only in case",
 			mutate: func(p map[string]any) {
 				p["quota"] = map[string]any{"limits": map[string]any{"TeamA": 1, "teama": 2}}
@@ -285,6 +408,51 @@ func TestAsyncBrokerRejections(t *testing.T) {
 			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: "a:b"},
 			wantMsg: "must not contain",
 		},
+		{
+			name:    "tenant too long",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: strings.Repeat("a", 129)},
+			wantMsg: "must be at most",
+		},
+		{
+			name:    "tenant too long passthrough",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "passthrough", defaultTenantHeader: strings.Repeat("a", 129)},
+			wantMsg: "must be at most",
+		},
+		{
+			name:    "tenant too long wait",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "wait", defaultTenantHeader: strings.Repeat("a", 129)},
+			wantMsg: "must be at most",
+		},
+		{
+			// 65 two-byte runes are 130 bytes: the bound counts bytes.
+			name:    "tenant too long multibyte",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: strings.Repeat("é", 65)},
+			wantMsg: "must be at most",
+		},
+		{
+			name:    "tenant with leading whitespace",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: " team-a"},
+			wantMsg: "leading or trailing whitespace",
+		},
+		{
+			name:    "tenant with trailing whitespace passthrough",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "passthrough", defaultTenantHeader: "team-a\t"},
+			wantMsg: "leading or trailing whitespace",
+		},
+		{
+			// All-whitespace is not empty, so it must not fall through to
+			// the default tenant or queue under a whitespace name.
+			name:    "tenant all whitespace",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: "   "},
+			wantMsg: "leading or trailing whitespace",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -296,6 +464,36 @@ func TestAsyncBrokerRejections(t *testing.T) {
 			assert.Equal(t, coordmetrics.ErrorCodeBadRequest, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 			assert.Contains(t, rec.Body.String(), tc.wantMsg)
+		})
+	}
+}
+
+// A tenant of exactly maxTenantLen bytes is accepted on the queued and
+// passthrough paths, including when those bytes are multibyte runes.
+func TestAsyncBrokerTenantAtBoundAccepted(t *testing.T) {
+	tests := []struct {
+		name   string
+		mode   string
+		tenant string
+	}{
+		{name: "enqueue ascii", mode: "enqueue", tenant: strings.Repeat("a", 128)},
+		{name: "enqueue multibyte", mode: "enqueue", tenant: strings.Repeat("é", 64)},
+		{name: "passthrough ascii", mode: "passthrough", tenant: strings.Repeat("a", 128)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Len(t, tc.tenant, maxTenantLen)
+			step, _ := newAsyncTestStep(t, nil)
+			reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`,
+				map[string]string{defaultModeHeader: tc.mode, defaultTenantHeader: tc.tenant})
+			err := step.Execute(t.Context(), reqCtx)
+			if tc.mode == "passthrough" {
+				require.NoError(t, err)
+				assert.Equal(t, tc.tenant, reqCtx.OriginalHeaders.Get("x-llm-d-inference-fairness-id"))
+				return
+			}
+			require.True(t, errors.Is(err, pipeline.ErrPipelineDone), "want pipeline done, got %v", err)
+			assert.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 		})
 	}
 }
@@ -887,6 +1085,28 @@ func TestAsyncBrokerRoutes(t *testing.T) {
 	rec := do(http.MethodGet, "/v1/requests/nope", "team-a")
 	assert.Equal(t, http.StatusGone, rec.Code)
 
+	// Over-long tenant: rejected before any Redis key is composed, on both
+	// fetch and delete, matching the enqueue-side bound.
+	longTenant := strings.Repeat("a", 129)
+	rec = do(http.MethodGet, "/v1/requests/nope", longTenant)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "must be at most")
+	rec = do(http.MethodDelete, "/v1/requests/nope", longTenant)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Exactly at the bound is accepted (unknown id, so gone).
+	rec = do(http.MethodGet, "/v1/requests/nope", strings.Repeat("a", 128))
+	assert.Equal(t, http.StatusGone, rec.Code)
+
+	// Whitespace-padded tenant: refused on fetch and delete exactly as on
+	// enqueue, so the read side cannot compose a key for a name the write
+	// side rejects.
+	rec = do(http.MethodGet, "/v1/requests/nope", " team-a")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "leading or trailing whitespace")
+	rec = do(http.MethodDelete, "/v1/requests/nope", "team-a ")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
 	// Pending: active token exists, no result yet.
 	require.NoError(t, rdb.Set(t.Context(), api.RequestActiveTokenKey(envelopeID("team-a", "pending-id")), "1", 0).Err())
 	rec = do(http.MethodGet, "/v1/requests/pending-id", "team-a")
@@ -1252,4 +1472,108 @@ func TestAsyncBrokerConfigHugeSecondsDoNotOverflow(t *testing.T) {
 
 	assert.Equal(t, time.Duration(0), (&asyncBrokerConfig{}).waitCap())
 	assert.Equal(t, 30*time.Second, (&asyncBrokerConfig{WaitCapSeconds: 30}).waitCap())
+}
+
+// Case variants of one tenant share the configured quota limit (the lookup
+// lowercases) but hold separate counters, each with the full reserved
+// allowance, because the counter key keeps the tenant as sent to match the
+// AP's redis-quota gate. This pins that declared semantics: changing it
+// renames counter and result keys for mixed-case tenants, so it must be a
+// deliberate migration, not a side effect of validation.
+func TestAsyncBrokerQuotaCaseVariantsPinned(t *testing.T) {
+	step, rdb := newAsyncTestStep(t, map[string]any{
+		"quota": map[string]any{"limits": map[string]any{"teama": 1}},
+	})
+	pass := func(ctx context.Context, tenant string) string {
+		reqCtx, _ := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+			defaultModeHeader:   "passthrough",
+			defaultTenantHeader: tenant,
+		})
+		require.NoError(t, step.Execute(ctx, reqCtx))
+		return reqCtx.OriginalHeaders.Get("x-llm-d-inference-objective")
+	}
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	assert.Equal(t, "interactive-reserved", pass(ctx1, "TeamA"))
+	// The lowercase variant matches the same limit of 1 but counts
+	// separately, so it is also reserved while TeamA holds its slot.
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	assert.Equal(t, "interactive-reserved", pass(ctx2, "teama"))
+	// A second request under the exact same case exceeds that counter.
+	assert.Equal(t, "interactive-overflow", pass(t.Context(), "TeamA"))
+
+	for _, tenant := range []string{"TeamA", "teama"} {
+		count, err := rdb.Get(t.Context(), "quota:userid:"+tenant).Result()
+		require.NoError(t, err)
+		assert.Equal(t, "1", count, "tenant %q must hold its own counter", tenant)
+	}
+}
+
+// Forwarded header values retained on the queued message are capped: an
+// over-long value is dropped (not truncated) and the request still queues,
+// while a value exactly at the cap is forwarded. The same cap applies to
+// traceparent metadata.
+func TestAsyncBrokerForwardedValueCap(t *testing.T) {
+	step, rdb := newAsyncTestStep(t, map[string]any{
+		"forward_headers": []any{"x-llm-d-slo-ttft-ms", "x-custom"},
+	})
+	atCap := strings.Repeat("v", maxForwardedValueLen)
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+		defaultModeHeader:     "enqueue",
+		defaultTenantHeader:   "team-a",
+		"x-llm-d-slo-ttft-ms": strings.Repeat("9", maxForwardedValueLen+1),
+		"x-custom":            atCap,
+		"traceparent":         strings.Repeat("a", maxForwardedValueLen+1),
+	})
+	err := step.Execute(t.Context(), reqCtx)
+	require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+
+	members, err := rdb.ZRange(t.Context(), "team-default-queue", 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, members, 1)
+	var envelope struct {
+		Data api.RequestMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(members[0]), &envelope))
+	assert.Equal(t, atCap, envelope.Data.Headers["x-custom"])
+	_, forwarded := envelope.Data.Headers["x-llm-d-slo-ttft-ms"]
+	assert.False(t, forwarded, "oversized forwarded value must be dropped, not truncated")
+	_, traced := envelope.Data.Metadata["traceparent"]
+	assert.False(t, traced, "oversized traceparent must be dropped, not truncated")
+}
+
+type benchDiscardWriter struct{ header http.Header }
+
+func (w *benchDiscardWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+func (w *benchDiscardWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *benchDiscardWriter) WriteHeader(int)             {}
+
+var checkFetchParamsSink bool
+
+func BenchmarkCheckFetchParams(b *testing.B) {
+	step := &Step{cfg: &asyncBrokerConfig{TenantHeader: defaultTenantHeader}}
+	tenants := map[string]string{
+		"valid_short": "team-a",
+		"valid_128":   strings.Repeat("a", 128),
+		"colon":       "a:b",
+		"too_long":    strings.Repeat("a", 129),
+		"huge":        strings.Repeat("a", 8192),
+	}
+	for name, tenant := range tenants {
+		b.Run(name, func(b *testing.B) {
+			w := &benchDiscardWriter{}
+			b.ReportAllocs()
+			for b.Loop() {
+				checkFetchParamsSink = step.checkFetchParams(w, tenant, "req-1")
+			}
+		})
+	}
 }

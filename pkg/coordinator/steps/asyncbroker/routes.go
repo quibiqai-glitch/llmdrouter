@@ -41,6 +41,34 @@ import (
 // window instead of lingering for the full TTL.
 const resultFetchGraceTTL = 60 * time.Second
 
+// maxTenantLen bounds a client-supplied tenant. The tenant is embedded in
+// Redis result, quota, and mirror keys, stamped as the fairness identity,
+// and logged, so its size is capped at the same 128 bytes as a request id.
+const maxTenantLen = 128
+
+// tenantValidationError returns the rejection message for a tenant the
+// enqueue and fetch/delete paths must both refuse, or "" when it is valid.
+// A ":" would alias another (tenant, id) pair's result key; the length cap
+// keeps client-controlled bytes out of retained keys. Leading or trailing
+// whitespace is refused rather than trimmed: header parsers differ on
+// optional whitespace, so " team-a" and "team-a" would otherwise be
+// distinct tenants on one path and the same tenant on another, splitting
+// quota counters and stranding results under a name fetch cannot carry.
+// Interior whitespace stays part of the tenant name. Tenant identity is
+// otherwise case-sensitive (see the quota limits comment in config.go).
+func (s *Step) tenantValidationError(tenant string) string {
+	if len(tenant) > maxTenantLen {
+		return fmt.Sprintf("%s must be at most %d bytes", s.cfg.TenantHeader, maxTenantLen)
+	}
+	if strings.TrimSpace(tenant) != tenant {
+		return fmt.Sprintf("%s must not have leading or trailing whitespace", s.cfg.TenantHeader)
+	}
+	if strings.Contains(tenant, ":") {
+		return fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":")
+	}
+	return ""
+}
+
 // RegisterRoutes serves the async result lifecycle from the coordinator
 // listener: fetch and delete for queued results. These handlers never run
 // the pipeline; they are plain Redis reads and writes.
@@ -61,9 +89,8 @@ func (s *Step) tenantOf(r *http.Request) string {
 // write side could not have produced. Writes the 400 itself and reports
 // whether the request may proceed.
 func (s *Step) checkFetchParams(w http.ResponseWriter, tenant, id string) bool {
-	if strings.Contains(tenant, ":") {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
-			fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":"))
+	if msg := s.tenantValidationError(tenant); msg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest, msg)
 		return false
 	}
 	if !reqcommon.ValidRequestID(id) {
