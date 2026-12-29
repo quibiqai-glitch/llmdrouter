@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from select_bench_packages import main, select_packages
+from select_bench_packages import main, select_named, select_packages
 
 BENCH = "package x\n\nimport \"testing\"\n\nfunc BenchmarkThing(b *testing.B) {}\n"
 PLAIN_TEST = "package x\n\nimport \"testing\"\n\nfunc TestThing(t *testing.T) {}\n"
@@ -85,6 +85,53 @@ class TestSelectPackages(unittest.TestCase):
             self.write(f"pkg/{name}/{name}_bench_test.go", BENCH)
         argv = ["select_bench_packages.py", "--root", self.root,
                 "--cap", "1", "pkg/a/a.go", "pkg/b/b.go"]
+        with mock.patch.object(sys, "argv", argv):
+            self.assertEqual(main(), 3)
+
+    def test_emit_names_groups_dedupes_sorts(self):
+        self.write("pkg/a/a_bench_test.go",
+                   "package a\n\nfunc BenchmarkZulu(b *testing.B) {}\n"
+                   "func BenchmarkAlpha(b *testing.B) {}\n")
+        self.write("pkg/a/more_test.go",
+                   "package a\n\nfunc BenchmarkAlpha(b *testing.B) {}\n")
+        self.write("pkg/b/b_bench_test.go",
+                   "package b\n\nfunc BenchmarkMid(b *testing.B) {}\n")
+        entries, dropped_pkgs, dropped_names = select_named(
+            self.root,
+            ["pkg/b/b_bench_test.go", "pkg/a/a_bench_test.go",
+             "pkg/a/more_test.go", "pkg/a/a.go"])
+        self.assertEqual(entries, [
+            "pkg/a|BenchmarkAlpha|BenchmarkZulu",
+            "pkg/b|BenchmarkMid",
+        ])
+        self.assertEqual(dropped_pkgs, [])
+        self.assertEqual(dropped_names, [])
+
+    def test_emit_names_prod_only_emits_nothing(self):
+        self.write("pkg/a/a.go", "package a\n")
+        self.write("pkg/a/a_bench_test.go", BENCH)
+        entries, dropped_pkgs, dropped_names = select_named(
+            self.root, ["pkg/a/a.go"])
+        self.assertEqual(entries, [])
+        self.assertEqual(dropped_pkgs, [])
+        self.assertEqual(dropped_names, [])
+
+    def test_emit_names_name_cap_drops_loud(self):
+        self.write("pkg/a/a_bench_test.go",
+                   "package a\n\nfunc BenchmarkOne(b *testing.B) {}\n"
+                   "func BenchmarkTwo(b *testing.B) {}\n")
+        entries, _, dropped_names = select_named(
+            self.root, ["pkg/a/a_bench_test.go"], name_cap=1)
+        self.assertEqual(entries, ["pkg/a|BenchmarkOne"])
+        self.assertEqual(dropped_names, ["pkg/a|BenchmarkTwo"])
+
+    def test_main_emit_names_fails_when_name_cap_drops(self):
+        self.write("pkg/a/a_bench_test.go",
+                   "package a\n\nfunc BenchmarkOne(b *testing.B) {}\n"
+                   "func BenchmarkTwo(b *testing.B) {}\n")
+        argv = ["select_bench_packages.py", "--root", self.root,
+                "--emit-names", "--name-cap", "1",
+                "pkg/a/a_bench_test.go"]
         with mock.patch.object(sys, "argv", argv):
             self.assertEqual(main(), 3)
 
