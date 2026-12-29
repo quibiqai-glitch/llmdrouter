@@ -306,6 +306,7 @@ func TestHealthDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		`{"sharedScrapeTTL":"500ms"}`,
 		`{"interval":"1s","sharedScrapeTTL":"AUTO"}`,
 		`{"interval":"1s","sharedScrapeTTL":" auto"}`,
+		`{"interval":"1s","sharedScrapeTTL":"auto "}`,
 		`{"interval":"1s","sharedScrapeTTL":"-1s"}`,
 	} {
 		_, err := HealthDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
@@ -381,6 +382,13 @@ func TestHealthDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	assert.Equal(t, int32(3), got, "explicit auto")
 	got, _ = pollSlots(mk(`{"interval":"200ms"}`), metas8, 3)
 	assert.Equal(t, int32(3), got, "interval only: default still auto")
+	got, _ = pollSlots(mk(`{"sharedScrapeTTL":null}`), metas8, 3)
+	assert.Equal(t, int32(3), got, "JSON null leaves the auto default in place")
+	zero := mk(`{"sharedScrapeTTL":"0"}`)
+	_, ok = zero.ScrapeHost(metas8[0])
+	assert.False(t, ok, `"0" disables sharing like "0s"`)
+	got, _ = pollSlots(zero, metas8, 3)
+	assert.Equal(t, int32(24), got, `"0" restores per-rank probes`)
 	for _, escape := range []string{`{"sharedScrapeTTL":"0s"}`, `{"sharedScrapeTTL":""}`} {
 		src := mk(escape)
 		_, ok := src.ScrapeHost(metas8[0])
@@ -396,8 +404,29 @@ func TestHealthDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	got, _ = pollSlots(mk(`{}`), twoHosts, 3)
 	assert.Equal(t, int32(6), got, "two hosts x 4 ranks: one probe per host per slot")
 
+	// Failure and recovery on one source: a failed shared probe is one
+	// GET failing every rank, and the next slot probes again and recovers
+	// (errors are not cached across slots).
+	failSrc := mk(`{}`)
+	pollSlotErrs := func(slot int64) (int32, int) {
+		before := hits.Load()
+		errs := 0
+		for _, meta := range metas8 {
+			ctx := fwkdl.WithScrapeSlot(t.Context(), fwkdl.ScrapeSlot{
+				Index: slot, End: time.Now().Add(time.Hour), Metadata: meta,
+			})
+			if _, err := failSrc.Poll(ctx, fwkdl.NewEndpoint(meta, nil)); err != nil {
+				errs++
+			}
+		}
+		return hits.Load() - before, errs
+	}
 	fail.Store(true)
-	got, errs = pollSlots(mk(`{}`), metas8, 1)
+	got, errs = pollSlotErrs(100)
 	assert.Equal(t, int32(1), got, "failed shared probe is one GET")
 	assert.Equal(t, 8, errs, "failed shared probe fails every rank on the URL")
+	fail.Store(false)
+	got, errs = pollSlotErrs(101)
+	assert.Equal(t, int32(1), got, "recovery slot probes once")
+	assert.Zero(t, errs, "every rank recovers in the next slot")
 }

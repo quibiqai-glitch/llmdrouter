@@ -196,6 +196,10 @@ func TestDCGMDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
 		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
 		`{"sharedScrapeTTL":"500ms"}`,
+		`{"interval":"1s","sharedScrapeTTL":"AUTO"}`,
+		`{"interval":"1s","sharedScrapeTTL":" auto"}`,
+		`{"interval":"1s","sharedScrapeTTL":"auto "}`,
+		`{"interval":"1s","sharedScrapeTTL":"-1s"}`,
 	} {
 		_, err := DCGMDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.Error(t, err, params)
@@ -279,10 +283,15 @@ func BenchmarkDCGMPoll(b *testing.B) {
 // overridden from the defaults, to reach the counting server.
 func TestDCGMDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	var hits atomic.Int32
+	var fail atomic.Bool
 	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	require.NoError(t, err)
 	srv := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 		hits.Add(1)
+		if fail.Load() {
+			w.WriteHeader(nethttp.StatusInternalServerError)
+			return
+		}
 		_, _ = io.WriteString(w, "# TYPE DCGM_FI_DEV_GPU_UTIL gauge\n"+
 			"DCGM_FI_DEV_GPU_UTIL{pod=\"a\"} 1\nDCGM_FI_DEV_GPU_UTIL{pod=\"b\"} 2\n")
 	}))
@@ -341,6 +350,12 @@ func TestDCGMDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	assert.Equal(t, int32(3), pollSlots(def, metas8, 3), "default: 8 ranks x 3 slots share one fetch per slot")
 	assert.Equal(t, int32(3), pollSlots(mk(withPort(`"sharedScrapeTTL":"auto"`)), metas8, 3), "explicit auto")
 	assert.Equal(t, int32(3), pollSlots(mk(withPort(`"interval":"200ms"`)), metas8, 3), "interval only: default still auto")
+	assert.Equal(t, int32(3), pollSlots(mk(withPort(`"sharedScrapeTTL":null`)), metas8, 3),
+		"JSON null leaves the auto default in place")
+	zero := mk(withPort(`"sharedScrapeTTL":"0"`))
+	_, ok = zero.ScrapeHost(metas8[0])
+	assert.False(t, ok, `"0" disables sharing like "0s"`)
+	assert.Equal(t, int32(24), pollSlots(zero, metas8, 3), `"0" restores per-rank fetches`)
 	for _, escape := range []string{`"sharedScrapeTTL":"0s"`, `"sharedScrapeTTL":""`} {
 		src := mk(withPort(escape))
 		_, ok := src.ScrapeHost(metas8[0])
@@ -352,6 +367,31 @@ func TestDCGMDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	assert.Equal(t, int32(3), pollSlots(mk(withPort("")), metas8[:1], 3), "lone rank fetches per slot, as without sharing")
 	twoHosts := append(ranks("127.0.0.1", 4), ranks("127.0.0.2", 4)...)
 	assert.Equal(t, int32(6), pollSlots(mk(withPort("")), twoHosts, 3), "two hosts x 4 ranks: one fetch per host per slot")
+
+	// A failed shared scrape is one GET and a failed poll for every
+	// endpoint; the next slot fetches again and recovers.
+	failSrc := mk(withPort(""))
+	pollSlotErrs := func(slot int64) (int32, int) {
+		before := hits.Load()
+		errs := 0
+		for _, meta := range metas8 {
+			ctx := fwkdl.WithScrapeSlot(t.Context(), fwkdl.ScrapeSlot{
+				Index: slot, End: time.Now().Add(time.Hour), Metadata: meta,
+			})
+			if _, err := failSrc.Poll(ctx, fwkdl.NewEndpoint(meta, nil)); err != nil {
+				errs++
+			}
+		}
+		return hits.Load() - before, errs
+	}
+	fail.Store(true)
+	got, errs := pollSlotErrs(100)
+	assert.Equal(t, int32(1), got, "failed shared scrape is one GET")
+	assert.Equal(t, 8, errs, "failed shared scrape fails every endpoint on the URL")
+	fail.Store(false)
+	got, errs = pollSlotErrs(101)
+	assert.Equal(t, int32(1), got, "recovery slot fetches once")
+	assert.Zero(t, errs, "every endpoint recovers in the next slot")
 
 	// useNodeAddress: pods on one node resolve to the same node URL and
 	// share it, whatever their pod addresses are.

@@ -43,7 +43,7 @@ server port via `HTTPDataSource` options.
   its own pod, and a failed shared scrape counts as a failed poll for every endpoint on the
   URL. A duration (e.g. `"500ms"`) shares one scrape per TTL instead; it requires `interval`
   and must be shorter than it (`interval` is rounded to the base tick, so leave headroom).
-  Set `""` or `"0s"` to scrape every endpoint separately.
+  Set `""` or `"0s"` to scrape every endpoint separately. Endpoints that resolve to one URL are treated as one server: if discovery ever resolves distinct pods to one service or proxy-fronted URL, that one response serves every endpoint sharing the string.
 
 DaemonSet deployments require `DCGM_EXPORTER_KUBERNETES=true` on the exporter
 so metrics include a `pod` label (GPU Operator sets this by default).

@@ -174,6 +174,10 @@ func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
 		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
 		`{"sharedScrapeTTL":"500ms"}`,
+		`{"interval":"1s","sharedScrapeTTL":"AUTO"}`,
+		`{"interval":"1s","sharedScrapeTTL":" auto"}`,
+		`{"interval":"1s","sharedScrapeTTL":"auto "}`,
+		`{"interval":"1s","sharedScrapeTTL":"-1s"}`,
 	} {
 		_, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.Error(t, err, params)
@@ -186,10 +190,15 @@ func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 // Polls carry the runtime's ScrapeSlot, so counts are exact, not timed.
 func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	var hits atomic.Int32
+	var fail atomic.Bool
 	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	require.NoError(t, err)
 	srv := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 		hits.Add(1)
+		if fail.Load() {
+			w.WriteHeader(nethttp.StatusInternalServerError)
+			return
+		}
 		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
 	}))
 	srv.Listener = ln // all loopback: two-host case uses 127.0.0.1 + 127.0.0.2
@@ -241,6 +250,12 @@ func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	assert.Equal(t, int32(3), pollSlots(def, metas8, 3), "default {}: 8 ranks x 3 slots share one fetch per slot")
 	assert.Equal(t, int32(3), pollSlots(mk(`{"sharedScrapeTTL":"auto"}`), metas8, 3), "explicit auto")
 	assert.Equal(t, int32(3), pollSlots(mk(`{"interval":"200ms"}`), metas8, 3), "interval only: default still auto")
+	assert.Equal(t, int32(3), pollSlots(mk(`{"sharedScrapeTTL":null}`), metas8, 3),
+		"JSON null leaves the auto default in place")
+	zero := mk(`{"sharedScrapeTTL":"0"}`)
+	_, ok = zero.ScrapeHost(metas8[0])
+	assert.False(t, ok, `"0" disables sharing like "0s"`)
+	assert.Equal(t, int32(24), pollSlots(zero, metas8, 3), `"0" restores per-rank fetches`)
 	for _, escape := range []string{`{"sharedScrapeTTL":"0s"}`, `{"sharedScrapeTTL":""}`} {
 		src := mk(escape)
 		_, ok := src.ScrapeHost(metas8[0])
@@ -258,6 +273,32 @@ func TestModelDataSourceFactory_AutoSharedScrapeCounts(t *testing.T) {
 	responder, err := NewDefaultHTTPModelsDataSource("responder")
 	require.NoError(t, err)
 	assert.Equal(t, int32(3), pollSlots(responder, metas8, 3), "responder default source shares")
+
+	// A failed shared scrape is one GET and a failed poll for every rank;
+	// the next slot fetches again and recovers (errors are not cached
+	// across slots).
+	failSrc := mk(`{}`)
+	pollSlotErrs := func(slot int64) (int32, int) {
+		before := hits.Load()
+		errs := 0
+		for _, meta := range metas8 {
+			ctx := fwkdl.WithScrapeSlot(t.Context(), fwkdl.ScrapeSlot{
+				Index: slot, End: time.Now().Add(time.Hour), Metadata: meta,
+			})
+			if _, err := failSrc.Poll(ctx, fwkdl.NewEndpoint(meta, nil)); err != nil {
+				errs++
+			}
+		}
+		return hits.Load() - before, errs
+	}
+	fail.Store(true)
+	got, errs := pollSlotErrs(100)
+	assert.Equal(t, int32(1), got, "failed shared scrape is one GET")
+	assert.Equal(t, 8, errs, "failed shared scrape fails every rank on the URL")
+	fail.Store(false)
+	got, errs = pollSlotErrs(101)
+	assert.Equal(t, int32(1), got, "recovery slot fetches once")
+	assert.Zero(t, errs, "every rank recovers in the next slot")
 
 	// One port per rank: distinct URLs never share.
 	perRank := make([]*fwkdl.EndpointMetadata, 0, 8)

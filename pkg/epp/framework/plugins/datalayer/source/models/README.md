@@ -32,7 +32,7 @@ The Models Data Source polls inference server pods for model information and pas
   each rank still gets the model list from that scrape, and a failed shared scrape counts as
   a failed poll for every rank on the URL. A duration (e.g. `"2s"`) shares one scrape per TTL
   instead; it requires `interval` and must be shorter than it (`interval` is rounded to the
-  base tick, so leave headroom). Set `""` or `"0s"` to scrape every endpoint separately.
+  base tick, so leave headroom). Set `""` or `"0s"` to scrape every endpoint separately. Endpoints that resolve to one URL are treated as one server: if discovery ever resolves distinct pods to one service or proxy-fronted URL, that one response serves every endpoint sharing the string.
 
 ```yaml
 - type: models-data-source
