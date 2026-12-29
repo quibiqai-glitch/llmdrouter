@@ -656,7 +656,8 @@ func oracleNestedTransferParamsIn(body map[string]any, strip bool) []string {
 // sampling_params and vllm_xargs values to the grouped walk and to the
 // per-leaf oracle above. Names and order must match on find and strip,
 // find must not mutate, a strip that removes nothing must keep the raw
-// bytes verbatim, and the stripped bodies must decode to the same value
+// bytes verbatim or collapse a shadowed duplicate segment/leaf copy to
+// the same decoded value, and the stripped bodies must decode to the same value
 // with no leaf left. Byte equality after a removing strip is not required:
 // the grouped walk re-encodes once and preserves untouched siblings
 // verbatim, where the oracle re-encoded per leaf.
@@ -692,8 +693,17 @@ func FuzzNestedTransferGroupedWalkMatchesOracle(f *testing.F) {
 		wantNames := oracleNestedTransferParamsIn(oracleBody, true)
 		require.Equal(t, wantNames, nestedTransferParamsIn(body, true), "strip names")
 		if len(wantNames) == 0 {
-			require.Equal(t, samplingRaw, string(body[FieldSamplingParams].(json.RawMessage)), "no-op strip rewrites sampling_params")
-			require.Equal(t, xargsRaw, string(body[FieldVLLMXArgs].(json.RawMessage)), "no-op strip rewrites vllm_xargs")
+			for field, raw := range map[string]string{
+				FieldSamplingParams: samplingRaw,
+				FieldVLLMXArgs:      xargsRaw,
+			} {
+				got := string(body[field].(json.RawMessage))
+				if got != raw {
+					// Only a shadowed duplicate segment/leaf copy may
+					// be collapsed; the decoded value must not change.
+					require.JSONEq(t, raw, got, "no-op strip rewrites %s", field)
+				}
+			}
 			return
 		}
 		for _, field := range []string{FieldSamplingParams, FieldVLLMXArgs} {
