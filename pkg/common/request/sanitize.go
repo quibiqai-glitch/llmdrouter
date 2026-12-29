@@ -238,11 +238,19 @@ func StripTransferParams(body map[string]any) []string {
 	return append(stripped, nestedTransferParamsIn(body, true)...)
 }
 
-// isTokenArrayCompletionsPrompt reports whether a decoded /v1/completions
-// prompt value is a token-ID array ([int, ...]) or batch of token-ID arrays
+// errNotTokenArray stops a raw token-array classification walk at the first
+// element that settles the verdict; the caller reports false.
+var errNotTokenArray = fmt.Errorf("not a token array")
+
+// isTokenArrayCompletionsPrompt reports whether a /v1/completions prompt
+// value is a token-ID array ([int, ...]) or batch of token-ID arrays
 // ([[int, ...], ...]). String prompts, string arrays, empty arrays, and
-// malformed elements return false.
+// malformed elements return false. Decoded ([]any) and raw
+// (json.RawMessage) prompts classify identically, element by element.
 func isTokenArrayCompletionsPrompt(prompt any) bool {
+	if raw, ok := prompt.(json.RawMessage); ok {
+		return isRawTokenArrayCompletionsPrompt(raw)
+	}
 	arr, ok := prompt.([]any)
 	if !ok || len(arr) == 0 {
 		return false
@@ -257,6 +265,48 @@ func isTokenArrayCompletionsPrompt(prompt any) bool {
 		return true
 	}
 	return isNonEmptyIntArray(arr)
+}
+
+// isRawTokenArrayCompletionsPrompt is isTokenArrayCompletionsPrompt over the
+// raw prompt bytes: every element is scanned, none is decoded or allocated.
+func isRawTokenArrayCompletionsPrompt(raw json.RawMessage) bool {
+	// The first element fixes the shape, as on the decoded path; a mixed
+	// array ([[1], 2] or [1, [2]]) is neither shape.
+	nonEmpty, batch, tokenArray := false, false, true
+	ok, _ := VisitJSONArrayElements(raw, func(elem json.RawMessage) error {
+		isArray := false
+		if i := skipJSONSpace(elem, 0); i < len(elem) && elem[i] == '[' {
+			isArray = true
+		}
+		if !nonEmpty {
+			nonEmpty, batch = true, isArray
+		}
+		if batch {
+			if !isArray || !isRawNonEmptyIntArray(elem) {
+				tokenArray = false
+			}
+		} else if !rawNonNegativeInt(elem) {
+			tokenArray = false
+		}
+		if !tokenArray {
+			return errNotTokenArray
+		}
+		return nil
+	})
+	return ok && nonEmpty && tokenArray
+}
+
+func isRawNonEmptyIntArray(raw json.RawMessage) bool {
+	nonEmpty, ints := false, true
+	ok, _ := VisitJSONArrayElements(raw, func(elem json.RawMessage) error {
+		nonEmpty = true
+		if !rawNonNegativeInt(elem) {
+			ints = false
+			return errNotTokenArray
+		}
+		return nil
+	})
+	return ok && nonEmpty && ints
 }
 
 func isNonEmptyIntArray(arr []any) bool {

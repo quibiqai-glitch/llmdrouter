@@ -363,12 +363,16 @@ func prepareVLLMGenerateFromHTTP(parsed map[string]any, fallbackRequestID string
 }
 
 func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int, error) {
+	// prompt and token_ids stay raw (see inspectedRequestFields); a raw
+	// "null" is absent-like, exactly as a decoded null is.
 	rawTokens := parsed["token_ids"]
 	rawPrompt := parsed[reqcommon.FieldPrompt]
-	if rawTokens != nil && rawPrompt != nil {
+	hasTokens := !reqcommon.IsJSONNull(rawTokens)
+	hasPrompt := !reqcommon.IsJSONNull(rawPrompt)
+	if hasTokens && hasPrompt {
 		return 0, errors.New("cannot specify both token_ids and prompt")
 	}
-	if rawTokens != nil {
+	if hasTokens {
 		ids, err := parseUint32Array(rawTokens, "token_ids", false)
 		if err != nil {
 			return 0, err
@@ -378,11 +382,39 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 		}
 		return len(ids), nil
 	}
-	if rawPrompt != nil {
+	if hasPrompt {
 		switch p := rawPrompt.(type) {
 		case string:
 			pbReq.Prompt = &vllmpb.GenerateRequest_Text{Text: p}
 			return -1, nil
+		case json.RawMessage:
+			// Decode the string prompt only here, where its text is read,
+			// with the same encoding/json semantics as a decoded field.
+			if i := reqcommon.SkipJSONSpace(p, 0); i < len(p) && p[i] == '"' {
+				var text string
+				if err := json.Unmarshal(p, &text); err != nil {
+					return 0, errors.New("prompt must be a string or token array")
+				}
+				pbReq.Prompt = &vllmpb.GenerateRequest_Text{Text: text}
+				return -1, nil
+			}
+			if i := reqcommon.SkipJSONSpace(p, 0); i >= len(p) || p[i] != '[' {
+				// A scalar the decoded body could not hold (for example an
+				// overflowing number) failed as invalid JSON on the base path.
+				var scalar any
+				if err := json.Unmarshal(p, &scalar); err != nil {
+					return 0, errors.New("invalid JSON body")
+				}
+				return 0, errors.New("prompt must be a string or token array")
+			}
+			ids, err := parseUint32Array(p, "prompt", false)
+			if err != nil {
+				return 0, err
+			}
+			pbReq.Prompt = &vllmpb.GenerateRequest_TokenIds{
+				TokenIds: &vllmpb.TokenIds{Ids: ids},
+			}
+			return len(ids), nil
 		case []any:
 			ids, err := parseUint32Array(p, "prompt", false)
 			if err != nil {
@@ -1329,6 +1361,20 @@ func partTypeToProtoModality(partType string) (vllmpb.Modality, bool, error) {
 }
 
 func parseUint32Array(raw any, fieldName string, allowEmpty bool) ([]uint32, error) {
+	if msg, ok := raw.(json.RawMessage); ok {
+		n, isArray := reqcommon.JSONArrayLen(msg)
+		if !isArray {
+			return nil, fmt.Errorf("%s must be an array", fieldName)
+		}
+		if !allowEmpty && n == 0 {
+			return nil, fmt.Errorf("%s must not be empty", fieldName)
+		}
+		ids, err := reqcommon.ParseTokenIDList(msg)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", fieldName, err)
+		}
+		return ids, nil
+	}
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil, fmt.Errorf("%s must be an array", fieldName)

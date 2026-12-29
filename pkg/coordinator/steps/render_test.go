@@ -962,6 +962,141 @@ func TestRenderStep_CompletionsTokenArray_AboveUint32Rejected(t *testing.T) {
 	}
 }
 
+// TestRenderStep_RawPromptAndTokenIDs covers the raw (json.RawMessage)
+// prompt/token_ids shapes the handler now produces: same accept/reject,
+// limit pre-check and error text as the decoded shapes above.
+func TestRenderStep_RawPromptAndTokenIDs(t *testing.T) {
+	completions := []struct {
+		name       string
+		prompt     string
+		maxTokens  int
+		wantTokens []uint32
+		wantErr    string
+	}{
+		{name: "token_array", prompt: `[1,2345,6789]`, wantTokens: []uint32{1, 2345, 6789}},
+		{name: "empty_array", prompt: `[]`, wantTokens: []uint32{}},
+		{name: "string_array", prompt: `["a","b"]`, wantErr: "batched string prompts"},
+		{name: "batched_tokens", prompt: `[[1,2]]`, wantErr: "batched token prompts"},
+		{name: "heterogeneous_tail", prompt: `[1,"a"]`, wantErr: "token id at index 1"},
+		{name: "invalid_first_element", prompt: `[true]`, wantErr: "invalid prompt array element: bool"},
+		{name: "null_prompt", prompt: `null`, wantErr: "prompt must be a string or token array, got <nil>"},
+		{name: "over_limit", prompt: `[1,2,3]`, maxTokens: 2, wantErr: "too many total tokens: got 3, max 2"},
+		{name: "over_limit_beats_bad_element", prompt: `[1,2,"x"]`, maxTokens: 2, wantErr: "too many total tokens"},
+	}
+	for _, tc := range completions {
+		t.Run(tc.name, func(t *testing.T) {
+			step, _ := NewRenderStep(nil, map[string]any{"max_total_tokens": tc.maxTokens})
+			step.(*RenderStep).SetServiceAddress("http://unused")
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				Body:         map[string]any{"model": "test", "prompt": json.RawMessage(tc.prompt)},
+			}
+			err := step.Execute(context.Background(), reqCtx)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !errors.Is(err, pipeline.ErrBadRequest) {
+					t.Fatalf("err = %v, want ErrBadRequest containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !slices.Equal(reqCtx.TokenIDs, tc.wantTokens) {
+				t.Fatalf("TokenIDs = %v, want %v", reqCtx.TokenIDs, tc.wantTokens)
+			}
+		})
+	}
+
+	generate := []struct {
+		name      string
+		tokenIDs  string
+		maxTokens int
+		wantErr   string
+	}{
+		{name: "raw_token_ids", tokenIDs: `[1,2]`},
+		{name: "null_token_ids", tokenIDs: `null`, wantErr: "token_ids is required"},
+		{name: "string_token_ids", tokenIDs: `"x"`, wantErr: "token_ids must be an array, got string"},
+		{name: "overflow_scalar_token_ids", tokenIDs: `1e999`, wantErr: "token_ids must be an array, got float64"},
+		{name: "empty_token_ids", tokenIDs: `[]`, wantErr: "token_ids must not be empty"},
+		{name: "over_limit", tokenIDs: `[1,2,3]`, maxTokens: 2, wantErr: "too many total tokens: got 3, max 2"},
+	}
+	for _, tc := range generate {
+		t.Run(tc.name, func(t *testing.T) {
+			step, _ := NewRenderStep(nil, map[string]any{"max_total_tokens": tc.maxTokens})
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathVLLMGenerate,
+				Body:         map[string]any{"model": "test", "token_ids": json.RawMessage(tc.tokenIDs)},
+			}
+			err := step.Execute(context.Background(), reqCtx)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !errors.Is(err, pipeline.ErrBadRequest) {
+					t.Fatalf("err = %v, want ErrBadRequest containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !slices.Equal(reqCtx.TokenIDs, []uint32{1, 2}) {
+				t.Fatalf("TokenIDs = %v, want [1 2]", reqCtx.TokenIDs)
+			}
+		})
+	}
+}
+
+// TestRenderStep_CompletionsArrayPromptRawDecodedParity pins the shared
+// completions array policy: the raw and decoded prompt representations
+// accept and reject the same shapes with identical error text, including
+// the limit pre-check beating a bad tail element.
+func TestRenderStep_CompletionsArrayPromptRawDecodedParity(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		maxTokens int
+	}{
+		{name: "empty", raw: `[]`},
+		{name: "tokens", raw: `[1,2345,6789]`},
+		{name: "string array", raw: `["a","b"]`},
+		{name: "batched tokens", raw: `[[1,2]]`},
+		{name: "invalid bool", raw: `[true]`},
+		{name: "invalid null", raw: `[null]`},
+		{name: "invalid object", raw: `[{}]`},
+		{name: "heterogeneous tail", raw: `[1,"a"]`},
+		{name: "over limit", raw: `[1,2,3]`, maxTokens: 2},
+		{name: "over limit beats bad tail", raw: `[1,2,"x"]`, maxTokens: 2},
+		{name: "invalid beats limit", raw: `[true,false,true]`, maxTokens: 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var decoded []any
+			if err := json.Unmarshal([]byte(tc.raw), &decoded); err != nil {
+				t.Fatalf("decode %s: %v", tc.raw, err)
+			}
+			run := func(prompt any) ([]uint32, error) {
+				step, _ := NewRenderStep(nil, map[string]any{"max_total_tokens": tc.maxTokens})
+				step.(*RenderStep).SetServiceAddress("http://unused")
+				reqCtx := &pipeline.RequestContext{
+					OriginalPath: reqcommon.PathCompletions,
+					Body:         map[string]any{"model": "test", "prompt": prompt},
+				}
+				err := step.Execute(context.Background(), reqCtx)
+				return reqCtx.TokenIDs, err
+			}
+			wantIDs, wantErr := run(decoded)
+			gotIDs, gotErr := run(json.RawMessage(tc.raw))
+			if (wantErr == nil) != (gotErr == nil) {
+				t.Fatalf("raw err = %v, decoded err = %v", gotErr, wantErr)
+			}
+			if wantErr != nil && gotErr.Error() != wantErr.Error() {
+				t.Fatalf("raw error %q, decoded error %q", gotErr, wantErr)
+			}
+			if !slices.Equal(gotIDs, wantIDs) {
+				t.Fatalf("raw TokenIDs = %v, decoded TokenIDs = %v", gotIDs, wantIDs)
+			}
+		})
+	}
+}
+
 func TestRenderStep_OtherAPIs_SkipRender(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Errorf("render service should not be called for %s", reqcommon.PathSGLangGenerate)
@@ -1984,5 +2119,28 @@ func TestRenderStepRejectsRedirect(t *testing.T) {
 	var upstream *pipeline.UpstreamError
 	if !errors.As(err, &upstream) || upstream.StatusCode != http.StatusTemporaryRedirect {
 		t.Fatalf("expected upstream redirect error, got %v", err)
+	}
+}
+
+// TestRawCompletionsArrayShapeContrivedInputs pins the shape classifier
+// against raw values no valid body produces: it must classify, not panic.
+func TestRawCompletionsArrayShapeContrivedInputs(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		shape completionsArrayShape
+	}{
+		{raw: ``, shape: completionsArrayEmpty},
+		{raw: ` `, shape: completionsArrayEmpty},
+		{raw: `[]`, shape: completionsArrayEmpty},
+		{raw: `[ ]`, shape: completionsArrayEmpty},
+		{raw: `[1,2]`, shape: completionsArrayTokens},
+		{raw: `["a"]`, shape: completionsArrayStrings},
+		{raw: `[[1]]`, shape: completionsArrayBatchedTokens},
+		{raw: `[true]`, shape: completionsArrayInvalid},
+	} {
+		shape, _, _ := rawCompletionsArrayShape(json.RawMessage(tc.raw))
+		if shape != tc.shape {
+			t.Fatalf("rawCompletionsArrayShape(%q) = %v, want %v", tc.raw, shape, tc.shape)
+		}
 	}
 }
