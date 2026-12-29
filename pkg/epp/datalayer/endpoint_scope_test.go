@@ -430,13 +430,14 @@ func TestScopeBuffer_ReusesSlicesAndTracksOwnership(t *testing.T) {
 	assert.Equal(t, 4, scopedLarger[4].(*ScopedEndpoint).Index())
 	assert.Equal(t, larger, buf.Unscope(scopedLarger))
 
-	// Steady-state Scope + Unscope on a warmed buffer allocates only invocationScope (1 alloc).
+	// Steady-state Scope + Unscope on a warmed buffer allocates nothing:
+	// the scope lives inside the buffer.
 	logger := logr.Discard()
 	allocs := testing.AllocsPerRun(100, func() {
 		sc, _ := buf.Scope(logger, "Scorer", plug, larger)
 		_ = buf.Unscope(sc)
 	})
-	assert.LessOrEqual(t, allocs, float64(1), "reusing ScopeBuffer must not reallocate endpoint slices")
+	assert.Equal(t, float64(0), allocs, "reusing ScopeBuffer must not allocate")
 }
 
 func TestRegisterScopeSpecs_ConcurrentReadsAndWrites(t *testing.T) {
@@ -463,4 +464,311 @@ func TestRegisterScopeSpecs_ConcurrentReadsAndWrites(t *testing.T) {
 		RegisterScopeSpecs([]fwkplugin.Plugin{plug})
 	}
 	wg.Wait()
+}
+
+// A warmed buffer scopes sequential invocations from its embedded scope, so
+// Scope allocates nothing and ScopeInvocation allocates only the fresh
+// scoped-request copy. A wrapper
+// from an earlier call points at the same embedded scope, so Owns must reject
+// it by generation once a later call has run.
+func TestScopeBuffer_EmbeddedScopeAllocatesOnceAndOwnsByGeneration(t *testing.T) {
+	plug := &producerConsumerPlugin{}
+	plug.name = "buffer-embedded"
+	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	endpoints := []fwksched.Endpoint{newEndpoint(t), newEndpoint(t)}
+	req := &fwksched.InferenceRequest{RequestID: "req"}
+	var buf ScopeBuffer
+	logger := logr.Discard()
+
+	_, scoped, _ := buf.ScopeInvocation(logger, "Scorer", plug, req, endpoints)
+	stale := *scoped[0].(*ScopedEndpoint)
+	assert.True(t, buf.Owns(scoped[0].(*ScopedEndpoint)))
+
+	allocs := testing.AllocsPerRun(100, func() {
+		scopedReq, sc, _ := buf.ScopeInvocation(logger, "Scorer", plug, req, endpoints)
+		_ = scopedReq
+		_ = buf.Unscope(sc)
+	})
+	assert.Equal(t, float64(1), allocs, "warmed ScopeInvocation must allocate only the fresh scoped request")
+	assert.False(t, buf.Owns(&stale), "a wrapper from an earlier call must not be owned after a later call")
+
+	allocs = testing.AllocsPerRun(100, func() {
+		sc, _ := buf.Scope(logger, "Scorer", plug, endpoints)
+		_ = buf.Unscope(sc)
+	})
+	assert.Equal(t, float64(0), allocs, "warmed Scope must reuse the embedded scope")
+}
+
+// The timeout path abandons the producer goroutine and resets the buffer.
+// The detached scope, scoped request, and violations must survive that reset
+// with confinement intact, and a later sequential invocation on a fresh
+// buffer must not inherit the abandoned producer's violations.
+func TestScopeBuffer_DetachedSurvivesBufferReset(t *testing.T) {
+	plug := &producerConsumerPlugin{}
+	plug.name = "buffer-detached"
+	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	endpoint := newEndpoint(t)
+	req := &fwksched.InferenceRequest{RequestID: "req"}
+	var buf ScopeBuffer
+	scopedReq, scoped, violations := buf.ScopeInvocationDetached(
+		logr.Discard(), "DataProducer", plug, req, []fwksched.Endpoint{endpoint})
+	require.NotNil(t, scopedReq)
+
+	// Simulate the timeout detach: the buffer is reset while the producer
+	// still holds scopedReq, scoped, and violations.
+	buf = ScopeBuffer{}
+
+	scoped[0].Put(undeclaredKey, cloneableStr("overwritten"))
+	value, ok := endpoint.Get(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, cloneableStr("secret"), value, "detached confinement must survive the buffer reset")
+	assert.Error(t, violations.Write(), "detached violations must survive the buffer reset")
+
+	scopedReq.PutAttribute(undeclaredKey, "nope")
+	_, found := req.GetAttribute(undeclaredKey)
+	assert.False(t, found, "detached request confinement must survive the buffer reset")
+
+	_, _, nextViolations := buf.ScopeInvocation(
+		logr.Discard(), "DataProducer", plug, req, []fwksched.Endpoint{endpoint})
+	assert.NoError(t, nextViolations.Write(), "a later invocation must not inherit detached violations")
+}
+
+// A plugin goroutine that retains its wrapper copy and Violations past the
+// invocation must not race the buffer's next call, widen into the next
+// plugin's declarations, or pollute the next invocation's violations: the
+// retained wrapper fails closed once the buffer moves on.
+func TestScopeBuffer_RetainedWrapperFailsClosedWithoutRace(t *testing.T) {
+	plug := &producerConsumerPlugin{}
+	plug.name = "buffer-retained"
+	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	endpoint := newEndpoint(t)
+	var buf ScopeBuffer
+	logger := logr.Discard()
+	scoped, violations := buf.Scope(logger, "Scorer", plug, []fwksched.Endpoint{endpoint})
+	retained := *scoped[0].(*ScopedEndpoint)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			retained.Put(undeclaredKey, cloneableStr("overwritten"))
+			_, _ = retained.Get(undeclaredKey)
+			_ = violations.Write()
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		_, nextViolations := buf.Scope(logger, "Scorer", plug, []fwksched.Endpoint{endpoint})
+		assert.NoError(t, nextViolations.Write(),
+			"a retained wrapper must not pollute the next invocation's violations")
+	}
+	close(stop)
+	wg.Wait()
+
+	value, ok := endpoint.Get(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, cloneableStr("secret"), value, "a retained wrapper must not write outside its declarations")
+}
+
+// A plugin goroutine that retains a copy of its scoped request past the
+// invocation must not inherit the next plugin's request declarations, race
+// the buffer's next call, or pollute the next invocation's violations.
+func TestScopeBuffer_RetainedRequestFailsClosedWithoutRace(t *testing.T) {
+	first := &producerConsumerPlugin{}
+	first.name = "buffer-retained-req-first"
+	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	second := &producerConsumerPlugin{}
+	second.name = "buffer-retained-req-second"
+	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
+	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
+
+	endpoint := newEndpoint(t)
+	req := &fwksched.InferenceRequest{RequestID: "req"}
+	req.PutAttribute(undeclaredKey, "secret")
+	var buf ScopeBuffer
+	logger := logr.Discard()
+	scopedReq, _, violations := buf.ScopeInvocation(logger, "Scorer", first, req, []fwksched.Endpoint{endpoint})
+	retained := *scopedReq
+
+	// Deterministic stale check before the hammer: once the buffer scopes
+	// the second plugin, the retained copy reaches neither the second
+	// plugin's keys nor its own, and records no violation.
+	_, _, staleViolations := buf.ScopeInvocation(logger, "Scorer", second, req, []fwksched.Endpoint{endpoint})
+	// The retained pointer itself, not only a copy of it, must fail closed:
+	// it owns its storage, so the next call cannot restamp it.
+	scopedReq.PutAttribute(undeclaredKey, "overwritten")
+	_, foundPtr := scopedReq.GetAttribute(undeclaredKey)
+	assert.False(t, foundPtr, "a retained scoped-request pointer must not read under the next plugin's declarations")
+	retained.PutAttribute(undeclaredKey, "overwritten")
+	retained.PutAttribute(producedKey, "stale")
+	_, found := retained.GetAttribute(undeclaredKey)
+	assert.False(t, found, "a retained request must not read under the next plugin's declarations")
+	assert.Empty(t, retained.AttributeKeys(),
+		"a retained request must not list keys under the next plugin's declarations")
+	assert.NoError(t, staleViolations.Write(), "a stale access must not record a violation")
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			retained.PutAttribute(undeclaredKey, "overwritten")
+			retained.PutAttribute(producedKey, "stale")
+			_, _ = retained.GetAttribute(undeclaredKey)
+			_ = retained.AttributeKeys()
+			_ = violations.Write()
+		}
+	}()
+	for range 200 {
+		_, _, nextViolations := buf.ScopeInvocation(logger, "Scorer", second, req, []fwksched.Endpoint{endpoint})
+		assert.NoError(t, nextViolations.Write(),
+			"a retained request must not pollute the next invocation's violations")
+	}
+	close(stop)
+	wg.Wait()
+
+	value, ok := req.GetAttribute(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, "secret", value, "a retained request must not write under the next plugin's declarations")
+	_, found = req.GetAttribute(producedKey)
+	assert.False(t, found, "a retained request must fail closed after its invocation")
+}
+
+// A copy retained from a sequential invocation must fail closed once the
+// buffer moves to a detached invocation: the detached call advances the
+// embedded scope's generation as well as the buffer's.
+func TestScopeBuffer_RetainedCopyFailsClosedDuringDetached(t *testing.T) {
+	first := &producerConsumerPlugin{}
+	first.name = "buffer-retained-before-detached"
+	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	second := &producerConsumerPlugin{}
+	second.name = "buffer-detached-second"
+	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
+	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
+
+	endpoint := newEndpoint(t)
+	req := &fwksched.InferenceRequest{RequestID: "req"}
+	req.PutAttribute(undeclaredKey, "secret")
+	var buf ScopeBuffer
+	logger := logr.Discard()
+	scopedReq, scoped, _ := buf.ScopeInvocation(logger, "Scorer", first, req, []fwksched.Endpoint{endpoint})
+	retainedReq := *scopedReq
+	retainedWrapper := *scoped[0].(*ScopedEndpoint)
+
+	_, _, detachedViolations := buf.ScopeInvocationDetached(
+		logger, "DataProducer", second, req, []fwksched.Endpoint{endpoint})
+	retainedReq.PutAttribute(producedKey, "stale")
+	retainedReq.PutAttribute(undeclaredKey, "overwritten")
+	_, found := retainedReq.GetAttribute(undeclaredKey)
+	assert.False(t, found, "a retained request copy must fail closed during a detached invocation")
+	retainedWrapper.Put(producedKey, cloneableStr("stale"))
+	assert.NoError(t, detachedViolations.Write(),
+		"stale accesses during a detached invocation must not record violations")
+	value, ok := req.GetAttribute(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, "secret", value)
+	_, found = req.GetAttribute(producedKey)
+	assert.False(t, found, "a retained request copy must not write during a detached invocation")
+}
+
+// The buffer-owned wrapper and Violations are overwritten in place by the
+// next sequential call: a retained pointer to either aliases the next
+// invocation instead of failing closed. Only copies (and the fresh scoped
+// request) fail closed by generation. This pins the do-not-retain contract
+// for the pointer shapes so the distinction cannot silently change.
+func TestScopeBuffer_RetainedPointersAliasNextInvocation(t *testing.T) {
+	first := &producerConsumerPlugin{}
+	first.name = "buffer-retained-ptr-first"
+	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	second := &producerConsumerPlugin{}
+	second.name = "buffer-retained-ptr-second"
+	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
+	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
+
+	endpoint := newEndpoint(t)
+	var buf ScopeBuffer
+	logger := logr.Discard()
+	scoped, violations := buf.Scope(logger, "Scorer", first, []fwksched.Endpoint{endpoint})
+	retainedPtr := scoped[0].(*ScopedEndpoint)
+	retainedCopy := *retainedPtr
+
+	nextScoped, nextViolations := buf.Scope(logger, "Scorer", second, []fwksched.Endpoint{endpoint})
+	assert.Same(t, retainedPtr, nextScoped[0].(*ScopedEndpoint),
+		"the buffer reuses the wrapper storage for the next invocation")
+	assert.Same(t, violations, nextViolations,
+		"the buffer reuses the Violations storage for the next invocation")
+	assert.True(t, buf.Owns(retainedPtr),
+		"a retained wrapper pointer is restamped as the current invocation")
+	assert.False(t, buf.Owns(&retainedCopy),
+		"a retained wrapper copy keeps its generation and is not owned")
+
+	// The retained pointer now acts under the second plugin's declarations;
+	// the retained copy reaches neither plugin's keys.
+	retainedPtr.Put(undeclaredKey, cloneableStr("via-retained-pointer"))
+	value, ok := endpoint.Get(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, cloneableStr("via-retained-pointer"), value,
+		"a retained wrapper pointer writes under the next plugin's declarations")
+	retainedCopy.Put(producedKey, cloneableStr("stale"))
+	_, found := endpoint.Get(producedKey)
+	assert.False(t, found, "a retained wrapper copy must fail closed")
+
+	// A violation in the next invocation is visible through the retained
+	// Violations pointer, because it is the same storage.
+	assert.NoError(t, violations.Write())
+	nextScoped[0].Put(producedKey, cloneableStr("nope"))
+	assert.Error(t, violations.Write(),
+		"a retained Violations pointer reports the next invocation's violation")
+}
+
+// A retained wrapper copy cloned after the buffer moves on holds no keys:
+// Keys fails closed by generation, so Clone cannot read around the scope
+// after the invocation ends.
+func TestScopeBuffer_RetainedCopyCloneAfterMoveIsEmpty(t *testing.T) {
+	plug := &producerConsumerPlugin{}
+	plug.name = "buffer-retained-clone"
+	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	endpoint := newEndpoint(t)
+	var buf ScopeBuffer
+	logger := logr.Discard()
+	scoped, _ := buf.Scope(logger, "Scorer", plug, []fwksched.Endpoint{endpoint})
+	retained := *scoped[0].(*ScopedEndpoint)
+	assert.Equal(t, []fwkplugin.DataKey{consumedKey}, retained.Keys())
+
+	_, _ = buf.Scope(logger, "Scorer", plug, []fwksched.Endpoint{endpoint})
+	assert.Empty(t, retained.Keys(), "a retained copy must not list keys after the buffer moves on")
+	clone := retained.Clone()
+	_, ok := clone.Get(consumedKey)
+	assert.False(t, ok,
+		"a retained copy cloned after the buffer moves on must hold no keys")
 }
