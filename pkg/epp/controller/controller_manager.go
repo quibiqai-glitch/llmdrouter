@@ -96,8 +96,10 @@ func defaultManagerOptions(cfg ControllerConfig, gknn common.GKNN, metricsServer
 	opt := ctrl.Options{
 		Scheme: scheme,
 		Cache: cache.Options{
+			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
 				&corev1.Pod{}: {
+					Transform: TrimPodForCache,
 					Namespaces: map[string]cache.Config{
 						gknn.Namespace: {},
 					},
