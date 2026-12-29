@@ -100,6 +100,7 @@ jobs:
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
           TRACE: ${{ inputs.trace && '1' || '0' }}
           PROFILE: '0' # demoted: rent budget exceeded in CI, dispatch only
+          EXTRA_SELECTION: 'pkg/epp/handlers|BenchmarkProcessSingleChunkBody|BenchmarkProcessMultiChunkBody'
         run: |
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"
