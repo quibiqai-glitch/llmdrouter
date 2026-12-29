@@ -33,6 +33,13 @@ one-sided result is a broken measurement, not a pass. Intentionally
 added or removed benchmarks are exempted with --allow-missing REGEX
 (repeatable, matched against "<pkg> <benchmark>").
 
+Requested selections (--require-selection pkg|regex, repeatable) must
+each match at least one benchmark row on the PR side. A selection
+matching nothing ran no benchmarks, so the run must fail instead of
+passing on the remaining rows. The base side is not required to
+match: a benchmark added by the PR has no base row, and one-sided
+rows stay governed by --allow-missing.
+
 Each benchmark also gets a verdict label for the summary. Timing is
 only labelled Measured when the coefficient of variation (CV) of ns/op
 is at most 10% on both sides; above that the ns/op delta is suppressed
@@ -84,7 +91,30 @@ def _pooled_mad(base_vals, base_med, pr_vals, pr_med):
     return statistics.median(deviations)
 
 
-def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES, allow_missing=()):
+def _selection_matches(entry, results):
+    """Return [(regex, [matched (pkg, name) keys])] for a pkg|regex entry.
+
+    pkg is a repo-relative path; output pkg lines carry the module
+    prefix, so a path-suffix match counts. A regex matches a benchmark
+    when it fully matches the full name or its first element, mirroring
+    the anchored -test.bench pattern bench-gate.sh runs.
+    """
+    pkg, _, rest = entry.partition("|")
+    matched = []
+    for regex in [r for r in rest.split("|") if r]:
+        re.compile(regex)
+        keys = sorted(
+            (out_pkg, name) for (out_pkg, name) in results
+            if (out_pkg == pkg or out_pkg.endswith("/" + pkg))
+            and (re.fullmatch(regex, name)
+                 or re.fullmatch(regex, name.split("/")[0]))
+        )
+        matched.append((regex, keys))
+    return pkg, matched
+
+
+def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES,
+            allow_missing=(), require_selection=()):
     """Return (failures, warnings, rows, missing) comparing allocs/op and B/op.
 
     rows entries: (pkg, name, metric, base_med, pr_med, base_n, pr_n,
@@ -99,6 +129,22 @@ def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES, allow_missing=(
 
     def allowlisted(key):
         return any(r.search(f"{key[0]} {key[1]}") for r in allow_res)
+
+    for entry in require_selection:
+        try:
+            pkg, matched = _selection_matches(entry, pr)
+        except re.error as exc:
+            failures.append(f"required selection {entry!r}: bad regex ({exc})")
+            continue
+        if not matched:
+            failures.append(f"required selection {entry!r}: no regex given")
+            continue
+        for regex, keys in matched:
+            if not keys:
+                failures.append(
+                    f"required selection matched no bench on pr side: "
+                    f"{pkg}|{regex} (requested bench did not run)"
+                )
 
     for key in sorted(set(base) ^ set(pr)):
         side = "base" if key in base else "pr"
@@ -248,6 +294,12 @@ def main():
         metavar="REGEX",
         help="allow one-sided benchmarks matching REGEX (repeatable)",
     )
+    parser.add_argument(
+        "--require-selection", action="append", default=[],
+        metavar="PKG|REGEX",
+        help="fail unless REGEX matches a benchmark row on the PR "
+             "side in PKG (repeatable)",
+    )
     args = parser.parse_args()
     env_allow = os.environ.get("BENCH_GATE_ALLOW_MISSING", "")
     allow_missing = args.allow_missing + [p for p in env_allow.split(",") if p]
@@ -258,7 +310,9 @@ def main():
         pr_text = f.read()
 
     failures, warnings, rows, _ = compare(
-        base_text, pr_text, min_samples=args.min_samples, allow_missing=allow_missing
+        base_text, pr_text, min_samples=args.min_samples,
+        allow_missing=allow_missing,
+        require_selection=args.require_selection,
     )
     if not rows and not failures:
         print("bench-gate: no comparable benchmarks found", file=sys.stderr)
