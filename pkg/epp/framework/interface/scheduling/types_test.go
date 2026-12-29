@@ -304,3 +304,60 @@ func TestSchedulingResult_PrimaryEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestNewEndpointsFromSnapshots_IsolationAndParity(t *testing.T) {
+	snapshot := fwkdl.NewEndpoint(newTestMetadata("pod-1"), newTestMetrics())
+	base := snapshot.GetAttributes()
+	base.Put(testKeyK, cloneableString("shared"))
+	// The same snapshot twice: duplicate candidates get distinct overlays,
+	// matching one NewEndpointFromSnapshot call per candidate.
+	batch := NewEndpointsFromSnapshots([]fwkdl.Endpoint{snapshot, snapshot})
+	assert.Len(t, batch, 2)
+	assert.Same(t, snapshot.GetMetadata(), batch[0].GetMetadata())
+	assert.Same(t, snapshot.GetMetrics(), batch[0].GetMetrics())
+
+	batch[0].Put(testKeyK, cloneableString("batch-override"))
+	batch[0].Put(testKeyExtra, cloneableString("batch-only"))
+
+	v, ok := batch[0].Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("batch-override"), v)
+	v, ok = batch[1].Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("shared"), v)
+	_, ok = batch[1].Get(testKeyExtra)
+	assert.False(t, ok)
+	v, ok = base.Get(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("shared"), v)
+
+	peek, ok := batch[0].(*snapshotEndpoint).Peek(testKeyK)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableString("batch-override"), peek)
+	assert.ElementsMatch(t, []fwkplugin.DataKey{testKeyK, testKeyExtra}, batch[0].Keys())
+	cloned := batch[0].Clone()
+	cloned.Put(testKeyK, cloneableString("clone-only"))
+	v, _ = batch[0].Get(testKeyK)
+	assert.Equal(t, cloneableString("batch-override"), v)
+
+	// EndpointComparer works across batch and single-snapshot endpoints.
+	single := NewEndpointFromSnapshot(newTestMetadata("pod-1"), newTestMetrics(), base)
+	assert.True(t, EndpointComparer(batch[1], single))
+	assert.False(t, EndpointComparer(batch[0], single))
+	assert.Contains(t, batch[0].String(), "pod-1")
+}
+
+var batchSink []Endpoint
+
+func TestNewEndpointsFromSnapshots_ExactAllocs(t *testing.T) {
+	for _, n := range []int{1, 5, 25, 100, 500} {
+		snapshots := make([]fwkdl.Endpoint, n)
+		for i := range snapshots {
+			snapshots[i] = fwkdl.NewEndpoint(newTestMetadata("pod"), newTestMetrics())
+		}
+		avg := testing.AllocsPerRun(100, func() {
+			batchSink = NewEndpointsFromSnapshots(snapshots)
+		})
+		assert.Equal(t, float64(2), avg, "n=%d", n)
+	}
+}
