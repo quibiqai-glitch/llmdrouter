@@ -18,11 +18,10 @@ limitations under the License.
 
 package p2p
 
-// Race instrumentation allocates deterministically on these paths:
-// SetBatch unchanged measures 643 allocs/op under -race vs 611 without
-// (+1 per endpoint), heartbeat 26 vs 23. The ceilings keep the same
-// headroom over the measured floor as the non-race ceilings (29 and 3).
+// The SetBatch unchanged ceiling is the same under -race as without:
+// the unchanged path stays within 38 allocs/op under -race in CI.
+// Heartbeat measures 26 allocs/op under -race vs 23 without, so its ceiling keeps 3 of headroom.
 const (
-	setBatchAllocCeiling  = 672
+	setBatchAllocCeiling  = 38
 	heartbeatAllocCeiling = 29
 )

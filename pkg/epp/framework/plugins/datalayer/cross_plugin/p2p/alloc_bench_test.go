@@ -224,14 +224,14 @@ func TestAllocBudgets(t *testing.T) {
 
 	t.Run("setbatch_unchanged_endpoints32", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 32)
-		assertBudget(t, 38, testing.AllocsPerRun(50, func() {
+		assertBudget(t, setBatchAllocCeiling, testing.AllocsPerRun(50, func() {
 			allocBenchSink = f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second)
 		}))
 	})
 
 	t.Run("send_heartbeat_no_links", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 1)
-		assertBudget(t, 26, testing.AllocsPerRun(50, func() {
+		assertBudget(t, heartbeatAllocCeiling, testing.AllocsPerRun(50, func() {
 			f.syncer.sendHeartbeat()
 		}))
 	})
