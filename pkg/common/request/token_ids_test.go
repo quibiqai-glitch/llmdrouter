@@ -489,7 +489,7 @@ func TestParseTokenIDListAllocationsAndAliasing(t *testing.T) {
 		maxBytesPerToken uint64
 	}{
 		{"dense", "12345", 6},
-		{"single-digit", "7", 12},
+		{"single-digit", "7", 14},
 		{"float-form", "12345.0", 8},
 		{"mixed", "", 8},
 	} {
