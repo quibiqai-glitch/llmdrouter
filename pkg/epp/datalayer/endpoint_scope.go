@@ -461,26 +461,19 @@ func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.P
 // sequential plugin invocations within one request. Do not use a buffer
 // concurrently.
 //
-// The next Scope or ScopeInvocation call on the buffer overwrites the returned
-// slice, every ScopedEndpoint wrapper in it, and the Violations in place: the
-// scope lives inside the buffer, so a warmed buffer scopes endpoints without
-// allocating it. The scoped request is a fresh copy per ScopeInvocation, so
-// retaining its pointer cannot alias a later invocation; attribute access
-// through a retained copy fails closed once the buffer moves on.
-// Framework callers and plugins must not retain a scoped endpoint, the
-// returned slice, or the Violations past the current invocation. The next
-// Unscope call reuses the slice that Unscope returns, so callers must not
-// retain it past that call.
+// The next call overwrites the returned slice, every wrapper in it, and the
+// Violations in place, so a warmed buffer scopes without allocating the
+// scope. The scoped request is a fresh copy per ScopeInvocation; access
+// through a retained copy fails closed once the buffer moves on. Callers and
+// plugins must not retain a scoped endpoint, the returned slice, or the
+// Violations past the current invocation, nor the slice Unscope returns past
+// the next Unscope call.
 //
-// A caller that may abandon the goroutine running the plugin, as the
-// data-producer timeout path does, must use ScopeInvocationDetached instead:
-// resetting or reusing the buffer would otherwise overwrite the scope under
-// the abandoned producer, widening or clearing its confinement and merging
-// its violations into the next invocation. Reset a buffer with Reset, not by
-// assigning a zero ScopeBuffer: assignment zeroes the generation counter, so
-// a copy retained from an earlier call would match the generation again once
-// the reused buffer counts back up to it and would inherit that call's
-// declarations instead of failing closed.
+// A caller that may abandon the plugin goroutine, as the data-producer
+// timeout path does, must use ScopeInvocationDetached instead. Reset with
+// Reset, not by assigning a zero ScopeBuffer: assignment zeroes the
+// generation counter, so a retained copy would match it again on reuse and
+// inherit that call's declarations instead of failing closed.
 type ScopeBuffer struct {
 	wrappers  []ScopedEndpoint
 	scoped    []fwksched.Endpoint
@@ -493,13 +486,11 @@ type ScopeBuffer struct {
 	generation uint32
 }
 
-// initScope points the buffer's embedded scope at the plugin's declarations
-// and clears the previous invocation's violations. The generation moves first
-// so a wrapper retained from the previous call fails closed from this point
-// on; the attribution fields and violation state are then rewritten under
-// violations.mu, which reject and Violations.Write also hold, and the spec is
-// published atomically. Fields are assigned one by one rather than by struct
-// assignment so the Violations mutex is never copied.
+// initScope points the embedded scope at the plugin's declarations and
+// clears the previous violations. The generation moves first, so retained
+// handles fail closed from this point on; attribution and violation state
+// are rewritten under violations.mu and the spec published atomically.
+// Fields are assigned one by one so the Violations mutex is never copied.
 func (b *ScopeBuffer) initScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) *invocationScope {
 	typedName := p.TypedName()
 	spec := scopeSpecFor(logger, p, typedName)
@@ -541,11 +532,9 @@ func (b *ScopeBuffer) Scope(logger logr.Logger, extensionPoint string, p fwkplug
 }
 
 // ScopeInvocation confines request and endpoint attributes under one
-// Violations and reuses the buffer's backing slices and embedded scope. The
-// scoped request is a fresh copy, so a retained pointer keeps its own
-// generation and fails closed after the next call instead of aliasing it.
-// The plugin must finish before the buffer's next call; use
-// ScopeInvocationDetached when it may not.
+// Violations, reusing the buffer's slices and embedded scope. The plugin
+// must finish before the buffer's next call; use ScopeInvocationDetached
+// when it may not.
 func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 ) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
@@ -558,13 +547,11 @@ func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string,
 }
 
 // ScopeInvocationDetached is ScopeInvocation for a caller that may abandon
-// the goroutine running the plugin and then reset or drop the buffer, as the
+// the plugin goroutine and then reset or drop the buffer, as the
 // data-producer timeout path does. The scope and scoped request are heap
-// allocated for this invocation, so resetting the buffer cannot overwrite
-// them under the abandoned producer. The endpoint wrappers still come from
-// the buffer's slices, so the caller must reset or drop the buffer before
-// any further use rather than scope another invocation into it while the
-// abandoned producer may still read its wrappers.
+// allocated, so resetting cannot overwrite them under the abandoned
+// producer. The wrappers still come from the buffer's slices, so the caller
+// must reset or drop the buffer before any further use.
 func (b *ScopeBuffer) ScopeInvocationDetached(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 ) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
@@ -582,14 +569,11 @@ func (b *ScopeBuffer) ScopeInvocationDetached(logger logr.Logger, extensionPoint
 	return scopedReq, b.scopeEndpoints(scope, endpoints), &scope.violations
 }
 
-// Reset drops the buffer's slices and clears its embedded scope so the
-// buffer can be reused after an invocation whose goroutine may have been
-// abandoned. The generation counter keeps increasing rather than returning
-// to zero, so a wrapper or scoped-request copy retained from an earlier
-// call stays fail-closed after reuse. A detached invocation's heap scope is
-// not touched, so an abandoned producer keeps its confinement; dropping the
-// wrapper slice means reuse allocates fresh wrappers instead of overwriting
-// the ones the abandoned producer may still hold.
+// Reset drops the buffer's slices and clears its embedded scope for reuse
+// after an invocation whose goroutine may have been abandoned. The
+// generation keeps increasing, so retained copies stay fail-closed. A
+// detached invocation's heap scope is untouched, and reuse allocates fresh
+// wrappers instead of overwriting ones the abandoned producer may hold.
 func (b *ScopeBuffer) Reset() {
 	b.wrappers = nil
 	b.scoped = nil
@@ -608,10 +592,8 @@ func (b *ScopeBuffer) Reset() {
 }
 
 // Unscope restores the underlying endpoints into the buffer's reusable
-// unscoped slice. The next Unscope call on the buffer overwrites the returned
-// slice, so callers must not retain it past that call. The unscoped slice uses
-// a separate backing array from scoped, so the input slice may alias the last
-// scoped slice.
+// unscoped slice, overwritten by the next Unscope call. Its backing array is
+// separate from scoped, so the input may alias the last scoped slice.
 func (b *ScopeBuffer) Unscope(endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	n := len(endpoints)
 	if cap(b.unscoped) < n {

@@ -71,6 +71,16 @@ type producerConsumerPlugin struct{ producerPlugin }
 
 func (p *producerConsumerPlugin) Consumes() fwkplugin.DataDependencies { return *p.consumes }
 
+// scopePlugin builds a named plugin declaring one produced and one consumed
+// key, for the ScopeBuffer tests below.
+func scopePlugin(name string, produces, consumes fwkplugin.DataKey) *producerConsumerPlugin {
+	plug := &producerConsumerPlugin{}
+	plug.name = name
+	plug.produces = map[fwkplugin.DataKey]any{produces: nil}
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumes: nil}}
+	return plug
+}
+
 func newEndpoint(t *testing.T) fwksched.Endpoint {
 	t.Helper()
 	attrs := fwkdl.NewAttributes()
@@ -392,10 +402,7 @@ func TestScopedEndpoint_Peek(t *testing.T) {
 func TestScopeBuffer_ReusesSlicesAndTracksOwnership(t *testing.T) {
 	ep1, ep2, ep3 := newEndpoint(t), newEndpoint(t), newEndpoint(t)
 	endpoints := []fwksched.Endpoint{ep1, ep2, ep3}
-	plug := &producerConsumerPlugin{}
-	plug.name = "buffer-reuse"
-	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	plug := scopePlugin("buffer-reuse", producedKey, consumedKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
 
 	var buf ScopeBuffer
@@ -444,10 +451,7 @@ func TestScopeBuffer_ReusesSlicesAndTracksOwnership(t *testing.T) {
 }
 
 func TestRegisterScopeSpecs_ConcurrentReadsAndWrites(t *testing.T) {
-	plug := &producerConsumerPlugin{}
-	plug.name = "concurrent-registry"
-	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	plug := scopePlugin("concurrent-registry", producedKey, consumedKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
 
 	ep := newEndpoint(t)
@@ -475,10 +479,7 @@ func TestRegisterScopeSpecs_ConcurrentReadsAndWrites(t *testing.T) {
 // from an earlier call points at the same embedded scope, so Owns must reject
 // it by generation once a later call has run.
 func TestScopeBuffer_EmbeddedScopeAllocatesOnceAndOwnsByGeneration(t *testing.T) {
-	plug := &producerConsumerPlugin{}
-	plug.name = "buffer-embedded"
-	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	plug := scopePlugin("buffer-embedded", producedKey, consumedKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
 
 	endpoints := []fwksched.Endpoint{newEndpoint(t), newEndpoint(t)}
@@ -510,10 +511,7 @@ func TestScopeBuffer_EmbeddedScopeAllocatesOnceAndOwnsByGeneration(t *testing.T)
 // with confinement intact, and a later sequential invocation on a fresh
 // buffer must not inherit the abandoned producer's violations.
 func TestScopeBuffer_DetachedSurvivesBufferReset(t *testing.T) {
-	plug := &producerConsumerPlugin{}
-	plug.name = "buffer-detached"
-	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	plug := scopePlugin("buffer-detached", producedKey, consumedKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
 
 	endpoint := newEndpoint(t)
@@ -547,14 +545,8 @@ func TestScopeBuffer_DetachedSurvivesBufferReset(t *testing.T) {
 // again once the reused buffer counts back up to it, and would inherit the
 // later plugin's declarations instead of failing closed.
 func TestScopeBuffer_RetainedCopyStaysFailClosedAfterResetAndReuse(t *testing.T) {
-	first := &producerConsumerPlugin{}
-	first.name = "buffer-reset-retained-first"
-	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
-	second := &producerConsumerPlugin{}
-	second.name = "buffer-reset-retained-second"
-	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
-	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	first := scopePlugin("buffer-reset-retained-first", producedKey, consumedKey)
+	second := scopePlugin("buffer-reset-retained-second", undeclaredKey, undeclaredKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
 
 	endpoint := newEndpoint(t)
@@ -588,10 +580,7 @@ func TestScopeBuffer_RetainedCopyStaysFailClosedAfterResetAndReuse(t *testing.T)
 // plugin's declarations, or pollute the next invocation's violations: the
 // retained wrapper fails closed once the buffer moves on.
 func TestScopeBuffer_RetainedWrapperFailsClosedWithoutRace(t *testing.T) {
-	plug := &producerConsumerPlugin{}
-	plug.name = "buffer-retained"
-	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	plug := scopePlugin("buffer-retained", producedKey, consumedKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
 
 	endpoint := newEndpoint(t)
@@ -633,14 +622,8 @@ func TestScopeBuffer_RetainedWrapperFailsClosedWithoutRace(t *testing.T) {
 // invocation must not inherit the next plugin's request declarations, race
 // the buffer's next call, or pollute the next invocation's violations.
 func TestScopeBuffer_RetainedRequestFailsClosedWithoutRace(t *testing.T) {
-	first := &producerConsumerPlugin{}
-	first.name = "buffer-retained-req-first"
-	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
-	second := &producerConsumerPlugin{}
-	second.name = "buffer-retained-req-second"
-	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
-	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	first := scopePlugin("buffer-retained-req-first", producedKey, consumedKey)
+	second := scopePlugin("buffer-retained-req-second", undeclaredKey, undeclaredKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
 
 	endpoint := newEndpoint(t)
@@ -705,14 +688,8 @@ func TestScopeBuffer_RetainedRequestFailsClosedWithoutRace(t *testing.T) {
 // buffer moves to a detached invocation: the detached call advances the
 // embedded scope's generation as well as the buffer's.
 func TestScopeBuffer_RetainedCopyFailsClosedDuringDetached(t *testing.T) {
-	first := &producerConsumerPlugin{}
-	first.name = "buffer-retained-before-detached"
-	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
-	second := &producerConsumerPlugin{}
-	second.name = "buffer-detached-second"
-	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
-	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	first := scopePlugin("buffer-retained-before-detached", producedKey, consumedKey)
+	second := scopePlugin("buffer-detached-second", undeclaredKey, undeclaredKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
 
 	endpoint := newEndpoint(t)
@@ -746,14 +723,8 @@ func TestScopeBuffer_RetainedCopyFailsClosedDuringDetached(t *testing.T) {
 // request) fail closed by generation. This pins the do-not-retain contract
 // for the pointer shapes so the distinction cannot silently change.
 func TestScopeBuffer_RetainedPointersAliasNextInvocation(t *testing.T) {
-	first := &producerConsumerPlugin{}
-	first.name = "buffer-retained-ptr-first"
-	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
-	second := &producerConsumerPlugin{}
-	second.name = "buffer-retained-ptr-second"
-	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
-	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	first := scopePlugin("buffer-retained-ptr-first", producedKey, consumedKey)
+	second := scopePlugin("buffer-retained-ptr-second", undeclaredKey, undeclaredKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
 
 	endpoint := newEndpoint(t)
@@ -796,10 +767,7 @@ func TestScopeBuffer_RetainedPointersAliasNextInvocation(t *testing.T) {
 // Keys fails closed by generation, so Clone cannot read around the scope
 // after the invocation ends.
 func TestScopeBuffer_RetainedCopyCloneAfterMoveIsEmpty(t *testing.T) {
-	plug := &producerConsumerPlugin{}
-	plug.name = "buffer-retained-clone"
-	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	plug := scopePlugin("buffer-retained-clone", producedKey, consumedKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
 
 	endpoint := newEndpoint(t)
@@ -822,10 +790,7 @@ func TestScopeBuffer_RetainedCopyCloneAfterMoveIsEmpty(t *testing.T) {
 // invocation. Direct call, because the public paths return before reject
 // once inactive; this pins reject's own generation guard.
 func TestScopeBuffer_StaleRejectRecordsNothing(t *testing.T) {
-	plug := &producerConsumerPlugin{}
-	plug.name = "buffer-stale-reject"
-	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	plug := scopePlugin("buffer-stale-reject", producedKey, consumedKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
 
 	endpoint := newEndpoint(t)
@@ -846,14 +811,8 @@ func TestScopeBuffer_StaleRejectRecordsNothing(t *testing.T) {
 // in the setup loop gives the hammer CPU on single-core runners, where the
 // spec-before-generation window would otherwise go unobserved.
 func TestScopeBuffer_RetainedCopyCannotWriteDuringInitScope(t *testing.T) {
-	first := &producerConsumerPlugin{}
-	first.name = "buffer-init-order-first"
-	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
-	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
-	second := &producerConsumerPlugin{}
-	second.name = "buffer-init-order-second"
-	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
-	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	first := scopePlugin("buffer-init-order-first", producedKey, consumedKey)
+	second := scopePlugin("buffer-init-order-second", undeclaredKey, undeclaredKey)
 	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
 
 	endpoint := newEndpoint(t)
