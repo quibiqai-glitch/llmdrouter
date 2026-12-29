@@ -279,3 +279,25 @@ func TestAllocBudgets(t *testing.T) {
 		}))
 	})
 }
+
+// TestExpireWatermarkRetainedPeerAfterDelete pins that removing the value
+// retaining a silent peer resets the watermark: the peer is deletable at
+// once, not at the removed value's far deadline.
+func TestExpireWatermarkRetainedPeerAfterDelete(t *testing.T) {
+	f := newAllocBenchFixture(t, 1)
+	longKey := fwkdl.StateKey("inflight:long")
+	longSpec := f.spec
+	longSpec.StateKey = longKey
+	longSpec.StateTTL = 2 * time.Minute
+	require.Empty(t, f.syncer.SetBatch(context.Background(), longSpec, f.ids, time.Second))
+	f.syncer.apply(longKey, envelope{
+		Replica: "peer-0",
+		Values:  map[string][]byte{f.ids[0]: f.raw},
+	}, f.now)
+	deleteAt := f.now.Add(f.syncer.stateTTL + time.Second)
+	f.syncer.expire(deleteAt)
+	require.Len(t, f.syncer.peers, 1)
+	require.NoError(t, f.syncer.Delete(context.Background(), longKey, f.ids[0]))
+	f.syncer.expire(deleteAt.Add(time.Second))
+	require.Empty(t, f.syncer.peers)
+}
