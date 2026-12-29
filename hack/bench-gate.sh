@@ -99,19 +99,37 @@ PROFILE_SELECTION=(
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkParallel/cycle/hotspot/pods=96$"
 )
 
+REQUIRE_ARGS=()
 if [ -n "$EXTRA_SELECTION" ]; then
   extra_count=0
   for entry in $EXTRA_SELECTION; do
     case "$entry" in *"|"*) ;; *) echo "bad EXTRA_SELECTION entry: $entry" >&2; exit 2;; esac
     extra_count=$((extra_count + 1))
-    dup=0
-    for core in "${SELECTION[@]}"; do
-      [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
-    done
-    if [ ! -d "$1/${entry%%|*}" ]; then echo "skip extra $entry: package absent on base (new package)"; continue; fi
-    if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
+    # Every requested entry goes to the checker, which fails unless
+    # each regex matched a bench row on the PR side. Entries dropped
+    # by the cap therefore fail loudly instead of passing silently.
+    if [ -d "$1/${entry%%|*}" ]; then
+      REQUIRE_ARGS+=(--require-selection "$entry")
+    else
+      echo "skip extra $entry: package absent on base (new package)"
+      continue
+    fi
+    if [ "$extra_count" -le 3 ]; then
+      dup_idx=-1
+      for i in "${!SELECTION[@]}"; do
+        [ "${SELECTION[$i]%%|*}" = "${entry%%|*}" ] && dup_idx=$i
+      done
+      if [ "$dup_idx" -ge 0 ]; then
+        # Core package: merge the requested regexes into the core
+        # entry so they run; dropping them would gate only the
+        # core benches for a changed core package.
+        SELECTION[$dup_idx]="${SELECTION[$dup_idx]}|${entry#*|}"
+      else
+        SELECTION+=("$entry")
+      fi
+    fi
   done
-  echo "extra selection: $extra_count changed-package entries (cap 3)"
+  echo "extra selection: $extra_count changed-package entries (cap 3, core packages merged); checker verifies every requested regex matched"
 fi
 
 mkdir -p "$OUT_DIR"
@@ -254,6 +272,7 @@ fi
 
 set +e
 python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
+  "${REQUIRE_ARGS[@]}" \
   "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
