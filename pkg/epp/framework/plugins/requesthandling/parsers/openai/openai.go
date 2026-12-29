@@ -1427,10 +1427,11 @@ func (u *usageBlock) usage() *request.Usage {
 		TotalTokens:      u.TotalTokens.n,
 	}
 	cached, haveCached := 0, false
-	for _, details := range []usageDetails{u.PromptDetails, u.InputDetails} {
-		if details.ok && details.Cached.seen {
-			cached, haveCached = details.Cached.n, true
-		}
+	if u.PromptDetails.ok && u.PromptDetails.Cached.seen {
+		cached, haveCached = u.PromptDetails.Cached.n, true
+	}
+	if u.InputDetails.ok && u.InputDetails.Cached.seen {
+		cached, haveCached = u.InputDetails.Cached.n, true
 	}
 	if haveCached {
 		out.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: cached}
