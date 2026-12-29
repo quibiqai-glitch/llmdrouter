@@ -1362,16 +1362,15 @@ func partTypeToProtoModality(partType string) (vllmpb.Modality, bool, error) {
 
 func parseUint32Array(raw any, fieldName string, allowEmpty bool) ([]uint32, error) {
 	if msg, ok := raw.(json.RawMessage); ok {
-		n, isArray := reqcommon.JSONArrayLen(msg)
-		if !isArray {
+		if i := reqcommon.SkipJSONSpace(msg, 0); i >= len(msg) || msg[i] != '[' {
 			return nil, fmt.Errorf("%s must be an array", fieldName)
-		}
-		if !allowEmpty && n == 0 {
-			return nil, fmt.Errorf("%s must not be empty", fieldName)
 		}
 		ids, err := reqcommon.ParseTokenIDList(msg)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", fieldName, err)
+		}
+		if !allowEmpty && len(ids) == 0 {
+			return nil, fmt.Errorf("%s must not be empty", fieldName)
 		}
 		return ids, nil
 	}
