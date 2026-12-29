@@ -25,7 +25,8 @@ import (
 
 var usageValidationSink fwkrequest.Usage
 
-// BenchmarkUsageValidation measures the usage merge and salvage helpers
+// BenchmarkUsageValidation measures (well-formed counts; see rows below).
+// It measures the usage merge and salvage helpers
 // that run on every response, with well-formed counts. The derived-total
 // rows leave TotalTokens unset so the total is computed, not copied.
 func BenchmarkUsageValidation(b *testing.B) {
