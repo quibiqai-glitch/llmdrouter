@@ -446,6 +446,7 @@ type ScopeBuffer struct {
 	// pointing at the same embedded scope.
 	scope      invocationScope
 	generation uint32
+	reqCopy    *fwksched.InferenceRequest // MUTANT M3
 }
 
 // initScope points the buffer's embedded scope at the plugin's declarations
@@ -507,7 +508,13 @@ func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string,
 	scope := b.initScope(logger, extensionPoint, p)
 	var scopedReq *fwksched.InferenceRequest
 	if request != nil {
-		scopedReq = request.WithAttributeScope(scope, uint64(b.generation))
+		fresh := request.WithAttributeScope(scope, uint64(b.generation))
+		if b.reqCopy == nil {
+			b.reqCopy = fresh
+		} else {
+			*b.reqCopy = *fresh // MUTANT M3 retained pointer aliases
+		}
+		scopedReq = b.reqCopy
 	}
 	return scopedReq, b.scopeEndpoints(scope, endpoints), &scope.violations
 }
