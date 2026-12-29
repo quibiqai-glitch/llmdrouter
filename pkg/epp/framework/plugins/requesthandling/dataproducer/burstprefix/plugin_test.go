@@ -592,3 +592,45 @@ func BenchmarkCancelMarkAndPrune(b *testing.B) {
 		})
 	}
 }
+
+// Double-cancel must decrement live once (Swap guard), and seeded
+// append/cancel churn keeps live == uncancelled retained, len <= 2*live.
+func TestCancelEntryLocked_DoubleCancelAndInvariant(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	entries := group(4, []prefixhash.BlockHash{1, 2, 3}, replicas)
+	b := &batch{entries: entries, live: 4, sealed: make(chan struct{})}
+	cancelEntryLocked(b, entries[1])
+	cancelEntryLocked(b, entries[1])
+	assert.Equal(t, 3, b.live)
+	assert.Len(t, b.entries, 4)
+	for _, e := range entries {
+		cancelEntryLocked(b, e)
+		cancelEntryLocked(b, e)
+	}
+	assert.Zero(t, b.live)
+	assert.Empty(t, b.entries)
+
+	state := uint32(45)
+	next := func(n int) int { state = state*1664525 + 1013904223; return int(state>>16) % n }
+	b = &batch{sealed: make(chan struct{})}
+	for range 500 {
+		var live []*entry
+		for _, e := range b.entries {
+			if !e.cancelled.Load() {
+				live = append(live, e)
+			}
+		}
+		assert.Equal(t, len(live), b.live)
+		if b.live == 0 {
+			assert.Empty(t, b.entries)
+		} else {
+			assert.LessOrEqual(t, len(b.entries), 2*b.live)
+		}
+		if len(live) == 0 || next(2) == 0 {
+			b.entries = append(b.entries, &entry{})
+			b.live++
+		} else {
+			cancelEntryLocked(b, live[next(len(live))])
+		}
+	}
+}
