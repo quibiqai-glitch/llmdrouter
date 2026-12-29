@@ -459,14 +459,14 @@ func (b *ScopeBuffer) initScope(logger logr.Logger, extensionPoint string, p fwk
 	typedName := p.TypedName()
 	spec := scopeSpecFor(logger, p, typedName)
 	b.generation++
-	b.scope.generation.Store(uint64(b.generation))
+	b.scope.spec.Store(spec) // MUTANT M2 spec before generation
 	b.scope.violations.mu.Lock()
 	b.scope.typedName = typedName
 	b.scope.extensionPoint = extensionPoint
 	b.scope.logger = logger
 	b.scope.violations.write = nil
 	b.scope.violations.readReported = false
-	b.scope.spec.Store(spec)
+	b.scope.generation.Store(uint64(b.generation)) // MUTANT M2
 	b.scope.violations.mu.Unlock()
 	return &b.scope
 }
