@@ -443,7 +443,7 @@ func (s *P2PSyncer) exceededSequencedLimitLocked(replica string, freed, want int
 
 func (s *P2PSyncer) clearSequencedEpochLocked(replica string, rv *receivedValue, now time.Time) bool {
 	hadValue := rv.value != nil
-	s.nextExpire = time.Time{}
+	s.forceExpireScanLocked()
 	s.releaseSequencedBytesLocked(replica, rv)
 	rv.value = nil
 	rv.receivedAt = now

@@ -198,7 +198,7 @@ type P2PSyncer struct {
 	// heardAt+stateTTL is at or after it. Refreshes only extend deadlines,
 	// so inserts note their deadline and each scan recomputes the bound.
 	// Removing a value can make a retained peer deletable sooner than the
-	// bound, so removals reset it. Zero means scan. Guarded by recvMu.
+	// bound, so removals force the next expire to scan. Guarded by recvMu.
 	nextExpire time.Time
 	// peerStreams tracks the highest stream sequence per replica while any stream
 	// for that replica is open or an older inbound stream has not yet identified
@@ -954,7 +954,7 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 			delete(s.received, key)
 		}
 	}
-	s.nextExpire = time.Time{}
+	s.forceExpireScanLocked()
 	delete(s.sent[key], endpointID)
 	deleteMapEntry(s.seqSent, key, endpointID)
 	s.cache.Delete(s.cacheKey(key, endpointID))
@@ -1347,7 +1347,7 @@ func (s *P2PSyncer) evictOverLimitLocked(protocol int32, key fwkdl.StateKey, byE
 		return cmp.Or(a.newestAt.Compare(b.newestAt), strings.Compare(a.endpointID, b.endpointID))
 	})
 	evicted := candidates[:len(candidates)-s.maxEntriesPerKey+s.maxEntriesPerKey/16]
-	s.nextExpire = time.Time{}
+	s.forceExpireScanLocked()
 	for _, c := range evicted {
 		delete(byEndpoint, c.endpointID)
 		s.refreshAggregateLocked(key, c.endpointID)
@@ -1378,7 +1378,7 @@ func (s *P2PSyncer) applyDeleteLocked(replica string, byEndpoint map[string]rece
 	if !ok {
 		return false
 	}
-	s.nextExpire = time.Time{}
+	s.forceExpireScanLocked()
 	if rv.seq != nil {
 		// Retain the deleted epoch until TTL expiry so delayed pages from
 		// that epoch cannot restore removed state before a newer epoch.
@@ -1469,6 +1469,16 @@ func (s *P2PSyncer) noteExpiryLocked(deadline time.Time) {
 	if s.nextExpire.IsZero() || deadline.Before(s.nextExpire) {
 		s.nextExpire = deadline
 	}
+}
+
+// forceExpireScanLocked makes the next expire scan and recompute the
+// watermark. Removals can make a retained peer or tombstone deletable
+// sooner than the bound. The sentinel is in the past and non-zero: a zero
+// watermark would let the next insert note its own later deadline and
+// hide deadlines that already exist, while inserts only lower a non-zero
+// watermark. recvMu must be held.
+func (s *P2PSyncer) forceExpireScanLocked() {
+	s.nextExpire = time.Unix(0, 1)
 }
 
 func (s *P2PSyncer) expire(now time.Time) {
