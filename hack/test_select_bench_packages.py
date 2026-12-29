@@ -17,10 +17,12 @@
 """Tests for select_bench_packages.select_packages."""
 
 import os
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from select_bench_packages import select_packages
+from select_bench_packages import main, select_packages
 
 BENCH = "package x\n\nimport \"testing\"\n\nfunc BenchmarkThing(b *testing.B) {}\n"
 PLAIN_TEST = "package x\n\nimport \"testing\"\n\nfunc TestThing(t *testing.T) {}\n"
@@ -76,6 +78,15 @@ class TestSelectPackages(unittest.TestCase):
             cap=2)
         self.assertEqual(selected, ["pkg/a", "pkg/b"])
         self.assertEqual(dropped, ["pkg/c"])
+
+    def test_main_fails_when_cap_drops_packages(self):
+        for name in ("a", "b"):
+            self.write(f"pkg/{name}/{name}.go", f"package {name}\n")
+            self.write(f"pkg/{name}/{name}_bench_test.go", BENCH)
+        argv = ["select_bench_packages.py", "--root", self.root,
+                "--cap", "1", "pkg/a/a.go", "pkg/b/b.go"]
+        with mock.patch.object(sys, "argv", argv):
+            self.assertEqual(main(), 3)
 
 
 if __name__ == "__main__":

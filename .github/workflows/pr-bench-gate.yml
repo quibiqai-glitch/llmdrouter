@@ -12,7 +12,9 @@ on:
       - 'go.sum'
       - 'hack/bench-gate.sh'
       - 'hack/bench_gate_check.py'
+      - 'hack/test_bench_gate_check.py'
       - 'hack/select_bench_packages.py'
+      - 'hack/test_select_bench_packages.py'
       - 'hack/bench_report.py'
       - '.github/workflows/pr-bench-gate.yml'
   workflow_dispatch:
@@ -70,6 +72,11 @@ jobs:
             pr/go.sum
             base/go.sum
 
+      - name: Bench gate checker unit tests
+        run: |
+          python3 -m unittest discover -s pr/hack -p 'test_bench_gate*.py'
+          python3 -m unittest discover -s pr/hack -p 'test_select_bench_packages.py'
+
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
       # Changed packages gate too (cap 3 in bench-gate.sh); core
@@ -82,12 +89,15 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           pkgs=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
-            | python3 pr/hack/select_bench_packages.py --root pr --cap 3 || true)
+            | python3 pr/hack/select_bench_packages.py --root pr --cap 3)
           extra=""
           allow=""
           for raw in $pkgs; do
             pkg=${raw#./}; pkg=${pkg%/}
-            extra="$extra $pkg|Benchmark"
+            # bench-gate.sh anchors each regex (^...$), so the
+            # pattern must be Benchmark.* ; plain Benchmark matches
+            # no benchmark and the changed package runs zero rows.
+            extra="$extra $pkg|Benchmark.*"
             allow="${allow:+$allow,}$pkg"
           done
           echo "EXTRA_SELECTION=$extra" >> "$GITHUB_ENV"
