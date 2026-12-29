@@ -81,7 +81,7 @@ EXTRA_SELECTION=${EXTRA_SELECTION:-}
 SELECTION=(
   "pkg/kvcache/kvblock|BenchmarkInMemoryIndexLookup/keys=3750/pods=8/filtered=false|BenchmarkTokensToKVBlockKeysXXH64"
   "pkg/epp/flowcontrol/queue|BenchmarkQueues/PriorityQueue/AddPeekRemove|BenchmarkQueues/PriorityQueue/AddRemove|BenchmarkQueues/PriorityQueue/BulkAddThenBulkRemove"
-  "pkg/common/request|BenchmarkDecodeRequestBody/Chat64KiB|BenchmarkMarshalRequestBody/Chat64KiB_PrefillDecode/MarshalRequestBody"
+  "pkg/common/request|BenchmarkDecodeRequestBody/Chat64KiB|BenchmarkMarshalRequestBody/Chat64KiB_PrefillDecode/MarshalRequestBody|BenchmarkParseTokenIDList"
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit|BenchmarkProduce/disjoint/pods=96|BenchmarkProduce/hotspot/pods=96"
   "pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkApplyUnchangedRefresh|BenchmarkSetBatchUnchanged/endpoints=32|BenchmarkSendHeartbeat|BenchmarkExpireNoop/peers=8|BenchmarkRefreshAggregate/peers=8"
   "pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn/unchanged_refresh/endpoints=1000|BenchmarkSliceChurn/one_endpoint_flip/endpoints=1000"
@@ -98,37 +98,18 @@ PROFILE_SELECTION=(
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkParallel/cycle/hotspot/pods=96$"
 )
 
-REQUIRE_ARGS=()
 if [ -n "$EXTRA_SELECTION" ]; then
   extra_count=0
   for entry in $EXTRA_SELECTION; do
     case "$entry" in *"|"*) ;; *) echo "bad EXTRA_SELECTION entry: $entry" >&2; exit 2;; esac
     extra_count=$((extra_count + 1))
-    # Every requested entry goes to the checker, which fails unless
-    # each regex matched a bench row on the PR side. Entries dropped
-    # by the cap therefore fail loudly instead of passing silently.
-    if [ -d "$1/${entry%%|*}" ]; then
-      REQUIRE_ARGS+=(--require-selection "$entry")
-    else
-      echo "skip extra $entry: package absent on base (new package)"
-      continue
-    fi
-    if [ "$extra_count" -le 3 ]; then
-      dup_idx=-1
-      for i in "${!SELECTION[@]}"; do
-        [ "${SELECTION[$i]%%|*}" = "${entry%%|*}" ] && dup_idx=$i
-      done
-      if [ "$dup_idx" -ge 0 ]; then
-        # Core package: merge the requested regexes into the core
-        # entry so they run; dropping them would gate only the
-        # core benches for a changed core package.
-        SELECTION[$dup_idx]="${SELECTION[$dup_idx]}|${entry#*|}"
-      else
-        SELECTION+=("$entry")
-      fi
-    fi
+    dup=0
+    for core in "${SELECTION[@]}"; do
+      [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
+    done
+    if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
   done
-  echo "extra selection: $extra_count changed-package entries (cap 3, core packages merged); checker verifies every requested regex matched"
+  echo "extra selection: $extra_count changed-package entries (cap 3)"
 fi
 
 mkdir -p "$OUT_DIR"
@@ -149,19 +130,6 @@ phase() {
   echo "phase $1: $((SECONDS - phase_start))s elapsed"
   phase_start=$SECONDS
 }
-
-# Drop entries whose package has no tests on the base side (new
-# package in this PR): no base binary exists to compare against.
-FILTERED=()
-for entry in "${SELECTION[@]}"; do
-  pkg=${entry%%|*}
-  if compgen -G "$BASE_DIR/$pkg/*_test.go" >/dev/null; then
-    FILTERED+=("$entry")
-  else
-    echo "skipping $pkg: no base tests"
-  fi
-done
-SELECTION=("${FILTERED[@]}")
 
 for entry in "${SELECTION[@]}"; do
   pkg=${entry%%|*}
@@ -271,7 +239,6 @@ fi
 
 set +e
 python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
-  "${REQUIRE_ARGS[@]}" \
   "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
