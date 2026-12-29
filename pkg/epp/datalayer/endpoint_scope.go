@@ -117,6 +117,9 @@ type ScopedEndpoint struct {
 type invocationScope struct {
 	spec       atomic.Pointer[scopeSpec]
 	generation atomic.Uint64
+	// DIAGNOSTIC ONLY: plain inline maps, racy vs initScope rewrite.
+	allowedPut map[fwkplugin.DataKey]struct{}
+	allowedGet map[fwkplugin.DataKey]struct{}
 	// Guarded by violations.mu.
 	typedName      fwkplugin.TypedName
 	extensionPoint string
@@ -184,14 +187,10 @@ func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
 	// runs on every candidate endpoint, and the spec/generation loads plus
 	// the map lookup are the whole cost. The spec loads before the
 	// generation check, as in checkPut.
-	spec := e.scope.spec.Load()
 	if e.scope.generation.Load() != uint64(e.generation) {
 		return
 	}
-	allowed := false
-	if spec != nil {
-		_, allowed = spec.allowedPut[key]
-	}
+	_, allowed := e.scope.allowedPut[key]
 	if !allowed {
 		e.scope.reject(metrics.DataScopeAccessWrite, key, uint64(e.generation),
 			"wrote undeclared DataKey %q; add it to Produces()")
@@ -201,14 +200,10 @@ func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
 }
 
 func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
-	spec := e.scope.spec.Load()
 	if e.scope.generation.Load() != uint64(e.generation) {
 		return nil, false
 	}
-	allowed := false
-	if spec != nil {
-		_, allowed = spec.allowedGet[key]
-	}
+	_, allowed := e.scope.allowedGet[key]
 	if !allowed {
 		e.scope.reject(metrics.DataScopeAccessRead, key, uint64(e.generation),
 			"read undeclared DataKey %q; add it to Consumes()")
@@ -221,14 +216,10 @@ func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 // endpoint supports Peek. Callers must not mutate the result. Falls back to
 // Get otherwise.
 func (e *ScopedEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
-	spec := e.scope.spec.Load()
 	if e.scope.generation.Load() != uint64(e.generation) {
 		return nil, false
 	}
-	allowed := false
-	if spec != nil {
-		_, allowed = spec.allowedGet[key]
-	}
+	_, allowed := e.scope.allowedGet[key]
 	if !allowed {
 		e.scope.reject(metrics.DataScopeAccessRead, key, uint64(e.generation),
 			"read undeclared DataKey %q; add it to Consumes()")
@@ -429,7 +420,10 @@ func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.P
 		extensionPoint: extensionPoint,
 		logger:         logger,
 	}
-	scope.spec.Store(scopeSpecFor(logger, p, typedName))
+	spec := scopeSpecFor(logger, p, typedName)
+	scope.spec.Store(spec)
+	scope.allowedPut = spec.allowedPut
+	scope.allowedGet = spec.allowedGet
 	return scope
 }
 
@@ -484,6 +478,8 @@ func (b *ScopeBuffer) initScope(logger logr.Logger, extensionPoint string, p fwk
 	b.scope.violations.write = nil
 	b.scope.violations.readReported = false
 	b.scope.spec.Store(spec)
+	b.scope.allowedPut = spec.allowedPut
+	b.scope.allowedGet = spec.allowedGet
 	b.scope.violations.mu.Unlock()
 	return &b.scope
 }
