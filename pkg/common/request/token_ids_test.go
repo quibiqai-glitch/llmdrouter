@@ -560,11 +560,12 @@ func tokenShapeFixture(elem string, n int) []byte {
 		if i > 0 {
 			sb.WriteByte(',')
 		}
-		if elem != "" {
+		switch {
+		case elem != "":
 			sb.WriteString(elem)
-		} else if i%2 == 0 {
+		case i%2 == 0:
 			sb.WriteString("12345")
-		} else {
+		default:
 			sb.WriteString("12345.0")
 		}
 	}
