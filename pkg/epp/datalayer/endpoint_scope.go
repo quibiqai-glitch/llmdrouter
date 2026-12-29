@@ -558,7 +558,7 @@ func (b *ScopeBuffer) Unscope(endpoints []fwksched.Endpoint) []fwksched.Endpoint
 // Owns reports whether se belongs to the most recent Scope, ScopeInvocation,
 // or ScopeInvocationDetached call on this buffer.
 func (b *ScopeBuffer) Owns(se *ScopedEndpoint) bool {
-	return se != nil && b.lastScope != nil && se.scope == b.lastScope && se.generation == b.generation
+	return se != nil && b.lastScope != nil && se.scope == b.lastScope // MUTANT M6
 }
 
 // Scope confines endpoints to what plugin declares. extensionPoint labels the
