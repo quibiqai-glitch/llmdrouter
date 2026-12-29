@@ -144,11 +144,63 @@ func BenchmarkRefreshAggregate(b *testing.B) {
 	})
 }
 
+// snapshotReconnectEnvs returns a fixture where seven peers already hold
+// values for every endpoint, plus two alternating snapshots from an eighth
+// peer in which every endpoint value changed. Applying either snapshot after
+// the other is the apply shape after a peer restarts with a new replica ID
+// or a partition outlasts the state TTL: the unchanged-value check cannot
+// fire, so every endpoint is decoded, stored, and its aggregate refreshed.
+func snapshotReconnectEnvs(tb testing.TB, endpoints int) (*allocBenchFixture, [2]envelope) {
+	tb.Helper()
+	f := newAllocBenchFixture(tb, endpoints)
+	values := make(map[string][]byte, len(f.ids))
+	for _, id := range f.ids {
+		values[id] = f.raw
+	}
+	for p := range 7 {
+		f.syncer.apply(testStateKey, envelope{
+			Replica: fmt.Sprintf("peer-%d", p),
+			Values:  values,
+		}, f.now)
+	}
+	rawAlt, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 6})
+	require.NoError(tb, err)
+	alt := make(map[string][]byte, len(f.ids))
+	for _, id := range f.ids {
+		alt[id] = rawAlt
+	}
+	envs := [2]envelope{
+		{Replica: "peer-7", Values: values},
+		{Replica: "peer-7", Values: alt},
+	}
+	f.syncer.apply(testStateKey, envs[0], f.now)
+	return f, envs
+}
+
+// BenchmarkApplySnapshotReconnect applies one changed peer snapshot over
+// every endpoint, as on reconnect. Alternating two payloads keeps every
+// iteration on the changed path without growing the peer or endpoint sets.
+func BenchmarkApplySnapshotReconnect(b *testing.B) {
+	for _, endpoints := range []int{32, 512} {
+		b.Run(fmt.Sprintf("endpoints=%d/peers=8", endpoints), func(b *testing.B) {
+			f, envs := snapshotReconnectEnvs(b, endpoints)
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				i++
+				f.syncer.apply(testStateKey, envs[i%2], f.now)
+			}
+		})
+	}
+}
+
 // Allocation budgets: ceilings are the measured steady-state allocs/op plus
 // small headroom for toolchain variation. Measured values: apply unchanged
 // refresh 0, SetBatch unchanged 611 for 32 endpoints (read and encode run
 // before the byte comparison), heartbeat 23, expire no-op 0, aggregate
-// refresh 12 for 8 peers. A failure means a refresh, heartbeat, or expiry
+// refresh 12 for 8 peers, changed snapshot apply 5793 for 32 endpoints and
+// 92677 for 512 endpoints with 8 peers (181 allocs per endpoint, dominated
+// by per-value decoding). A failure means a refresh, heartbeat, or expiry
 // path started allocating more per tick; fix the allocation or re-measure
 // and justify the new ceiling in the commit.
 func TestAllocBudgets(t *testing.T) {
@@ -200,6 +252,23 @@ func TestAllocBudgets(t *testing.T) {
 			f.syncer.recvMu.Lock()
 			f.syncer.refreshAggregateLocked(testStateKey, f.ids[0])
 			f.syncer.recvMu.Unlock()
+		}))
+	})
+	t.Run("apply_snapshot_reconnect_endpoints32_peers8", func(t *testing.T) {
+		f, envs := snapshotReconnectEnvs(t, 32)
+		i := 0
+		assertBudget(t, 6100, testing.AllocsPerRun(20, func() {
+			i++
+			f.syncer.apply(testStateKey, envs[i%2], f.now)
+		}))
+	})
+
+	t.Run("apply_snapshot_reconnect_endpoints512_peers8", func(t *testing.T) {
+		f, envs := snapshotReconnectEnvs(t, 512)
+		i := 0
+		assertBudget(t, 97500, testing.AllocsPerRun(20, func() {
+			i++
+			f.syncer.apply(testStateKey, envs[i%2], f.now)
 		}))
 	})
 }
