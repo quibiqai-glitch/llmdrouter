@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -570,6 +571,15 @@ func renderOnlyBudget(path string, payload []byte) ([]byte, error) {
 		return nil
 	})
 	if !valid {
+		// The visitor only reports validity; decode once on this error
+		// path so callers keep the typed *json.UnmarshalTypeError (or
+		// syntax error) the envelope decode returned, which carries no
+		// payload content. A payload that decodes cleanly here (null)
+		// is still not an object to splice into.
+		var envelope map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &envelope); err != nil {
+			return nil, err
+		}
 		return nil, errors.New("render payload is not a JSON object")
 	}
 	// Automatic prompt truncation depends on the original output budget.
@@ -601,6 +611,9 @@ func renderOnlyBudget(path string, payload []byte) ([]byte, error) {
 	}
 	end := bytes.LastIndexByte(payload, '}')
 	head := bytes.TrimSpace(payload[:end])
+	if len(payload) > math.MaxInt-n-1 {
+		return nil, errors.New("render payload too large")
+	}
 	out := make([]byte, 0, len(payload)+n+1)
 	out = append(out, payload[:end]...)
 	if len(head) > 0 && head[len(head)-1] != '{' {

@@ -474,6 +474,14 @@ func TestRenderOnlyBudgetSpliceBoundaries(t *testing.T) {
 		_, err := renderOnlyBudget(chatRenderPath, []byte(payload))
 		assert.Error(t, err, payload)
 	}
+	// A non-object payload keeps the typed decode error, with no payload
+	// content in it; null decodes cleanly but is not an object to splice.
+	_, err := renderOnlyBudget(chatRenderPath, []byte(`123`))
+	var typeErr *json.UnmarshalTypeError
+	require.ErrorAs(t, err, &typeErr)
+	assert.Equal(t, "number", typeErr.Value)
+	_, err = renderOnlyBudget(chatRenderPath, []byte(`null`))
+	assert.ErrorContains(t, err, "not a JSON object")
 	// Truncation keeps the original payload byte-identical, no copy.
 	payload := []byte(`{"max_tokens":9,"truncate_prompt_tokens":-1}`)
 	out, err := renderOnlyBudget(chatRenderPath, payload)
