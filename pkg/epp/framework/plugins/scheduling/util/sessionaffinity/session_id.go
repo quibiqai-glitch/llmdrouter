@@ -18,6 +18,8 @@ package sessionaffinity
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
@@ -242,26 +244,82 @@ func (s *SessionIDHeader) resolveSessionID(ctx context.Context, request *schedul
 	return ResolveSessionID(ctx, request, s.sources)
 }
 
+const (
+	// maxSessionIDLength is the longest session identifier used as is. A
+	// longer client-supplied value is replaced by its hash, so an identifier
+	// retained as a binding key costs bounded memory.
+	maxSessionIDLength = 128
+	// hashedSessionIDPrefix marks a hashed identifier.
+	hashedSessionIDPrefix = "sha256:"
+)
+
 // ResolveSessionID returns the trimmed session identifier from the first of
-// sources that yields a non-empty value, or "" when none do.
+// sources that yields a non-empty value, or "" when none do. An identifier
+// longer than maxSessionIDLength is returned as its SHA-256 hash; see
+// hashedSessionID.
 func ResolveSessionID(ctx context.Context, request *scheduling.InferenceRequest, sources []SessionIDSource) string {
 	if request == nil {
 		return ""
 	}
 	for _, source := range sources {
 		if source.Header != "" {
-			if id := strings.TrimSpace(request.Headers[NormalizeHeader(source.Header)]); id != "" {
-				return id
+			raw := request.Headers[NormalizeHeader(source.Header)]
+			if id := strings.TrimSpace(raw); id != "" {
+				if out, ok := boundedSessionID(id, len(id) != len(raw)); ok {
+					return out
+				}
+				return hashedSessionID(id)
 			}
 			continue
 		}
-		if id, ok := attributeString(ctx, request, source); ok {
-			if id = strings.TrimSpace(id); id != "" {
-				return id
+		if raw, ok := attributeString(ctx, request, source); ok {
+			if id := strings.TrimSpace(raw); id != "" {
+				if out, ok := boundedSessionID(id, len(id) != len(raw)); ok {
+					return out
+				}
+				return hashedSessionID(id)
 			}
 		}
 	}
 	return ""
+}
+
+// boundedSessionID returns id unchanged when it is within the bound, and
+// reports false when id must be hashed. An id already carrying the hashed
+// prefix must be hashed as well: returned as is, it would collide with the
+// hashed form of the longer identifier it names. When trimming shrank the
+// raw value, id is a substring view retaining the raw backing allocation;
+// clone it so a short identifier padded inside a huge header does not pin
+// that header as a binding key. Kept separate from hashedSessionID so the
+// common path stays small enough to inline.
+func boundedSessionID(id string, trimmed bool) (string, bool) {
+	if len(id) > maxSessionIDLength || strings.HasPrefix(id, hashedSessionIDPrefix) {
+		return "", false
+	}
+	if trimmed {
+		return strings.Clone(id), true
+	}
+	return id, true
+}
+
+// hashedSessionID returns the deterministic hashed form of id. The digest
+// is fed in fixed-size stack chunks, so transient allocation is bounded
+// independently of identifier length: converting the whole string to bytes
+// would copy a client-controlled length on every request.
+func hashedSessionID(id string) string {
+	h := sha256.New()
+	var chunk [256]byte
+	for len(id) > 0 {
+		n := copy(chunk[:], id)
+		_, _ = h.Write(chunk[:n]) // hash.Hash.Write never errors, never retains p
+		id = id[n:]
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	var buf [len(hashedSessionIDPrefix) + 2*sha256.Size]byte
+	copy(buf[:], hashedSessionIDPrefix)
+	hex.Encode(buf[len(hashedSessionIDPrefix):], sum[:])
+	return string(buf[:])
 }
 
 // attributeString reads a request attribute as a string. The source names the

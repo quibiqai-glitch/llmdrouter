@@ -85,6 +85,7 @@ SELECTION=(
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit|BenchmarkProduce/disjoint/pods=96|BenchmarkProduce/hotspot/pods=96"
   "pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkApplyUnchangedRefresh|BenchmarkSetBatchUnchanged/endpoints=32|BenchmarkSendHeartbeat|BenchmarkExpireNoop/peers=8|BenchmarkRefreshAggregate/peers=8"
   "pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn/unchanged_refresh/endpoints=1000|BenchmarkSliceChurn/one_endpoint_flip/endpoints=1000"
+  "pkg/epp/framework/plugins/scheduling/util/sessionaffinity|BenchmarkResolveSessionID/short_36$|BenchmarkResolveSessionID/exact_128$|BenchmarkResolveSessionID/long_1024$|BenchmarkResolveSessionID/long_8192$|BenchmarkResolveSessionID/long_65536$|BenchmarkResolveSessionID/prefixed_71$|BenchmarkResolveSessionID/padded_short$"
 )
 
 # Contention benchmarks for the profile pass. These are excluded from the
