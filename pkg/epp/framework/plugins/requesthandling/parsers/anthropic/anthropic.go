@@ -166,8 +166,7 @@ func isEventStream(headers map[string]string) bool {
 		if !strings.EqualFold(k, reqcommon.HeaderContentType) {
 			continue
 		}
-		mediaType, _, _ := strings.Cut(v, ";")
-		if strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream) {
+		if reqcommon.IsEventStream(v) {
 			return true
 		}
 	}
