@@ -73,6 +73,50 @@ func TestParseUint32ArrayJSONNumberForms(t *testing.T) {
 	}
 }
 
+// TestApplyHTTPPromptRawFields covers the raw prompt/token_ids the handler
+// now produces: raw null is absent-like (not "both specified"), a string
+// prompt decodes with encoding/json semantics, and token arrays parse raw
+// with the decoded path's error text.
+func TestApplyHTTPPromptRawFields(t *testing.T) {
+	tests := []struct {
+		name      string
+		parsed    map[string]any
+		wantText  string
+		wantIDs   []uint32
+		wantCount int
+		wantErr   string
+	}{
+		{name: "null_token_ids_with_text_prompt", parsed: map[string]any{"token_ids": json.RawMessage(`null`), "prompt": json.RawMessage(`"hi"`)}, wantText: "hi", wantCount: -1},
+		{name: "escaped_text_prompt", parsed: map[string]any{"prompt": json.RawMessage(`"a\u20ac\ud83d\ude00"`)}, wantText: "a\u20ac\U0001f600", wantCount: -1},
+		{name: "lone_surrogate_prompt", parsed: map[string]any{"prompt": json.RawMessage(`"a\ud83d b"`)}, wantText: "a\ufffd b", wantCount: -1},
+		{name: "raw_token_ids", parsed: map[string]any{"token_ids": json.RawMessage(`[1,2.0,3e0]`)}, wantIDs: []uint32{1, 2, 3}, wantCount: 3},
+		{name: "raw_prompt_token_array", parsed: map[string]any{"prompt": json.RawMessage(`[4,5]`)}, wantIDs: []uint32{4, 5}, wantCount: 2},
+		{name: "both_specified", parsed: map[string]any{"token_ids": json.RawMessage(`[1]`), "prompt": json.RawMessage(`"x"`)}, wantErr: "cannot specify both token_ids and prompt"},
+		{name: "both_null", parsed: map[string]any{"token_ids": json.RawMessage(`null`), "prompt": json.RawMessage(`null`)}, wantErr: "token_ids or prompt is required"},
+		{name: "empty_prompt_array", parsed: map[string]any{"prompt": json.RawMessage(`[]`)}, wantErr: "prompt must not be empty"},
+		{name: "numeric_prompt", parsed: map[string]any{"prompt": json.RawMessage(`123`)}, wantErr: "prompt must be a string or token array"},
+		{name: "overflowing_numeric_prompt", parsed: map[string]any{"prompt": json.RawMessage(`1e999`)}, wantErr: "invalid JSON body"},
+		{name: "bad_token_element", parsed: map[string]any{"token_ids": json.RawMessage(`[1,"x"]`)}, wantErr: "token_ids: token id at index 1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var pbReq vllmpb.GenerateRequest
+			count, err := applyHTTPPrompt(&pbReq, tt.parsed)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.wantCount, count)
+			if tt.wantIDs != nil {
+				require.Equal(t, tt.wantIDs, pbReq.GetTokenIds().GetIds())
+			} else {
+				require.Equal(t, tt.wantText, pbReq.GetText())
+			}
+		})
+	}
+}
+
 func TestServeVLLMGRPC_SanitizesOriginalBodyAndLogsFieldNamesOnly(t *testing.T) {
 	attackerKV, err := structpb.NewStruct(map[string]any{"remote_host": "198.51.100.42"})
 	require.NoError(t, err)
