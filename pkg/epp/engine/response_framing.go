@@ -380,8 +380,12 @@ func mergeUsage(dst *fwkrequest.Usage, src fwkrequest.Usage) {
 	if src.PromptTokenDetails != nil && merged.HasCachedTokens &&
 		merged.CachedTokens == src.PromptTokenDetails.CachedTokens &&
 		(src.PromptTokenDetails.CachedTokens != 0 || dst.PromptTokenDetails == nil) {
-		details := *src.PromptTokenDetails
-		dst.PromptTokenDetails = &details
+		if dst.PromptTokenDetails != nil {
+			*dst.PromptTokenDetails = *src.PromptTokenDetails
+		} else {
+			details := *src.PromptTokenDetails
+			dst.PromptTokenDetails = &details
+		}
 	}
 	// A reported total is kept only when it can cover its components: a
 	// total below prompt+completion (or any total when that sum is
