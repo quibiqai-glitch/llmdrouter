@@ -85,6 +85,7 @@ SELECTION=(
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit|BenchmarkProduce/disjoint/pods=96|BenchmarkProduce/hotspot/pods=96"
   "pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkApplyUnchangedRefresh|BenchmarkSetBatchUnchanged/endpoints=32|BenchmarkSendHeartbeat|BenchmarkExpireNoop/peers=8|BenchmarkRefreshAggregate/peers=8"
   "pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn/unchanged_refresh/endpoints=1000|BenchmarkSliceChurn/one_endpoint_flip/endpoints=1000"
+  "pkg/epp/framework/plugins/requesthandling/parsers/anthropic|BenchmarkExtractUsage/usage_only|BenchmarkExtractUsage/short_600B|BenchmarkExtractUsage/content_4KiB|BenchmarkExtractUsage/content_64KiB|BenchmarkExtractUsage/content_1MiB|BenchmarkExtractUsage/content_64KiB_no_usage|BenchmarkExtractUsage/total_4095B|BenchmarkExtractUsage/total_4097B|BenchmarkExtractUsage/total_65535B|BenchmarkExtractUsage/total_65537B|BenchmarkExtractUsage/many_small_blocks|BenchmarkExtractUsage/nested_tool_use|BenchmarkExtractUsage/number_array"
 )
 
 # Contention benchmarks for the profile pass. These are excluded from the
