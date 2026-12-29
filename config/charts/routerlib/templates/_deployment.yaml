@@ -228,10 +228,8 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
               - --config-file
               - "/config/{{ .Values.router.epp.pluginsConfigFile }}"
           {{- $grpcHealthPort := include "llm-d-router.epp.grpcHealthPort" . }}
-          {{- if not (hasKey $eppFlags "grpc-health-port") }}
               - --grpc-health-port
               - "{{ $grpcHealthPort }}"
-          {{- end }}
           {{- if include "llm-d-router.epp.healthCheckingRequired" . }}
               - --health-checking=true
           {{- end }}

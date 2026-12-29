@@ -1846,7 +1846,9 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   expect_reject "${chart}" 'router.epp.flags.grpc-port must be numeric' \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.flags.grpc-port=abc
   expect_reject "${chart}" 'EPP built-in ports must differ' \
-    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-health-port=9002
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-port=9003
+  expect_reject "${chart}" 'router.epp.grpcHealthPort must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.grpcHealthPort=abc
 done
 
 echo "Verifying router.epp.metricsDataSource.filterByQueryParam renders into both built-in configs only when set..."

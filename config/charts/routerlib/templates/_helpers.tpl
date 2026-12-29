@@ -238,12 +238,7 @@ of one coordinator role. Reads router.proxy directly, because llm-d-router.proxy
 {{- end -}}
 
 {{- define "llm-d-router.epp.grpcHealthPort" -}}
-{{- $flags := .Values.router.epp.flags | default dict -}}
-{{- if hasKey $flags "grpc-health-port" -}}
-{{- include "llm-d-router.epp.validatedPort" (dict "value" (index $flags "grpc-health-port") "source" ".Values.router.epp.flags.grpc-health-port" "default" 9003) -}}
-{{- else -}}
 {{- include "llm-d-router.epp.validatedPort" (dict "value" .Values.router.epp.grpcHealthPort "source" ".Values.router.epp.grpcHealthPort" "default" 9003) -}}
-{{- end -}}
 {{- end -}}
 
 {{- define "llm-d-router.validations.epp.ports" -}}
