@@ -248,7 +248,7 @@ func TestParseExactFloatTokenID(t *testing.T) {
 		"1.2345e4]":               12345,
 		"0.00000000000000000000]": 0,
 		"1000000000000000000e-9]": 1000000000,
-		"10e-1 ":                  1,
+		"10e-1,":                  1,
 	} {
 		id, end, ok := parseExactFloatTokenID([]byte(input), 0)
 		if !ok || id != want || end != len(input)-1 {
