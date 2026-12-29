@@ -476,7 +476,11 @@ func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.P
 // data-producer timeout path does, must use ScopeInvocationDetached instead:
 // resetting or reusing the buffer would otherwise overwrite the scope under
 // the abandoned producer, widening or clearing its confinement and merging
-// its violations into the next invocation.
+// its violations into the next invocation. Reset a buffer with Reset, not by
+// assigning a zero ScopeBuffer: assignment zeroes the generation counter, so
+// a copy retained from an earlier call would match the generation again once
+// the reused buffer counts back up to it and would inherit that call's
+// declarations instead of failing closed.
 type ScopeBuffer struct {
 	wrappers  []ScopedEndpoint
 	scoped    []fwksched.Endpoint
@@ -576,6 +580,31 @@ func (b *ScopeBuffer) ScopeInvocationDetached(logger logr.Logger, extensionPoint
 		scopedReq = request.WithAttributeScope(scope, uint64(b.generation))
 	}
 	return scopedReq, b.scopeEndpoints(scope, endpoints), &scope.violations
+}
+
+// Reset drops the buffer's slices and clears its embedded scope so the
+// buffer can be reused after an invocation whose goroutine may have been
+// abandoned. The generation counter keeps increasing rather than returning
+// to zero, so a wrapper or scoped-request copy retained from an earlier
+// call stays fail-closed after reuse. A detached invocation's heap scope is
+// not touched, so an abandoned producer keeps its confinement; dropping the
+// wrapper slice means reuse allocates fresh wrappers instead of overwriting
+// the ones the abandoned producer may still hold.
+func (b *ScopeBuffer) Reset() {
+	b.wrappers = nil
+	b.scoped = nil
+	b.unscoped = nil
+	b.lastScope = nil
+	b.generation++
+	b.scope.generation.Store(uint64(b.generation))
+	b.scope.violations.mu.Lock()
+	b.scope.typedName = fwkplugin.TypedName{}
+	b.scope.extensionPoint = ""
+	b.scope.logger = logr.Discard()
+	b.scope.violations.write = nil
+	b.scope.violations.readReported = false
+	b.scope.spec.Store(nil)
+	b.scope.violations.mu.Unlock()
 }
 
 // Unscope restores the underlying endpoints into the buffer's reusable

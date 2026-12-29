@@ -153,7 +153,7 @@ func dataProducerPluginsWithTimeout(ctx context.Context, logger logr.Logger, ext
 		select {
 		case err := <-errCh:
 			if err != nil {
-				*scopeBuf = datalayer.ScopeBuffer{}
+				scopeBuf.Reset()
 				return err
 			}
 		case <-timeoutCtx.Done():
@@ -164,7 +164,7 @@ func dataProducerPluginsWithTimeout(ctx context.Context, logger logr.Logger, ext
 			if hasBody {
 				request.Body = detachRequestBody(bodySnapshot, tokenizedSnapshot)
 			}
-			*scopeBuf = datalayer.ScopeBuffer{}
+			scopeBuf.Reset()
 			if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
 				return fmt.Errorf("DataProducer execution timed out: %w", timeoutCtx.Err())
 			}

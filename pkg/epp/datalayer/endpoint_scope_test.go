@@ -525,7 +525,7 @@ func TestScopeBuffer_DetachedSurvivesBufferReset(t *testing.T) {
 
 	// Simulate the timeout detach: the buffer is reset while the producer
 	// still holds scopedReq, scoped, and violations.
-	buf = ScopeBuffer{}
+	buf.Reset()
 
 	scoped[0].Put(undeclaredKey, cloneableStr("overwritten"))
 	value, ok := endpoint.Get(undeclaredKey)
@@ -540,6 +540,47 @@ func TestScopeBuffer_DetachedSurvivesBufferReset(t *testing.T) {
 	_, _, nextViolations := buf.ScopeInvocation(
 		logr.Discard(), "DataProducer", plug, req, []fwksched.Endpoint{endpoint})
 	assert.NoError(t, nextViolations.Write(), "a later invocation must not inherit detached violations")
+}
+
+// Reset must not restart the generation counter: a wrapper or scoped-request
+// copy retained from before the reset would otherwise match the generation
+// again once the reused buffer counts back up to it, and would inherit the
+// later plugin's declarations instead of failing closed.
+func TestScopeBuffer_RetainedCopyStaysFailClosedAfterResetAndReuse(t *testing.T) {
+	first := &producerConsumerPlugin{}
+	first.name = "buffer-reset-retained-first"
+	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	second := &producerConsumerPlugin{}
+	second.name = "buffer-reset-retained-second"
+	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
+	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
+
+	endpoint := newEndpoint(t)
+	req := &fwksched.InferenceRequest{RequestID: "req"}
+	req.PutAttribute(undeclaredKey, "secret")
+	var buf ScopeBuffer
+	scopedReq, scoped, _ := buf.ScopeInvocation(
+		logr.Discard(), "Scorer", first, req, []fwksched.Endpoint{endpoint})
+	retainedReq := *scopedReq
+	retainedEndpoint := *scoped[0].(*ScopedEndpoint)
+
+	buf.Reset()
+	_, _, _ = buf.ScopeInvocation(
+		logr.Discard(), "Scorer", second, req, []fwksched.Endpoint{endpoint})
+
+	retainedReq.PutAttribute(undeclaredKey, "overwritten")
+	value, found := req.GetAttribute(undeclaredKey)
+	require.True(t, found)
+	assert.Equal(t, "secret", value,
+		"a retained request copy must stay fail-closed after Reset and reuse")
+
+	retainedEndpoint.Put(undeclaredKey, cloneableStr("overwritten"))
+	endpointValue, ok := endpoint.Get(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, cloneableStr("secret"), endpointValue,
+		"a retained wrapper copy must stay fail-closed after Reset and reuse")
 }
 
 // A plugin goroutine that retains its wrapper copy and Violations past the
