@@ -93,6 +93,12 @@ func TestCACertPool(t *testing.T) {
 func TestNewHTTPDataSource_CACertPath(t *testing.T) {
 	parser := func(r io.Reader) (any, error) { return struct{}{}, nil }
 
+	// wantSkipVerify is the raw InsecureSkipVerify field: with a CA
+	// bundle it is true because verification runs in VerifyConnection
+	// against the bundle current at handshake time (rotation), not
+	// because the peer is unverified. wantVerified is the behavior
+	// that matters and is asserted via VerifyConnection below: only
+	// explicit skip-verify with no CA may lack it.
 	tests := []struct {
 		name           string
 		caCertPath     string
@@ -100,11 +106,12 @@ func TestNewHTTPDataSource_CACertPath(t *testing.T) {
 		wantErr        error
 		wantRootCA     bool
 		wantSkipVerify bool
+		wantVerified   bool
 	}{
 		{name: "skip-verify without CA stays insecure", skipVerify: true, wantSkipVerify: true},
-		{name: "CA overrides skip-verify", caCertPath: writeCACert(t), skipVerify: true, wantRootCA: true},
-		{name: "valid CA sets RootCAs", caCertPath: writeCACert(t), wantRootCA: true},
-		{name: "empty CA uses system pool", caCertPath: "", wantRootCA: false},
+		{name: "CA overrides skip-verify", caCertPath: writeCACert(t), skipVerify: true, wantRootCA: true, wantSkipVerify: true, wantVerified: true},
+		{name: "valid CA sets RootCAs", caCertPath: writeCACert(t), wantRootCA: true, wantSkipVerify: true, wantVerified: true},
+		{name: "empty CA uses system pool", caCertPath: "", wantRootCA: false, wantVerified: true},
 		{name: "bad CA path errors", caCertPath: "/nonexistent/ca.pem", wantErr: ErrReadCACert},
 	}
 
@@ -119,8 +126,21 @@ func TestNewHTTPDataSource_CACertPath(t *testing.T) {
 			cl, ok := ds.client.(*client)
 			require.True(t, ok)
 			tr, ok := cl.Transport.(*http.Transport)
-			require.True(t, ok)
+			if !ok {
+				// A CA bundle (or client leaf) wraps the transport
+				// so pooled connections are evicted on rotation.
+				rt, ok := cl.Transport.(*rotatingTransport)
+				require.True(t, ok)
+				tr = rt.current.Load()
+			}
 			assert.Equal(t, tt.wantSkipVerify, tr.TLSClientConfig.InsecureSkipVerify)
+			if tt.wantVerified {
+				assert.NotNil(t, tr.TLSClientConfig.VerifyConnection,
+					"verified mode must carry the VerifyConnection check")
+			} else {
+				assert.Nil(t, tr.TLSClientConfig.VerifyConnection,
+					"explicit skip-verify must not pretend to verify")
+			}
 			if tt.wantRootCA {
 				assert.NotNil(t, tr.TLSClientConfig.RootCAs)
 			} else {

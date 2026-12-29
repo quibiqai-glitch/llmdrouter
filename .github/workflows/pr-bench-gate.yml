@@ -87,7 +87,7 @@ jobs:
           allow=""
           for raw in $pkgs; do
             pkg=${raw#./}; pkg=${pkg%/}
-            extra="$extra $pkg|Benchmark"
+            extra="$extra $pkg|Benchmark.+"
             allow="${allow:+$allow,}$pkg"
           done
           echo "EXTRA_SELECTION=$extra" >> "$GITHUB_ENV"

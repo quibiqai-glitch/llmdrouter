@@ -66,6 +66,10 @@ type healthDatasourceParams struct {
 	// Both set together.
 	ClientCertPath string `json:"clientCertPath"`
 	ClientKeyPath  string `json:"clientKeyPath"`
+	// ServerName is the name verified on the target certificate instead of the dial address.
+	ServerName string `json:"serverName"`
+	// AllowedURIPrefixes requires a target URI SAN with one of these prefixes.
+	AllowedURIPrefixes []string `json:"allowedURIPrefixes"`
 	// ProxyURL sends probes through this HTTP proxy instead of dialing the
 	// endpoint, for endpoints reachable only through a proxy, such as a sidecar
 	// that adds mTLS.
@@ -126,10 +130,12 @@ func HealthDataSourceFactory(name string, parameters *json.Decoder, _ fwkplugin.
 
 	return http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
-			SkipVerify:     cfg.InsecureSkipVerify,
-			CACertPath:     cfg.CACertPath,
-			ClientCertPath: cfg.ClientCertPath,
-			ClientKeyPath:  cfg.ClientKeyPath,
+			SkipVerify:         cfg.InsecureSkipVerify,
+			CACertPath:         cfg.CACertPath,
+			ClientCertPath:     cfg.ClientCertPath,
+			ClientKeyPath:      cfg.ClientKeyPath,
+			ServerName:         cfg.ServerName,
+			AllowedURIPrefixes: cfg.AllowedURIPrefixes,
 		},
 		HealthDataSourceType, name, parseHealth, opts...)
 }

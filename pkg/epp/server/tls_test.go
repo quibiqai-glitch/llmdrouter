@@ -18,13 +18,19 @@ package server
 
 import (
 	"crypto/tls"
-	"crypto/x509"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestApplyTLSOverrides(t *testing.T) {
+// The runner's TLS overrides now build the listener config through the
+// shared profile (listenerTLSConfig) instead of mutating a config in
+// place; these tests assert the same observable contract the removed
+// applyTLSOverrides had: configured minimum/ciphers land, the TLS 1.2
+// floor clamps anything lower, and h2 ALPN is offered.
+func TestListenerTLSConfigOverrides(t *testing.T) {
 	tests := []struct {
 		name             string
 		minVersion       uint16
@@ -55,7 +61,7 @@ func TestApplyTLSOverrides(t *testing.T) {
 			wantMinVersion: tls.VersionTLS12,
 		},
 		{
-			name:           "below minimum ignored",
+			name:           "below minimum clamped to floor",
 			minVersion:     tls.VersionTLS10,
 			wantMinVersion: tls.VersionTLS12,
 		},
@@ -66,39 +72,36 @@ func TestApplyTLSOverrides(t *testing.T) {
 				TLSMinVersion:   tt.minVersion,
 				TLSCipherSuites: tt.cipherSuites,
 			}
-			cfg := &tls.Config{}
-			runner.applyTLSOverrides(cfg)
+			cfg, err := runner.listenerTLSConfig(tls.Certificate{})
+			require.NoError(t, err)
 			require.Equal(t, tt.wantMinVersion, cfg.MinVersion)
 			require.Equal(t, tt.wantCipherSuites, cfg.CipherSuites)
+			require.Equal(t, []string{"h2"}, cfg.NextProtos)
 		})
 	}
 }
 
-func TestApplyTLSOverridesPreservesExistingConfig(t *testing.T) {
-	runner := &ExtProcServerRunner{
-		TLSMinVersion:   tls.VersionTLS13,
-		TLSCipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
-	}
-	cfg := &tls.Config{
-		NextProtos: []string{"h2"},
-	}
-	runner.applyTLSOverrides(cfg)
-	require.Equal(t, []string{"h2"}, cfg.NextProtos)
-	require.Equal(t, uint16(tls.VersionTLS13), cfg.MinVersion)
-	require.Equal(t, []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}, cfg.CipherSuites)
-}
-
-// A client CA on the runner turns on client certificate verification. Without
-// one the listener keeps accepting any client, which is the default.
-func TestApplyTLSOverridesClientCA(t *testing.T) {
-	cfg := &tls.Config{}
-	(&ExtProcServerRunner{}).applyTLSOverrides(cfg)
+// A client CA file on the runner turns on client certificate
+// verification. Without one the listener keeps accepting any client,
+// which is the default.
+func TestListenerTLSConfigClientCA(t *testing.T) {
+	cfg, err := (&ExtProcServerRunner{}).listenerTLSConfig(tls.Certificate{})
+	require.NoError(t, err)
 	require.Nil(t, cfg.ClientCAs)
 	require.Equal(t, tls.NoClientCert, cfg.ClientAuth)
+	require.Nil(t, cfg.VerifyConnection)
 
-	pool := x509.NewCertPool()
-	cfg = &tls.Config{}
-	(&ExtProcServerRunner{ClientCAs: pool}).applyTLSOverrides(cfg)
-	require.Same(t, pool, cfg.ClientCAs)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caPath, newTestClientCA(t).caPEM, 0o600))
+	cfg, err = (&ExtProcServerRunner{ClientCAFile: caPath}).listenerTLSConfig(tls.Certificate{})
+	require.NoError(t, err)
 	require.Equal(t, tls.RequireAndVerifyClientCert, cfg.ClientAuth)
+	require.NotNil(t, cfg.VerifyConnection,
+		"client chain must be re-verified against the current bundle per handshake")
+	// Acceptable-CA hints are resolved per handshake so CA rotation
+	// lands without a restart.
+	require.NotNil(t, cfg.GetConfigForClient)
+	perHandshake, err := cfg.GetConfigForClient(&tls.ClientHelloInfo{})
+	require.NoError(t, err)
+	require.NotNil(t, perHandshake.ClientCAs)
 }
