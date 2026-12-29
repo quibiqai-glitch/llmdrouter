@@ -18,6 +18,7 @@ package datalayer
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"sync"
 	"testing"
@@ -847,4 +848,43 @@ func TestScopeBuffer_RetainedCopyCannotWriteDuringInitScope(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, cloneableStr("secret"), value,
 		"a retained copy must not write under the next plugin's declarations during setup")
+}
+
+// Declared sets up to smallScopeKeys are checked by scanning the slice
+// copy; larger sets keep the map. Both paths must agree with the
+// declarations, and an empty declaration is an empty non-nil slice,
+// not the large-set nil.
+func TestScopeSpec_SmallSetsScanAndLargeSetsUseMap(t *testing.T) {
+	for _, count := range []int{0, 1, smallScopeKeys, smallScopeKeys + 1} {
+		plug := &producerPlugin{}
+		plug.produces = map[fwkplugin.DataKey]any{}
+		keys := make([]fwkplugin.DataKey, 0, count)
+		for i := 0; i < count; i++ {
+			key := fwkplugin.NewDataKey(fmt.Sprintf("key-%d", i), "testPlugin")
+			keys = append(keys, key)
+			plug.produces[key] = nil
+		}
+		spec := buildScopeSpec(plug)
+		if count <= smallScopeKeys {
+			require.NotNil(t, spec.allowedPutKeys, "count %d", count)
+			assert.Len(t, spec.allowedPutKeys, count)
+			assert.Len(t, spec.allowedGetKeys, count)
+		} else {
+			assert.Nil(t, spec.allowedPutKeys, "count %d", count)
+			assert.Nil(t, spec.allowedGetKeys, "count %d", count)
+		}
+		scope := &invocationScope{}
+		scope.spec.Store(spec)
+		for _, key := range keys {
+			allowed, active := scope.checkPut(key, 0)
+			assert.True(t, active)
+			assert.True(t, allowed, "count %d key %v", count, key)
+			allowed, _ = scope.checkGet(key, 0)
+			assert.True(t, allowed, "count %d key %v", count, key)
+		}
+		allowed, _ := scope.checkPut(undeclaredKey, 0)
+		assert.False(t, allowed, "count %d", count)
+		allowed, _ = scope.checkGet(undeclaredKey, 0)
+		assert.False(t, allowed, "count %d", count)
+	}
 }
