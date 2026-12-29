@@ -252,3 +252,73 @@ func TestAllocBudgets(t *testing.T) {
 		}))
 	})
 }
+
+// bandShapedValue mirrors the small all-integer snapshot values some
+// contributors publish (two uint64 counters), so the unchanged and
+// changed rows below price a small value next to the larger in-flight
+// load fixture above.
+type bandShapedValue struct {
+	Queued uint64
+	Bytes  uint64
+}
+
+func (v *bandShapedValue) Clone() fwkdl.Cloneable {
+	cp := *v
+	return &cp
+}
+
+func benchmarkSetBatchBandShaped(b *testing.B, changing int) {
+	b.Helper()
+	s := newP2PSyncer(context.Background(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	ids := make([]string, 32)
+	values := make(map[string]uint64, len(ids))
+	for i := range ids {
+		ids[i] = fmt.Sprintf("vortex/backend-rank-%d", i)
+		values[ids[i]] = 5
+	}
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey: testStateKey,
+		Read: func(endpointID string) fwkdl.Cloneable {
+			return &bandShapedValue{Queued: values[endpointID], Bytes: 100}
+		},
+		Aggregate: func(vals []any) any {
+			total := &bandShapedValue{}
+			for _, v := range vals {
+				if band, ok := v.(*bandShapedValue); ok {
+					total.Queued += band.Queued
+					total.Bytes += band.Bytes
+				}
+			}
+			return total
+		},
+	}
+	require.Empty(b, s.SetBatch(context.Background(), spec, ids, time.Second))
+	b.Run(fmt.Sprintf("endpoints=32/changing=%d", changing), func(b *testing.B) {
+		b.ReportAllocs()
+		queued := uint64(5)
+		for b.Loop() {
+			if changing > 0 {
+				b.StopTimer()
+				queued = 11 - queued
+				for _, id := range ids[:changing] {
+					values[id] = queued
+				}
+				b.StartTimer()
+			}
+			allocBenchSink = s.SetBatch(context.Background(), spec, ids, time.Second)
+		}
+	})
+}
+
+// BenchmarkSetBatchUnchangedBandShaped republishes unchanged small
+// integer values: nothing is encoded or sent.
+func BenchmarkSetBatchUnchangedBandShaped(b *testing.B) {
+	benchmarkSetBatchBandShaped(b, 0)
+}
+
+// BenchmarkSetBatchChangedBandShaped changes every small integer value
+// on every cycle, pricing the unchanged check and clone retention on
+// the encode-and-send path for a small value.
+func BenchmarkSetBatchChangedBandShaped(b *testing.B) {
+	benchmarkSetBatchBandShaped(b, 32)
+}

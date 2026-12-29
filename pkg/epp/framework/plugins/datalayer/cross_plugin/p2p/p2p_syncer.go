@@ -737,7 +737,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			// so a +0 to -0 change encodes to the same bytes, and a
 			// stale clone would fail the sign check above and force a
 			// re-encode on every republication.
-			s.refreshSentClone(spec.StateKey, endpointID, prev, value.Clone())
+			s.refreshSentClone(spec.StateKey, endpointID, prev, retainedClone(value))
 			continue
 		}
 		if prototype == nil {
@@ -752,7 +752,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		// encoded: cloning after the rest of the batch would retain
 		// any mutation made in between as if it had been sent. The
 		// clone is discarded below if framing the value fails.
-		clones[endpointID] = value.Clone()
+		clones[endpointID] = retainedClone(value)
 	}
 
 	if len(unheld) > 0 {
