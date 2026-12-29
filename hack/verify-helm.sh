@@ -4003,7 +4003,7 @@ np_label_case() {
   out=$("${HELM}" template "${release}" "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace np-ns \
     --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active "$@") || { echo "np ${name}: render failed"; exit 1; }
   scoped_from=$("${YQ}" ea -N '[select(.kind == "NetworkPolicy") | .spec.ingress[] | select(.from[0].podSelector.matchLabels | has("llm-d-router-proxy")) | .from[0].podSelector.matchLabels."llm-d-router-proxy"] | unique | sort | join(",")' <<<"${out}")
-  proxy_pod=$("${YQ}" ea -N '[select(.kind == "Deployment") | .spec.template.metadata.labels."llm-d-router-proxy" // empty] | unique | sort | join(",")' <<<"${out}")
+  proxy_pod=$("${YQ}" ea -N '[select(.kind == "Deployment" and (.spec.template.metadata.labels | has("llm-d-router-proxy"))) | .spec.template.metadata.labels."llm-d-router-proxy"] | unique | sort | join(",")' <<<"${out}")
   [ -n "${scoped_from}" ] && [ "${scoped_from}" = "${proxy_pod}" ] || {
     echo "np ${name}: scoped-from '${scoped_from}' != proxy pod label '${proxy_pod}'"; exit 1; }
   echo "np ${name} ok (${scoped_from})"
