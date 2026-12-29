@@ -767,6 +767,9 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		parsed.StreamedEvents++
+		if !hasNonNullFinishReason(data) {
+			continue
+		}
 		var event sgLangResponse
 		if err := json.Unmarshal(data, &event); err != nil {
 			continue
@@ -785,6 +788,32 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 		}
 	}
 	return parsed
+}
+
+// finishReasonKey is the meta_info field that is null on every intermediate
+// streamed event and an object on the terminal one.
+var finishReasonKey = []byte(`"finish_reason"`)
+
+// hasNonNullFinishReason reports whether data may carry a terminal
+// finish_reason, so intermediate events skip the JSON decode entirely. It is
+// a necessary-condition gate only: a needle inside generated text also
+// matches, and the decode that follows decides. An escaped key spelling
+// would be missed, but the worker's serializer writes the key verbatim.
+func hasNonNullFinishReason(data []byte) bool {
+	for {
+		idx := bytes.Index(data, finishReasonKey)
+		if idx < 0 {
+			return false
+		}
+		rest := bytes.TrimLeft(data[idx+len(finishReasonKey):], " \t")
+		if len(rest) > 0 && rest[0] == ':' {
+			rest = bytes.TrimLeft(rest[1:], " \t")
+			if len(rest) > 0 && rest[0] != 'n' {
+				return true
+			}
+		}
+		data = data[idx+len(finishReasonKey):]
+	}
 }
 
 func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
