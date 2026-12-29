@@ -96,6 +96,7 @@ jobs:
 
       - name: Interleaved base/PR benchmarks
         env:
+          EXTRA_SELECTION: 'pkg/coordinator/steps/asyncbroker|BenchmarkCheckFetchParams'
           ROUNDS: ${{ inputs.rounds || '11' }}
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
           TRACE: ${{ inputs.trace && '1' || '0' }}

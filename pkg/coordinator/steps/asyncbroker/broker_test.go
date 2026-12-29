@@ -1253,3 +1253,36 @@ func TestAsyncBrokerConfigHugeSecondsDoNotOverflow(t *testing.T) {
 	assert.Equal(t, time.Duration(0), (&asyncBrokerConfig{}).waitCap())
 	assert.Equal(t, 30*time.Second, (&asyncBrokerConfig{WaitCapSeconds: 30}).waitCap())
 }
+
+type benchDiscardWriter struct{ header http.Header }
+
+func (w *benchDiscardWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+func (w *benchDiscardWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *benchDiscardWriter) WriteHeader(int)             {}
+
+var checkFetchParamsSink bool
+
+func BenchmarkCheckFetchParams(b *testing.B) {
+	step := &Step{cfg: &asyncBrokerConfig{TenantHeader: defaultTenantHeader}}
+	tenants := map[string]string{
+		"valid_short": "team-a",
+		"valid_128":   strings.Repeat("a", 128),
+		"colon":       "a:b",
+		"too_long":    strings.Repeat("a", 129),
+		"huge":        strings.Repeat("a", 8192),
+	}
+	for name, tenant := range tenants {
+		b.Run(name, func(b *testing.B) {
+			w := &benchDiscardWriter{}
+			b.ReportAllocs()
+			for b.Loop() {
+				checkFetchParamsSink = step.checkFetchParams(w, tenant, "req-1")
+			}
+		})
+	}
+}
