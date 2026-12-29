@@ -127,7 +127,7 @@ func BenchmarkFalsifyScopeAllowed(b *testing.B) {
 		keys := make([]fwkplugin.DataKey, n)
 		m := make(map[fwkplugin.DataKey]struct{}, n)
 		for i := range n {
-			keys[i] = fwkplugin.NewDataKey(fmt.Sprintf("key-%d", i), "plugin-type")
+			keys[i] = fwkplugin.NewDataKey(fmt.Sprintf("key-%02d", i), "plugin-type")
 			m[keys[i]] = struct{}{}
 		}
 		hit := keys[n-1] // worst case for slice scan
@@ -153,21 +153,25 @@ func BenchmarkFalsifyScopeAllowed(b *testing.B) {
 			}
 			falsifySink = ok
 		})
+		miss := fwkplugin.NewDataKey("key-99", "plugin-type")
+		b.Run(fmt.Sprintf("keys=%d/slice_miss", n), func(b *testing.B) {
+			b.ReportAllocs()
+			ok := false
+			for range b.N {
+				ok = false
+				for _, k := range keys {
+					if k == miss {
+						ok = true
+						break
+					}
+				}
+			}
+			falsifySink = ok
+		})
 	}
 }
 
 func BenchmarkFalsifyIdleDue(b *testing.B) {
-	b.Run("interval_period20", func(b *testing.B) {
-		d := &intervalDispatcher{period: 20, remaining: 20}
-		b.ReportAllocs()
-		fires := 0
-		for range b.N {
-			if d.due() {
-				fires++
-			}
-		}
-		falsifySink = fires
-	})
 	now := time.Now()
 	b.Run("aligned_noshare_idle", func(b *testing.B) {
 		d := &alignedDispatcher{next: now.Add(time.Hour)}
