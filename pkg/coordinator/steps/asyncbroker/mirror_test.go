@@ -1713,3 +1713,173 @@ func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
 		"model_name": "test-model", "mode": "enqueue", "status": "enqueue_error",
 	}), 1e-9)
 }
+
+func newMirrorByteBudgetStep(t *testing.T, submitCh chan mirrorSubmitJob, targets int) (*Step, *redis.Client) {
+	t.Helper()
+	primaryMR := miniredis.RunT(t)
+	primaryRDB := redis.NewClient(&redis.Options{Addr: primaryMR.Addr()})
+	t.Cleanup(func() { _ = primaryRDB.Close() })
+	cfg, err := parseAsyncBrokerConfig(map[string]any{
+		"redis_url":     "redis://" + primaryMR.Addr(),
+		"wakeup_mode":   "poll",
+		"default_queue": "primary-default",
+	})
+	require.NoError(t, err)
+	prod, err := producer.NewRedisSortedSetProducer(producer.RedisSortedSetConfig{
+		RequestQueueName: cfg.DefaultQueue,
+		ResultQueueName:  resultKeyPrefix + "unrouted",
+	}, producer.WithRedisClient(primaryRDB))
+	require.NoError(t, err)
+	logger := logr.Discard()
+	mirrorTargets := make([]*mirrorTarget, targets)
+	for i := range mirrorTargets {
+		mirrorTargets[i] = &mirrorTarget{cfg: asyncMirroringConfig{}}
+	}
+	step := &Step{
+		cfg:   cfg,
+		rdb:   primaryRDB,
+		sub:   prod,
+		quota: &asyncQuotaClassifier{rdb: primaryRDB, cfg: cfg.Quota, logger: logger},
+		mirrors: &mirrorManager{
+			targets:    mirrorTargets,
+			primaryRDB: primaryRDB,
+			submitCh:   submitCh,
+			logger:     logger,
+		},
+		logger: logger,
+	}
+	return step, primaryRDB
+}
+
+func TestMirrorSubmitByteBudget(t *testing.T) {
+	tests := []struct {
+		name     string
+		initial  int64
+		reserve  int64
+		wantOK   bool
+		wantUsed int64
+	}{
+		{name: "exact_fit", initial: mirrorSubmitQueueBytes - 1, reserve: 1, wantOK: true, wantUsed: mirrorSubmitQueueBytes},
+		{name: "one_over_rolls_back", initial: mirrorSubmitQueueBytes, reserve: 1, wantOK: false, wantUsed: mirrorSubmitQueueBytes},
+		{name: "oversize_into_empty", initial: 0, reserve: mirrorSubmitQueueBytes + 1, wantOK: true, wantUsed: mirrorSubmitQueueBytes + 1},
+		{name: "body_cap_into_empty", initial: 0, reserve: 64 << 20, wantOK: true, wantUsed: 64 << 20},
+		{name: "oversize_into_non_empty", initial: 1, reserve: mirrorSubmitQueueBytes + 1, wantOK: false, wantUsed: 1},
+		{name: "second_oversize_while_held", initial: mirrorSubmitQueueBytes + 1, reserve: mirrorSubmitQueueBytes + 1, wantOK: false, wantUsed: mirrorSubmitQueueBytes + 1},
+		{name: "zero_into_empty", initial: 0, reserve: 0, wantOK: true, wantUsed: 0},
+		{name: "zero_at_budget", initial: mirrorSubmitQueueBytes, reserve: 0, wantOK: true, wantUsed: mirrorSubmitQueueBytes},
+		{name: "zero_while_oversize_held", initial: mirrorSubmitQueueBytes + 1, reserve: 0, wantOK: false, wantUsed: mirrorSubmitQueueBytes + 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mirrorManager{}
+			m.submitQueuedBytes.Store(tc.initial)
+			assert.Equal(t, tc.wantOK, m.tryReserveSubmitBytes(tc.reserve))
+			assert.Equal(t, tc.wantUsed, m.submitQueuedBytes.Load())
+		})
+	}
+}
+
+func TestMirrorSubmitByteBudgetConcurrentAdmission(t *testing.T) {
+	m := &mirrorManager{}
+	var admitted atomic.Int64
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if m.tryReserveSubmitBytes(1 << 20) {
+				admitted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, int64(32), admitted.Load())
+	assert.Equal(t, int64(mirrorSubmitQueueBytes), m.submitQueuedBytes.Load())
+}
+
+func TestMirroringEnqueueByteFullSkipsPrimaryPendingWrite(t *testing.T) {
+	coordmetrics.Reset()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	step, primaryRDB := newMirrorByteBudgetStep(t, make(chan mirrorSubmitJob, mirrorSubmitQueueSize), 1)
+	step.mirrors.submitQueuedBytes.Store(mirrorSubmitQueueBytes)
+
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"byte-full"}`, map[string]string{
+		defaultModeHeader:   "enqueue",
+		defaultTenantHeader: "team-a",
+	})
+	reqCtx.RequestID = "req-byte-full"
+	err := step.Execute(t.Context(), reqCtx)
+	require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
+	assert.Equal(t, http.StatusAccepted, rec.Code)
+
+	entryKey := envelopeID("team-a", "req-byte-full")
+	_, err = primaryRDB.ZScore(t.Context(), mirrorPrimaryPendingKey, entryKey).Result()
+	assert.ErrorIs(t, err, redis.Nil, "byte-full queue must drop before writing mirror:primary:pending")
+	for _, key := range []string{mirrorMetaKey(entryKey), mirrorPrimaryReqKey(entryKey)} {
+		exists, err := primaryRDB.Exists(t.Context(), key).Result()
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), exists, "byte-full queue must drop before writing %s", key)
+	}
+	assert.Equal(t, int64(mirrorSubmitQueueBytes), step.mirrors.submitQueuedBytes.Load())
+	assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_requests_total", map[string]string{
+		"model_name": "test-model", "mode": "enqueue", "status": "enqueue_error",
+	}), 1e-9)
+}
+
+func TestMirroringByteBudgetChargedOncePerJob(t *testing.T) {
+	step, _ := newMirrorByteBudgetStep(t, make(chan mirrorSubmitJob, 1), 2)
+	body := `{"model":"test-model","prompt":"charge-once"}`
+	reqCtx, _ := asyncReqCtx(t, body, nil)
+
+	returned, mirrored := step.mirrorRequest(t.Context(), reqCtx, asyncModePassthrough, "team-a", 0, nil)
+	require.True(t, mirrored)
+	assert.Equal(t, body, returned)
+	assert.Equal(t, int64(len(body)), step.mirrors.submitQueuedBytes.Load())
+	job := <-step.mirrors.submitCh
+	assert.Len(t, job.payload, len(body))
+	assert.Len(t, job.targets, 2)
+}
+
+func TestMirroringByteBudgetCountFullRollsBack(t *testing.T) {
+	// Enqueue precheck drop.
+	enqueueCh := make(chan mirrorSubmitJob, 1)
+	enqueueCh <- mirrorSubmitJob{reqID: "already-full"}
+	step, _ := newMirrorByteBudgetStep(t, enqueueCh, 1)
+	reqCtx, _ := asyncReqCtx(t, `{"model":"test-model","prompt":"count-full"}`, nil)
+	_, mirrored := step.mirrorRequest(t.Context(), reqCtx, asyncModeEnqueue, "team-a", time.Minute, []byte(`{"model":"test-model"}`))
+	assert.False(t, mirrored)
+	assert.Equal(t, int64(0), step.mirrors.submitQueuedBytes.Load())
+
+	// Passthrough select-default drop (no precheck on this path).
+	passCh := make(chan mirrorSubmitJob, 1)
+	passCh <- mirrorSubmitJob{reqID: "already-full"}
+	step, _ = newMirrorByteBudgetStep(t, passCh, 1)
+	reqCtx, _ = asyncReqCtx(t, `{"model":"test-model","prompt":"count-full"}`, nil)
+	_, mirrored = step.mirrorRequest(t.Context(), reqCtx, asyncModePassthrough, "team-a", 0, nil)
+	assert.False(t, mirrored)
+	assert.Equal(t, int64(0), step.mirrors.submitQueuedBytes.Load())
+}
+
+func TestMirroringByteBudgetCancelledEnqueueRollsBack(t *testing.T) {
+	step, _ := newMirrorByteBudgetStep(t, make(chan mirrorSubmitJob, 1), 1)
+	reqCtx, _ := asyncReqCtx(t, `{"model":"test-model","prompt":"cancelled"}`, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, mirrored := step.mirrorRequest(ctx, reqCtx, asyncModeEnqueue, "team-a", time.Minute, []byte(`{"model":"test-model"}`))
+	assert.False(t, mirrored)
+	assert.Equal(t, int64(0), step.mirrors.submitQueuedBytes.Load())
+}
+
+func TestMirroringSubmitByteBudgetReleasedAfterExecute(t *testing.T) {
+	m := &mirrorManager{logger: logr.Discard()}
+	payload := make(json.RawMessage, 1<<20)
+	m.submitQueuedBytes.Store(int64(len(payload)))
+	submitCh := make(chan mirrorSubmitJob, 1)
+	submitCh <- mirrorSubmitJob{payload: payload, metaWritten: true}
+	assert.Equal(t, int64(len(payload)), m.submitQueuedBytes.Load(), "charge is held while queued")
+
+	m.executeSubmitJob(t.Context(), <-submitCh)
+	assert.Equal(t, int64(0), m.submitQueuedBytes.Load())
+}
