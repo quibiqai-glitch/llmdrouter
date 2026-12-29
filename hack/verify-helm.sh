@@ -3986,11 +3986,10 @@ expect_reject llm-d-router-gateway "networkPolicy.extraIngress must be a list of
   --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active "${np_p2p[@]}" --set "${np_key}.extraIngress=oops"
 # Per-role EPPs scope ext_proc/health to the release-level proxy; only metrics
 # is any-source. Three enabled roles render three policies.
-np_per_role=(${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth
-  --set router.coordinator.eppTopology=perRole --set router.coordinator.roles.encode.enabled=true)
-np_case standalone-per-role-p2p standalone "3|9090,9090,9090|9002,9002,9002,9003,9003,9003|true|Ingress|np-ns|TCP" \
+read -r -a np_per_role <<<"${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.coordinator.roles.encode.enabled=true"
+np_case standalone-per-role-p2p standalone "3|9090,9090,9090|9002,9002,9002,9003,9003,9003|true|Ingress,Ingress,Ingress|np-ns,np-ns,np-ns|TCP" \
   "${np_per_role[@]}" "${np_p2p[@]}"
-np_case standalone-per-role-app-ports-true standalone "3|9002,9002,9002,9003,9003,9003,9090,9090,9090||true|Ingress|np-ns|TCP" \
+np_case standalone-per-role-app-ports-true standalone "3|9002,9002,9002,9003,9003,9003,9090,9090,9090||true|Ingress,Ingress,Ingress|np-ns,np-ns,np-ns|TCP" \
   "${np_per_role[@]}" "${np_p2p[@]}" --set "${np_key}.appPortsFromAnySource=true"
 np_case standalone-service-p2p standalone "1|9090|9002,9003|true|Ingress|np-ns|TCP" \
   "${np_p2p[@]}" --set router.proxy.mode=service
