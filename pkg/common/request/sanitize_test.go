@@ -564,6 +564,7 @@ func BenchmarkFindStripSanitize(b *testing.B) {
 		{"find_dirty_raw", FieldSamplingParams, `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, false},
 		{"strip_dirty_raw", FieldSamplingParams, `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, true},
 		{"strip_dirty_top_level_raw", FieldVLLMXArgs, `{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":"v"}`, true},
+		{"strip_clean_needle_raw", FieldSamplingParams, `{"extra_args":{"note":"kv_transfer_params"},"vllm_xargs":{"k":"v"}}`, true},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
