@@ -198,6 +198,7 @@ jobs:
         with:
           filters: |
             gate:
+              - 'pkg/coordinator/steps/asyncbroker/**'
               - 'pkg/kvcache/kvblock/**'
               - 'pkg/epp/flowcontrol/queue/**'
               - 'pkg/common/request/**'
@@ -222,7 +223,8 @@ jobs:
       - name: Race and shuffle gate packages
         if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
         run: >-
-          go test -race -shuffle=on -count=2 -timeout=5m
+          go test -race -shuffle=on -count=2 -timeout=9m
+          ./pkg/coordinator/steps/asyncbroker/...
           ./pkg/kvcache/kvblock/...
           ./pkg/epp/flowcontrol/queue/...
           ./pkg/common/request/...
@@ -232,7 +234,8 @@ jobs:
       - name: Race benchmark bodies (1x smoke)
         if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.gate == 'true'
         run: >-
-          go test -race -run '^$' -bench . -benchtime=1x -timeout=5m
+          go test -race -run '^$' -bench . -benchtime=1x -timeout=9m
+          ./pkg/coordinator/steps/asyncbroker/...
           ./pkg/kvcache/kvblock/...
           ./pkg/epp/flowcontrol/queue/...
           ./pkg/common/request/...
