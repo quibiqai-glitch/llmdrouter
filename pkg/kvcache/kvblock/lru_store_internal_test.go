@@ -239,3 +239,70 @@ func TestLRUStoreConcurrentReadersAndWriter(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, 64, s.Len())
 }
+
+func TestSnapshotChunkResumesAfterCursorDrop(t *testing.T) {
+	s := fullStore(t, 8)
+	var cursor snapshotCursor
+	buf := make([]keyCache, 0, 3)
+	var got []BlockHash
+	chunk := s.snapshotChunk(&cursor, buf[:0])
+	for _, kc := range chunk {
+		got = append(got, kc.key)
+	}
+	// Drop the cursor node (key 4) and an already-visited key between
+	// chunks; the scan must resume after key 3 without revisiting it.
+	s.Remove(4)
+	s.Remove(1)
+	for {
+		chunk = s.snapshotChunk(&cursor, buf[:0])
+		if len(chunk) == 0 {
+			break
+		}
+		for _, kc := range chunk {
+			got = append(got, kc.key)
+		}
+	}
+	assert.Equal(t, []BlockHash{1, 2, 3, 5, 6, 7, 8}, got)
+	// A completed cursor stays complete.
+	assert.Empty(t, s.snapshotChunk(&cursor, buf[:0]))
+}
+
+// Keys inserted after the first chunk, including a visited key dropped and
+// reinserted, take sequences at or past the captured limit and are not
+// visited, so the scan is bounded by the index at scan start. A scan of an
+// empty store stays complete when a key is inserted afterwards.
+func TestSnapshotChunkIgnoresInsertsAfterStart(t *testing.T) {
+	s, err := newLRUStore(16, nil)
+	require.NoError(t, err)
+	for i := range 8 {
+		s.Add(BlockHash(i+1), &PodCache{}, s.Batch())
+	}
+	var cursor snapshotCursor
+	buf := make([]keyCache, 0, 3)
+	var got []BlockHash
+	chunk := s.snapshotChunk(&cursor, buf[:0])
+	for _, kc := range chunk {
+		got = append(got, kc.key)
+	}
+	s.Add(9, &PodCache{}, s.Batch())
+	s.Add(10, &PodCache{}, s.Batch())
+	s.Remove(1)
+	s.Add(1, &PodCache{}, s.Batch())
+	for {
+		chunk = s.snapshotChunk(&cursor, buf[:0])
+		if len(chunk) == 0 {
+			break
+		}
+		for _, kc := range chunk {
+			got = append(got, kc.key)
+		}
+	}
+	assert.Equal(t, []BlockHash{1, 2, 3, 4, 5, 6, 7, 8}, got)
+
+	empty, err := newLRUStore(4, nil)
+	require.NoError(t, err)
+	var emptyCursor snapshotCursor
+	assert.Empty(t, empty.snapshotChunk(&emptyCursor, buf[:0]))
+	empty.Add(1, &PodCache{}, empty.Batch())
+	assert.Empty(t, empty.snapshotChunk(&emptyCursor, buf[:0]))
+}
