@@ -22,7 +22,7 @@ jobs:
       - run: pip install --quiet pyyaml && helm version
       - name: Helm lint 3 charts at head
         run: |
-          for c in linked gateway standalone; do helm lint head/config/charts/llm-d-router-$c; done
+          for c in linked gateway standalone; do helm dependency update head/config/charts/llm-d-router-$c >/dev/null; helm lint head/config/charts/llm-d-router-$c --set router.modelServers.matchLabels.app=x; done
       - name: Render matrix (3 charts x p2p on/off x networkPolicy on/off) + diff vs main
         run: |
           python3 - <<'PY'
