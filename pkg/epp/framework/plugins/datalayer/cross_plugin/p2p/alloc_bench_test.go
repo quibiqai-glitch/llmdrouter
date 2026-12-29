@@ -144,6 +144,48 @@ func BenchmarkRefreshAggregate(b *testing.B) {
 	})
 }
 
+// BenchmarkApplySnapshotReconnect applies one peer snapshot in which every
+// endpoint value changed, with seven other peers already holding values for
+// the same endpoints. This is the apply shape after a peer restarts with a
+// new replica ID or a partition outlasts the state TTL: the unchanged-value
+// check cannot fire, so every endpoint is decoded, stored, and its aggregate
+// refreshed. Alternating two payloads keeps every iteration on that path
+// without growing the peer or endpoint sets.
+func BenchmarkApplySnapshotReconnect(b *testing.B) {
+	for _, endpoints := range []int{32, 512} {
+		b.Run(fmt.Sprintf("endpoints=%d/peers=8", endpoints), func(b *testing.B) {
+			f := newAllocBenchFixture(b, endpoints)
+			values := make(map[string][]byte, len(f.ids))
+			for _, id := range f.ids {
+				values[id] = f.raw
+			}
+			for p := range 7 {
+				f.syncer.apply(testStateKey, envelope{
+					Replica: fmt.Sprintf("peer-%d", p),
+					Values:  values,
+				}, f.now)
+			}
+			rawAlt, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 6})
+			require.NoError(b, err)
+			alt := make(map[string][]byte, len(f.ids))
+			for _, id := range f.ids {
+				alt[id] = rawAlt
+			}
+			envs := [2]envelope{
+				{Replica: "peer-7", Values: values},
+				{Replica: "peer-7", Values: alt},
+			}
+			f.syncer.apply(testStateKey, envs[0], f.now)
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				i++
+				f.syncer.apply(testStateKey, envs[i%2], f.now)
+			}
+		})
+	}
+}
+
 // Allocation budgets: ceilings are the measured steady-state allocs/op plus
 // small headroom for toolchain variation. Measured values: apply unchanged
 // refresh 0, SetBatch unchanged 611 for 32 endpoints (read and encode run
