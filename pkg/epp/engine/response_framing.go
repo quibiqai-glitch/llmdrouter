@@ -323,19 +323,61 @@ func finishPartialGRPCFrame(
 	return kept, offset
 }
 
+// checkedTokenSum adds two token counts, reporting false (and zero) when
+// either is negative or the sum would overflow int: with both operands
+// non-negative an overflowing sum wraps negative. Callers record the zero
+// rather than a wrapped value.
+func checkedTokenSum(a, b int) (int, bool) {
+	sum := a + b
+	if a < 0 || b < 0 || sum < 0 {
+		return 0, false
+	}
+	return sum, true
+}
+
 // mergeUsage folds a parsed usage block into the usage accumulated for the request.
 // A zero is read as unreported and leaves the accumulated value alone.
+// sanitizeUsage drops negative counts already accumulated from an earlier
+// malformed block: a negative count is malformed, not a measurement, and
+// is never recorded.
+func sanitizeUsage(dst *fwkrequest.Usage) {
+	if dst.PromptTokens < 0 {
+		dst.PromptTokens = 0
+	}
+	if dst.CompletionTokens < 0 {
+		dst.CompletionTokens = 0
+	}
+	if dst.PromptTokenDetails != nil && dst.PromptTokenDetails.CachedTokens < 0 {
+		dst.PromptTokenDetails = nil
+	}
+}
+
 func mergeUsage(dst *fwkrequest.Usage, src fwkrequest.Usage) {
+	sanitizeUsage(dst)
+	sanitizeUsage(&src)
 	merged := usageTokens(*dst)
 	usage.MergeTokens(&merged, usageTokens(src))
 	dst.PromptTokens = merged.PromptTokens
 	dst.CompletionTokens = merged.CompletionTokens
-	dst.TotalTokens = merged.TotalTokens
 	// MergeTokens takes src's cache count unless it is a zero and dst already
-	// has one, so a merged count equal to src's can use src's details.
+	// has one, so a merged count equal to src's can use src's details. Copy
+	// them so later source mutation cannot rewrite the recorded usage.
+	// Cached tokens are not clamped to the prompt: on disjoint-bucket
+	// routes the prompt count excludes cache reads.
 	if src.PromptTokenDetails != nil && merged.CachedTokens == src.PromptTokenDetails.CachedTokens {
-		dst.PromptTokenDetails = src.PromptTokenDetails
+		details := *src.PromptTokenDetails
+		dst.PromptTokenDetails = &details
 	}
+	// A reported total is kept only when it can cover its components: a
+	// total below prompt+completion (or any total when that sum is
+	// unrepresentable) is malformed, so the derived total below is used.
+	if src.PromptTokens > 0 && src.CompletionTokens > 0 && src.TotalTokens > 0 {
+		if sum, ok := checkedTokenSum(dst.PromptTokens, dst.CompletionTokens); ok && src.TotalTokens >= sum {
+			dst.TotalTokens = src.TotalTokens
+			return
+		}
+	}
+	dst.TotalTokens, _ = checkedTokenSum(dst.PromptTokens, dst.CompletionTokens)
 }
 
 // usageTokens returns the counts of u.
@@ -355,31 +397,64 @@ func usageTokens(u fwkrequest.Usage) usage.Tokens {
 // mergeDisjointInput folds the input buckets of one chunk into acc and derives the
 // prompt and total from them.
 func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, src fwkrh.DisjointInputTokens) {
+	sanitizeUsage(dst)
 	merged := usage.MessagesInput(*acc)
 	merged.Merge(usage.MessagesInput(src))
 	*acc = fwkrh.DisjointInputTokens(merged)
-	if prompt := merged.PromptTokens(); prompt > 0 {
+	prompt, ok := checkedTokenSum(acc.Uncached, acc.CacheRead)
+	if ok {
+		prompt, ok = checkedTokenSum(prompt, acc.CacheCreation)
+	}
+	if !ok {
+		// The prompt count is unrepresentable, so no total can be derived
+		// from it; the previously recorded prompt is left as measured.
+		dst.TotalTokens = 0
+		return
+	}
+	if prompt > 0 {
 		dst.PromptTokens = prompt
 	}
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	dst.TotalTokens, _ = checkedTokenSum(dst.PromptTokens, dst.CompletionTokens)
 }
 
 // mergeSampleCompletionTokens records the completion tokens of the samples that
 // finished in one chunk and sets the completion and total tokens from the sum over
 // every sample seen so far plus unindexed salvaged counts.
 func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src map[int]int, unindexed int) {
+	sanitizeUsage(dst)
 	if *acc == nil {
 		*acc = make(map[int]int, len(src))
 	}
+	// A negative sample count is malformed: never stored, and a negative
+	// already stored by an earlier chunk is dropped rather than poisoning
+	// every later sum.
+	for index, tokens := range *acc {
+		if tokens < 0 {
+			delete(*acc, index)
+		}
+	}
 	for index, tokens := range src {
-		(*acc)[index] = tokens
+		if tokens >= 0 {
+			(*acc)[index] = tokens
+		}
 	}
 	completion := unindexed
+	valid := completion >= 0
 	for _, tokens := range *acc {
-		completion += tokens
+		if !valid {
+			break
+		}
+		completion, valid = checkedTokenSum(completion, tokens)
+	}
+	if !valid {
+		// The completion count is unrepresentable, so neither it nor a
+		// total derived from it can be recorded.
+		dst.CompletionTokens = 0
+		dst.TotalTokens = 0
+		return
 	}
 	dst.CompletionTokens = completion
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	dst.TotalTokens, _ = checkedTokenSum(dst.PromptTokens, dst.CompletionTokens)
 }
 
 // modelNameRewriter precomputes the JSON model-field needles for one request and

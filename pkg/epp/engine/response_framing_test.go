@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -1479,4 +1481,185 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		copy(input2[grpcframe.HeaderLen+oversizedLen:], partial)
 		assert.Equal(t, partial, completeGRPCFrames(ctx, s2, input2, true))
 	})
+}
+
+// Derived totals that would overflow are dropped to zero; the measured
+// components are kept and no wrapped value is recorded.
+func TestMergeUsageCheckedSums(t *testing.T) {
+	dst := fwkrequest.Usage{PromptTokens: math.MaxInt}
+	mergeUsage(&dst, fwkrequest.Usage{CompletionTokens: 1})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 1}, dst)
+
+	dst = fwkrequest.Usage{CompletionTokens: 1}
+	acc := fwkrh.DisjointInputTokens{Uncached: math.MaxInt}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 1}, dst)
+
+	dst = fwkrequest.Usage{CompletionTokens: 5}
+	acc = fwkrh.DisjointInputTokens{Uncached: math.MaxInt, CacheRead: 1}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5}, dst)
+
+	dst = fwkrequest.Usage{PromptTokens: 10}
+	samples := map[int]int{0: math.MaxInt, 1: 1}
+	mergeSampleCompletionTokens(&dst, &samples, nil, 0)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10}, dst)
+
+	// A sum that lands exactly on math.MaxInt is representable and kept.
+	dst = fwkrequest.Usage{PromptTokens: math.MaxInt - 1}
+	mergeUsage(&dst, fwkrequest.Usage{CompletionTokens: 1})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: math.MaxInt - 1, CompletionTokens: 1, TotalTokens: math.MaxInt}, dst)
+
+	// Negative counts are rejected as operands, so no derived total is
+	// recorded from them.
+	dst = fwkrequest.Usage{PromptTokens: -5, CompletionTokens: 10, TotalTokens: 99}
+	mergeUsage(&dst, fwkrequest.Usage{})
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 10, TotalTokens: 10}, dst)
+
+	dst = fwkrequest.Usage{CompletionTokens: 5}
+	acc = fwkrh.DisjointInputTokens{Uncached: -4, CacheRead: 10}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5}, dst)
+
+	// A negative already stored is dropped, not left to poison later sums.
+	dst = fwkrequest.Usage{PromptTokens: 10}
+	samples = map[int]int{0: -3}
+	mergeSampleCompletionTokens(&dst, &samples, nil, 0)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}, dst)
+	assert.Empty(t, samples)
+
+	// A poisoned (negative) unindexed salvaged sum drops completion and total.
+	dst = fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+	samples = map[int]int{}
+	mergeSampleCompletionTokens(&dst, &samples, nil, -1)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10}, dst)
+
+	// A negative source count never replaces the accumulated value.
+	dst = fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55}
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: -1, CompletionTokens: -2, TotalTokens: -3,
+		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: -4}})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55}, dst)
+
+	// Invalid disjoint buckets leave the prior prompt as measured but drop
+	// the derived total rather than recompute it from a stale prompt.
+	dst = fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55}
+	acc = fwkrh.DisjointInputTokens{Uncached: math.MaxInt, CacheRead: 1}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 50, CompletionTokens: 5}, dst)
+}
+
+// Property: for every boundary-grid pair, checkedTokenSum agrees with a
+// big-int oracle, and mergeUsage never records a negative count or a
+// total below prompt+completion.
+func TestCheckedTokenSumAndMergeUsageProperty(t *testing.T) {
+	vals := []int{math.MinInt, -2, -1, 0, 1, 2, 42, math.MaxInt / 2, math.MaxInt - 1, math.MaxInt}
+	for _, a := range vals {
+		for _, b := range vals {
+			sum, ok := checkedTokenSum(a, b)
+			want := new(big.Int).Add(big.NewInt(int64(a)), big.NewInt(int64(b)))
+			if a < 0 || b < 0 || !want.IsInt64() || want.Int64() > math.MaxInt {
+				assert.False(t, ok, "a=%d b=%d", a, b)
+				assert.Zero(t, sum)
+			} else {
+				assert.True(t, ok, "a=%d b=%d", a, b)
+				assert.Equal(t, int(want.Int64()), sum)
+			}
+			dst := fwkrequest.Usage{PromptTokens: a, CompletionTokens: b, TotalTokens: -7,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: a}}
+			mergeUsage(&dst, fwkrequest.Usage{PromptTokens: b, CompletionTokens: a, TotalTokens: 1})
+			assert.GreaterOrEqual(t, dst.PromptTokens, 0)
+			assert.GreaterOrEqual(t, dst.CompletionTokens, 0)
+			assert.GreaterOrEqual(t, dst.TotalTokens, 0)
+			if dst.TotalTokens != 0 {
+				s, ok := checkedTokenSum(dst.PromptTokens, dst.CompletionTokens)
+				assert.True(t, ok)
+				assert.GreaterOrEqual(t, dst.TotalTokens, s)
+			}
+			if dst.PromptTokenDetails != nil {
+				assert.GreaterOrEqual(t, dst.PromptTokenDetails.CachedTokens, 0)
+				if dst.PromptTokens > 0 {
+					assert.LessOrEqual(t, dst.PromptTokenDetails.CachedTokens, dst.PromptTokens)
+				}
+			}
+		}
+	}
+	// A reported total below its components is malformed: derived wins.
+	dst := fwkrequest.Usage{}
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 12})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}, dst)
+}
+
+// Targeted kills for the merge invariants: kept-total boundaries, cached
+// clamping in both directions, and negative accumulated counts on the
+// disjoint and sample routes.
+func TestMergeUsageInvariantKills(t *testing.T) {
+	details := func(cached int) *fwkrequest.PromptTokenDetails {
+		return &fwkrequest.PromptTokenDetails{CachedTokens: cached}
+	}
+
+	// A reported total exactly covering its components is kept.
+	dst := fwkrequest.Usage{}
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}, dst)
+
+	// A total reported without both components is not kept; derived wins.
+	dst = fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+	mergeUsage(&dst, fwkrequest.Usage{TotalTokens: 99})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}, dst)
+	dst = fwkrequest.Usage{CompletionTokens: 5}
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 99})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}, dst)
+
+	// Cached above the prompt is clamped, from src and from dst alike,
+	// without mutating the source details.
+	src := fwkrequest.Usage{PromptTokens: 1, PromptTokenDetails: details(42)}
+	dst = fwkrequest.Usage{}
+	mergeUsage(&dst, src)
+	assert.Equal(t, 1, dst.PromptTokenDetails.CachedTokens)
+	assert.Equal(t, 42, src.PromptTokenDetails.CachedTokens)
+	dst = fwkrequest.Usage{PromptTokens: 100, PromptTokenDetails: details(42)}
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 1})
+	assert.Equal(t, 1, dst.PromptTokens)
+	assert.Equal(t, 1, dst.PromptTokenDetails.CachedTokens)
+
+	// A placeholder zero cached count fills only an unknown cache count.
+	dst = fwkrequest.Usage{PromptTokens: 10, PromptTokenDetails: details(5)}
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokenDetails: details(0)})
+	assert.Equal(t, 5, dst.PromptTokenDetails.CachedTokens)
+	dst = fwkrequest.Usage{PromptTokens: 10}
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokenDetails: details(0)})
+	assert.NotNil(t, dst.PromptTokenDetails)
+	assert.Equal(t, 0, dst.PromptTokenDetails.CachedTokens)
+
+	// Sequential merges keep the invariant as later chunks shrink counts.
+	dst = fwkrequest.Usage{}
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 100, CompletionTokens: 5, TotalTokens: 105,
+		PromptTokenDetails: details(42)})
+	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 1})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2,
+		PromptTokenDetails: details(1)}, dst)
+
+	// Negative accumulated counts are dropped on the disjoint route.
+	dst = fwkrequest.Usage{CompletionTokens: -5}
+	acc := fwkrh.DisjointInputTokens{Uncached: 10}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}, dst)
+	dst = fwkrequest.Usage{PromptTokens: -5, CompletionTokens: 5}
+	acc = fwkrh.DisjointInputTokens{}
+	mergeDisjointInput(&dst, &acc, fwkrh.DisjointInputTokens{})
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 5, TotalTokens: 5}, dst)
+
+	// Negative accumulated counts are dropped on the sample route, and a
+	// negative sample is never stored to poison later sums.
+	dst = fwkrequest.Usage{PromptTokens: -5}
+	samples := map[int]int{0: 10}
+	mergeSampleCompletionTokens(&dst, &samples, nil, 0)
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 10, TotalTokens: 10}, dst)
+	dst = fwkrequest.Usage{PromptTokens: 10}
+	samples = map[int]int{}
+	mergeSampleCompletionTokens(&dst, &samples, map[int]int{0: -3, 1: 7}, 0)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 7, TotalTokens: 17}, dst)
+	assert.Equal(t, map[int]int{1: 7}, samples)
+	mergeSampleCompletionTokens(&dst, &samples, map[int]int{0: 5}, 0)
+	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 12, TotalTokens: 22}, dst)
 }
