@@ -1667,7 +1667,7 @@ func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
 	})
 	reqCtx.RequestID = "req-full-submit"
 
-	err = step.Execute(t.Context(), reqCtx)
+	err := step.Execute(t.Context(), reqCtx)
 	require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
 	assert.Equal(t, http.StatusAccepted, rec.Code)
 
