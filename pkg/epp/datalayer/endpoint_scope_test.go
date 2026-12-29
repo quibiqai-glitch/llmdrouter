@@ -18,6 +18,7 @@ package datalayer
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -30,6 +31,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 type cloneableStr string
@@ -771,4 +773,78 @@ func TestScopeBuffer_RetainedCopyCloneAfterMoveIsEmpty(t *testing.T) {
 	_, ok := clone.Get(consumedKey)
 	assert.False(t, ok,
 		"a retained copy cloned after the buffer moves on must hold no keys")
+}
+
+// A stale reject (the invocation moved on between the access check and the
+// reject lock) must record nothing: the violations belong to the next
+// invocation. Direct call, because the public paths return before reject
+// once inactive; this pins reject's own generation guard.
+func TestScopeBuffer_StaleRejectRecordsNothing(t *testing.T) {
+	plug := &producerConsumerPlugin{}
+	plug.name = "buffer-stale-reject"
+	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	endpoint := newEndpoint(t)
+	var buf ScopeBuffer
+	logger := logr.Discard()
+	_, _ = buf.Scope(logger, "Scorer", plug, []fwksched.Endpoint{endpoint})
+	staleGeneration := uint64(buf.generation)
+	_, violations := buf.Scope(logger, "Scorer", plug, []fwksched.Endpoint{endpoint})
+	buf.scope.reject(metrics.DataScopeAccessWrite, undeclaredKey, staleGeneration,
+		"wrote undeclared DataKey %q; add it to Produces()")
+	assert.NoError(t, violations.Write(),
+		"a stale reject must not pollute the next invocation's violations")
+}
+
+// initScope moves the generation before publishing the next spec, so a
+// retained copy hammering during setup can never be paired with the next
+// plugin's declarations while its generation still looks current. Gosched
+// in the setup loop gives the hammer CPU on single-core runners, where the
+// spec-before-generation window would otherwise go unobserved.
+func TestScopeBuffer_RetainedCopyCannotWriteDuringInitScope(t *testing.T) {
+	first := &producerConsumerPlugin{}
+	first.name = "buffer-init-order-first"
+	first.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	first.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	second := &producerConsumerPlugin{}
+	second.name = "buffer-init-order-second"
+	second.produces = map[fwkplugin.DataKey]any{undeclaredKey: nil}
+	second.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{undeclaredKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
+
+	endpoint := newEndpoint(t)
+	var buf ScopeBuffer
+	logger := logr.Discard()
+	scoped, _ := buf.Scope(logger, "Scorer", first, []fwksched.Endpoint{endpoint})
+	retained := *scoped[0].(*ScopedEndpoint)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			retained.Put(undeclaredKey, cloneableStr("window"))
+		}
+	}()
+	for i := 0; i < 3000; i++ {
+		_, _ = buf.Scope(logger, "Scorer", second, []fwksched.Endpoint{endpoint})
+		runtime.Gosched()
+		_, _ = buf.Scope(logger, "Scorer", first, []fwksched.Endpoint{endpoint})
+		runtime.Gosched()
+	}
+	close(stop)
+	wg.Wait()
+
+	value, ok := endpoint.Get(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, cloneableStr("secret"), value,
+		"a retained copy must not write under the next plugin's declarations during setup")
 }
