@@ -35,6 +35,9 @@ const (
 	defaultModelsInsecureSkipVerify = true
 )
 
+// sharedScrapeAuto shares the scrape of each effective interval.
+const sharedScrapeAuto = "auto"
+
 // modelsDatasourceParams holds the configuration parameters for the models data source plugin.
 // These values can be specified in the EndpointPickerConfig under the plugin's `parameters` field.
 type modelsDatasourceParams struct {
@@ -53,14 +56,17 @@ type modelsDatasourceParams struct {
 	// Interval is the scrape period (e.g. "5s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
-	// SharedScrapeTTL (e.g. "2s") lets endpoints that resolve to the same
-	// models URL, such as the data-parallel ranks of one model server, share one
-	// scrape per TTL. Must be shorter than Interval. Empty disables sharing.
+	// SharedScrapeTTL lets endpoints that resolve to the same models URL, such
+	// as the data-parallel ranks of one model server, share one scrape. "auto",
+	// the default, shares the scrape of each effective interval. A duration
+	// (e.g. "2s") shares one per TTL; it needs Interval and must be shorter.
+	// Empty or "0s" disables sharing.
 	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
 // NewHTTPModelsDataSource constructs a ModelsDataSource with the given scheme and path.
-// InsecureSkipVerify defaults to true, matching the factory default.
+// InsecureSkipVerify defaults to true, matching the factory default. Unlike the
+// factory's sources, it does not share scrapes between endpoints.
 func NewHTTPModelsDataSource(scheme, path, name string) (*http.HTTPDataSource[*extmodels.ModelResponse], error) {
 	return http.NewHTTPDataSource(scheme, path,
 		http.TLSOptions{SkipVerify: defaultModelsInsecureSkipVerify},
@@ -69,8 +75,14 @@ func NewHTTPModelsDataSource(scheme, path, name string) (*http.HTTPDataSource[*e
 }
 
 // NewDefaultHTTPModelsDataSource constructs the default source used by models-responder.
+// No operator parameters reach it, so it carries the factory's "auto" sharing
+// default itself: ranks behind one models URL share one scrape per interval.
 func NewDefaultHTTPModelsDataSource(name string) (*http.HTTPDataSource[*extmodels.ModelResponse], error) {
-	return NewHTTPModelsDataSource(defaultModelsScheme, reqcommon.PathModels, name)
+	return http.NewHTTPDataSource(defaultModelsScheme, reqcommon.PathModels,
+		http.TLSOptions{SkipVerify: defaultModelsInsecureSkipVerify},
+		ModelsDataSourceType, name, parseModels,
+		http.WithUseInferenceEndpoint(), http.WithAutoSharedScrape(),
+		http.WithAuthorization(reqcommon.VLLMAPIKeyAuthorization()))
 }
 
 // ModelDataSourceFactory is a factory function used to instantiate data layer's
@@ -91,9 +103,11 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 		return nil, err
 	}
 
-	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
-	if err != nil {
-		return nil, err
+	sharedOpt := http.WithAutoSharedScrape()
+	if cfg.SharedScrapeTTL != sharedScrapeAuto {
+		if sharedOpt, err = http.ParseSharedScrapeOption(cfg.SharedScrapeTTL); err != nil {
+			return nil, err
+		}
 	}
 
 	// Query the model server's inference address, not MetricsHost, which some
@@ -118,6 +132,7 @@ func defaultDataSourceConfigParams() *modelsDatasourceParams {
 		Scheme:             defaultModelsScheme,
 		Path:               reqcommon.PathModels,
 		InsecureSkipVerify: defaultModelsInsecureSkipVerify,
+		SharedScrapeTTL:    sharedScrapeAuto,
 	}
 }
 

@@ -33,6 +33,9 @@ import (
 const HealthDataSourceType = "health-data-source"
 
 // Default values for the health data source configuration.
+// sharedScrapeAuto shares the probe of each effective interval.
+const sharedScrapeAuto = "auto"
+
 const (
 	defaultHealthScheme             = "http"
 	defaultHealthPath               = "/health"
@@ -73,9 +76,11 @@ type healthDatasourceParams struct {
 	// Interval is the probe period (e.g. "2s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
-	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
-	// probe URL, such as the data-parallel ranks of one model server, share one
-	// probe per TTL. Must be shorter than Interval. Empty disables sharing.
+	// SharedScrapeTTL lets endpoints that resolve to the same probe URL, such
+	// as the data-parallel ranks of one model server, share one probe. "auto",
+	// the default, shares the probe of each effective interval. A duration
+	// (e.g. "500ms") shares one per TTL; it needs Interval and must be shorter.
+	// Empty or "0s" disables sharing.
 	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
@@ -112,9 +117,11 @@ func HealthDataSourceFactory(name string, parameters *json.Decoder, _ fwkplugin.
 		return nil, err
 	}
 
-	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
-	if err != nil {
-		return nil, err
+	sharedOpt := http.WithAutoSharedScrape()
+	if cfg.SharedScrapeTTL != sharedScrapeAuto {
+		if sharedOpt, err = http.ParseSharedScrapeOption(cfg.SharedScrapeTTL); err != nil {
+			return nil, err
+		}
 	}
 
 	// Probe the model server's inference address, not MetricsHost, which some
@@ -139,6 +146,7 @@ func defaultDataSourceConfigParams() *healthDatasourceParams {
 		Scheme:             defaultHealthScheme,
 		Path:               defaultHealthPath,
 		InsecureSkipVerify: defaultHealthInsecureSkipVerify,
+		SharedScrapeTTL:    sharedScrapeAuto,
 	}
 }
 

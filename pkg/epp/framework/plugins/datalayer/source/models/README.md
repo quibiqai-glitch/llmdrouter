@@ -7,7 +7,7 @@ The Models Data Source polls inference server pods for model information and pas
 ## What it does
 
 1. Iterates over every ready endpoint associated with the `InferencePool`.
-2. Issues a `GET <scheme>://<endpoint-ip>:<port>/<path>` request to each endpoint.
+2. Issues a `GET <scheme>://<endpoint-ip>:<port>/<path>` request per distinct endpoint URL: endpoints that resolve to the same URL share one scrape per slot by default (see `sharedScrapeTTL`); set `sharedScrapeTTL` to `""` or `"0s"` for a request to each endpoint.
 3. Parses the `/v1/models` response.
 4. Dispatches the parsed response directly to any extractors wired to this source via `dataLayer: sources:`.
 
@@ -26,11 +26,13 @@ The Models Data Source polls inference server pods for model information and pas
 - `interval` (string, optional): Scrape period (e.g. `"5s"`). Rounded to the nearest
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.
-- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same models URL
-  share one scrape per TTL (e.g. `"2s"`). Use it on a data-parallel pool with several ranks
-  behind one port, so the model server is scraped once per TTL instead of once per rank.
-  Requires `interval` and must be shorter than it; `interval` is rounded to the base tick,
-  so leave headroom. Omit to scrape every endpoint separately.
+- `sharedScrapeTTL` (string, optional, default `"auto"`): Lets endpoints that resolve to the
+  same models URL share one scrape, as on a data-parallel pool with several ranks behind one
+  port. `"auto"` shares the scrape of each effective interval, with or without `interval`;
+  each rank still gets the model list from that scrape, and a failed shared scrape counts as
+  a failed poll for every rank on the URL. A duration (e.g. `"2s"`) shares one scrape per TTL
+  instead; it requires `interval` and must be shorter than it (`interval` is rounded to the
+  base tick, so leave headroom). Set `""` or `"0s"` to scrape every endpoint separately. Endpoints that resolve to one URL are treated as one server: if discovery ever resolves distinct pods to one service or proxy-fronted URL, that one response serves every endpoint sharing the string.
 
 ```yaml
 - type: models-data-source
