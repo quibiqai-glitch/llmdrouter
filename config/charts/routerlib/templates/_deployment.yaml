@@ -100,6 +100,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
       {{- $eppFlags := include "llm-d-router.epp.flags" . | fromYaml }}
       {{- $extProcPort := include "llm-d-router.epp.extProcPort" . }}
       {{- $metricsPort := include "llm-d-router.epp.metricsPort" . }}
+      {{- include "llm-d-router.validations.epp.ports" . }}
       {{- if hasKey $eppFlags "metrics-port" }}
         {{- $rawMetricsPort := index $eppFlags "metrics-port" }}
         {{- if or (kindIs "invalid" $rawMetricsPort) (eq (trim (toString $rawMetricsPort)) "") }}
@@ -226,9 +227,11 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
               - "json"
               - --config-file
               - "/config/{{ .Values.router.epp.pluginsConfigFile }}"
-          {{- $grpcHealthPort := .Values.router.epp.grpcHealthPort | default 9003 }}
+          {{- $grpcHealthPort := include "llm-d-router.epp.grpcHealthPort" . }}
+          {{- if not (hasKey $eppFlags "grpc-health-port") }}
               - --grpc-health-port
               - "{{ $grpcHealthPort }}"
+          {{- end }}
           {{- if include "llm-d-router.epp.healthCheckingRequired" . }}
               - --health-checking=true
           {{- end }}

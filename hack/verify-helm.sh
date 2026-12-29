@@ -1821,6 +1821,34 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   done
 done
 
+echo "Verifying EPP built-in ports validate range and collisions..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  epp_ports_output="${TEMP_DIR}/${chart}-epp-ports-render.yaml"
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.extProcPort=19002 --set router.epp.grpcHealthPort=19003 --set router.metricsPort=19090 \
+    > "${epp_ports_output}" || exit 1
+  for want_port in 19002 19003 19090; do
+    if ! grep -q -- "${want_port}" "${epp_ports_output}"; then
+      echo "${chart} did not render custom EPP port ${want_port}"
+      exit 1
+    fi
+  done
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.extProcPort=9003
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.grpcHealthPort=9090
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.metricsPort=9002
+  expect_reject "${chart}" 'router.epp.extProcPort must be between 1 and 65535' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.extProcPort=65536
+  expect_reject "${chart}" 'router.epp.grpcHealthPort must be between 1 and 65535' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.grpcHealthPort=0
+  expect_reject "${chart}" 'router.epp.flags.grpc-port must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.flags.grpc-port=abc
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-health-port=9002
+done
+
 echo "Verifying router.epp.metricsDataSource.filterByQueryParam renders into both built-in configs only when set..."
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   for filter_case in "default:0" "false:2" "true:2"; do

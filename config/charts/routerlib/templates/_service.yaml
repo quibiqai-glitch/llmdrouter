@@ -139,7 +139,7 @@ spec:
       port: {{ include "llm-d-router.epp.extProcPort" $ }}
       appProtocol: kubernetes.io/h2c
     - name: grpc-health
-      port: {{ $.Values.router.epp.grpcHealthPort | default 9003 }}
+      port: {{ include "llm-d-router.epp.grpcHealthPort" $ }}
 {{- end }}
 {{- end }}
 {{- end }}
