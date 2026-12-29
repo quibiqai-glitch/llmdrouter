@@ -190,6 +190,84 @@ func TestResponseDetectorJSON(t *testing.T) {
 			body:    `{"choices":[{"message":{"function_call":{}}}]}`,
 		},
 		{
+			name:    "duplicate content type object then tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content":[{"type":{"nested":["tool_use"]},"type":"tool_use"}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate tool calls string then array",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":"x","tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate tool calls null then array",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":null,"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate function call string then object",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"function_call":"x","function_call":{"name":"sentinel_name"}}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate function call null then object",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"function_call":null,"function_call":{"name":"sentinel_name"}}}]}`,
+			want:    true,
+		},
+		{
+			name:    "invalid utf8 tool calls key before tool calls",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    "{\"choices\":[{\"message\":{\"\xfftool_calls\":[{\"index\":0}],\"tool_calls\":[{\"index\":0}]}}]}",
+			want:    true,
+		},
+		{
+			name:    "invalid utf8 content type before tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    "{\"content\":[{\"type\":\"tool_\xffuse\",\"type\":\"tool_use\"}]}",
+			want:    true,
+		},
+		{
+			name:    "chat markers on messages surface are not tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"message":{"tool_calls":[{"index":0}],"function_call":{"name":"sentinel_name"}},"x":"tool_use"}`,
+		},
+		{
+			name:    "messages marker on chat surface is not a tool call",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"content_block":{"type":"\u0074ool_use"}}`,
+		},
+		{
+			name:    "root chat markers without context are not a tool call",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"tool_calls":[{"index":0}],"function_call":{"name":"sentinel_name"}}`,
+		},
+		{
+			name:    "root messages type without context is not tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"type":"tool_use"}`,
+		},
+		{
+			name:    "scalar choice before tool calls",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":["tool_calls",{"message":{"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "nested type inside content type object is not tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content":[{"type":{"type":"tool_use"}}]}`,
+		},
+		{
+			name:    "nested tool calls inside tool calls object is not a tool call",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":{"tool_calls":[{"index":0}]}}}]}`,
+		},
+		{
 			name:       "malformed response",
 			surface:    reqcommon.APITypeChatCompletions,
 			body:       `{"choices":[`,
@@ -204,6 +282,20 @@ func TestResponseDetectorJSON(t *testing.T) {
 			require.Equal(t, tt.incomplete, detector.DetectionIncomplete())
 		})
 	}
+}
+
+func TestResponseDetectorJSONDepthParity(t *testing.T) {
+	ignored := strings.Repeat("[", 1000) + strings.Repeat("]", 1000)
+	detector, err := NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.True(t, detector.Observe([]byte(`{"choices":[{"message":{"content":`+ignored+`,"tool_calls":[{"index":0}]}}]}`), true))
+	require.False(t, detector.DetectionIncomplete())
+
+	tooDeep := strings.Repeat("[", 10001) + strings.Repeat("]", 10001)
+	detector, err = NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.False(t, detector.Observe([]byte(`{"choices":[{"message":{"content":`+tooDeep+`,"tool_calls":[{"index":0}]}}]}`), true))
+	require.True(t, detector.DetectionIncomplete())
 }
 
 func TestResponseDetectorFragmentedJSON(t *testing.T) {
