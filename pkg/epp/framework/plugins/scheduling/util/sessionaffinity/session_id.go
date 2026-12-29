@@ -51,6 +51,11 @@ type SessionIDConfig struct {
 	EvictionTTLSeconds float64 `json:"evictionTtlSeconds"`
 	// EvictionSweepSeconds is how often expired bindings are swept.
 	EvictionSweepSeconds float64 `json:"evictionSweepSeconds"`
+	// MaxBindings bounds the number of session bindings held at once. A new
+	// session arriving at the bound is not bound and expresses no preference
+	// until a binding expires; bound sessions keep refreshing and migrating.
+	// Nil uses the default bound; zero disables the bound.
+	MaxBindings *int `json:"maxBindings,omitempty"`
 }
 
 // SessionIDSource names one place a session identifier can be read from.
@@ -71,6 +76,10 @@ type SessionIDSource struct {
 const (
 	defaultEvictionTTLSeconds   = 300
 	defaultEvictionSweepSeconds = 10
+	// defaultMaxBindings holds about 39 MiB of binding state at the measured
+	// retained cost of roughly 390 bytes per binding with a 36-byte session
+	// identifier. It matches the session-state producer's session bound.
+	defaultMaxBindings = 100000
 )
 
 // ApplyDefaults fills unset fields with their defaults: an empty Sources reads
@@ -88,6 +97,10 @@ func (c *SessionIDConfig) ApplyDefaults() {
 	if c.EvictionSweepSeconds == 0 {
 		c.EvictionSweepSeconds = defaultEvictionSweepSeconds
 	}
+	if c.MaxBindings == nil {
+		maxBindings := defaultMaxBindings
+		c.MaxBindings = &maxBindings
+	}
 }
 
 // Validate rejects configs that would not select a valid session identifier or
@@ -97,8 +110,20 @@ func (c *SessionIDConfig) Validate() error {
 	if err := ValidateSources(c.Sources); err != nil {
 		return err
 	}
+	if c.MaxBindings != nil && *c.MaxBindings < 0 {
+		return fmt.Errorf("maxBindings must be >= 0, got %d", *c.MaxBindings)
+	}
 	_, _, err := c.evictionDurations()
 	return err
+}
+
+// maxBindings resolves the configured bound: nil means the default bound and
+// zero means unbounded.
+func (c *SessionIDConfig) maxBindings() int {
+	if c.MaxBindings == nil {
+		return defaultMaxBindings
+	}
+	return *c.MaxBindings
 }
 
 // evictionDurations returns the eviction TTL and sweep interval.
@@ -153,6 +178,11 @@ type SessionIDHeader struct {
 	// cannot race a concurrent sweep and leave the binding store inconsistent.
 	mu       sync.Mutex
 	bindings sync.Map // session identifier -> binding
+	// maxBindings bounds bindings; zero means unbounded. bindingCount is the
+	// number of entries in bindings, guarded by mu: every insert and delete
+	// happens under mu.
+	maxBindings  int
+	bindingCount int
 	// running counts the requests running for a session on a pod. Guarded by mu.
 	running     map[placement]int
 	pluginState *plugin.PluginState
@@ -203,6 +233,9 @@ func (b *boundPodPresence) Clone() plugin.StateData {
 // returns an error when the eviction schedule does not convert to positive
 // durations.
 func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey plugin.StateKey, handle plugin.Handle) (*SessionIDHeader, error) {
+	if config.MaxBindings != nil && *config.MaxBindings < 0 {
+		return nil, fmt.Errorf("maxBindings must be >= 0, got %d", *config.MaxBindings)
+	}
 	ttl, sweep, err := config.evictionDurations()
 	if err != nil {
 		return nil, err
@@ -213,6 +246,7 @@ func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey pl
 		pluginKey:     pluginKey,
 		ttl:           ttl,
 		sweepInterval: sweep,
+		maxBindings:   config.maxBindings(),
 		running:       map[placement]int{},
 		pluginState:   plugin.NewPluginState(handle.Context()),
 	}
@@ -361,6 +395,18 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	existingValue, loaded := s.bindings.Load(sessionID)
+	if !loaded && s.maxBindings > 0 && s.bindingCount >= s.maxBindings {
+		// Affinity is a preference, so a session that cannot be bound at the
+		// bound degrades to no preference instead of displacing a bound
+		// session or growing the store without limit.
+		if logger := log.FromContext(ctx).V(logging.DEBUG); logger.Enabled() {
+			logger.Info("Session affinity - binding bound reached, session not bound",
+				"plugin", string(s.pluginKey), "maxBindings", s.maxBindings)
+		}
+		return
+	}
+
 	// A context that is never done would count the request forever.
 	if ctx.Done() != nil {
 		p := placement{sessionID: sessionID, podName: podName}
@@ -369,8 +415,9 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 	}
 
 	fresh := binding{podName: podName, lastSeen: time.Now()}
-	existingValue, loaded := s.bindings.LoadOrStore(sessionID, fresh)
 	if !loaded {
+		s.bindings.Store(sessionID, fresh)
+		s.bindingCount++
 		log.FromContext(ctx).V(logging.DEBUG).Info("Session affinity - bound session to pod",
 			"plugin", string(s.pluginKey), "pod", podName)
 		return
@@ -453,6 +500,15 @@ func (s *SessionIDHeader) expired(lastSeen, now time.Time) bool {
 	return s.ttl > 0 && now.Sub(lastSeen) > s.ttl
 }
 
+// deleteBinding removes one binding and keeps bindingCount in step. The
+// caller holds mu. The count never drops below zero, so a store seeded
+// outside PreRequest cannot drive it negative.
+func (s *SessionIDHeader) deleteBinding(key, value any) {
+	if s.bindings.CompareAndDelete(key, value) && s.bindingCount > 0 {
+		s.bindingCount--
+	}
+}
+
 // runEviction drops bindings unused for longer than the TTL until ctx is
 // cancelled. A binding with a request running on its pod is in use.
 func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duration) {
@@ -469,7 +525,7 @@ func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duratio
 				b, ok := value.(binding)
 				if !ok {
 					s.mu.Lock()
-					s.bindings.CompareAndDelete(key, value)
+					s.deleteBinding(key, value)
 					s.mu.Unlock()
 					return true
 				}
@@ -482,7 +538,7 @@ func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duratio
 				sessionID, _ := key.(string)
 				s.mu.Lock()
 				if s.running[placement{sessionID: sessionID, podName: b.podName}] == 0 {
-					s.bindings.CompareAndDelete(key, value)
+					s.deleteBinding(key, value)
 				}
 				s.mu.Unlock()
 				return true
