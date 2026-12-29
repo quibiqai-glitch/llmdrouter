@@ -88,9 +88,8 @@ jobs:
       # warn via BENCH_GATE_ALLOW_MISSING while the checker still
       # requires each named bench to produce rows on the PR side.
       - name: Benchmark package selection
-        if: github.event_name == 'pull_request'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: fb94581caa694222a3aceb6f0ddbf8a36edd123b
         run: |
           entries=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
             | python3 pr/hack/select_bench_packages.py --root pr --cap 3 --emit-names)
