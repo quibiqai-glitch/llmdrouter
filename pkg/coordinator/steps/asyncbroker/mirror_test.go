@@ -1657,39 +1657,9 @@ func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	require.NoError(t, coordmetrics.Register(reg))
 
-	primaryMR := miniredis.RunT(t)
-	primaryRDB := redis.NewClient(&redis.Options{Addr: primaryMR.Addr()})
-	t.Cleanup(func() { _ = primaryRDB.Close() })
-
-	cfg, err := parseAsyncBrokerConfig(map[string]any{
-		"redis_url":     "redis://" + primaryMR.Addr(),
-		"wakeup_mode":   "poll",
-		"default_queue": "primary-default",
-	})
-	require.NoError(t, err)
-	prod, err := producer.NewRedisSortedSetProducer(producer.RedisSortedSetConfig{
-		RequestQueueName: cfg.DefaultQueue,
-		ResultQueueName:  resultKeyPrefix + "unrouted",
-	}, producer.WithRedisClient(primaryRDB))
-	require.NoError(t, err)
-
 	fullSubmitCh := make(chan mirrorSubmitJob, 1)
 	fullSubmitCh <- mirrorSubmitJob{reqID: "already-full"}
-
-	logger := logr.Discard()
-	step := &Step{
-		cfg:   cfg,
-		rdb:   primaryRDB,
-		sub:   prod,
-		quota: &asyncQuotaClassifier{rdb: primaryRDB, cfg: cfg.Quota, logger: logger},
-		mirrors: &mirrorManager{
-			targets:    []*mirrorTarget{{cfg: asyncMirroringConfig{}}},
-			primaryRDB: primaryRDB,
-			submitCh:   fullSubmitCh,
-			logger:     logger,
-		},
-		logger: logger,
-	}
+	step, primaryRDB := newMirrorByteBudgetStep(t, fullSubmitCh, 1)
 
 	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"saturated"}`, map[string]string{
 		defaultModeHeader:   "enqueue",
