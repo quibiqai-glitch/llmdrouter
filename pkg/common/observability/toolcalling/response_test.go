@@ -268,6 +268,35 @@ func TestResponseDetectorJSON(t *testing.T) {
 			body:    `{"choices":[{"message":{"tool_calls":{"tool_calls":[{"index":0}]}}}]}`,
 		},
 		{
+			name:    "escaped duplicate tool calls second",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":[],"\u0074ool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate content type tool use then text",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content":[{"type":"tool_use","type":"text"}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate tool calls nonempty then null",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":[{"index":0}],"tool_calls":null}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate tool calls empty then null",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":[],"tool_calls":null}}]}`,
+		},
+		{
+			name:    "surrogate escape key before tool calls",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"\ud800tool_calls":[{"index":0}],"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
 			name:       "malformed response",
 			surface:    reqcommon.APITypeChatCompletions,
 			body:       `{"choices":[`,
@@ -291,7 +320,15 @@ func TestResponseDetectorJSONDepthParity(t *testing.T) {
 	require.True(t, detector.Observe([]byte(`{"choices":[{"message":{"content":`+ignored+`,"tool_calls":[{"index":0}]}}]}`), true))
 	require.False(t, detector.DetectionIncomplete())
 
-	tooDeep := strings.Repeat("[", 10001) + strings.Repeat("]", 10001)
+	// Total nesting is the 4 enclosing values plus the ignored arrays;
+	// json.Valid admits 10000, so 9996 is the last complete depth.
+	atLimit := strings.Repeat("[", 9996) + strings.Repeat("]", 9996)
+	detector, err = NewResponseDetector(reqcommon.APITypeChatCompletions, false)
+	require.NoError(t, err)
+	require.True(t, detector.Observe([]byte(`{"choices":[{"message":{"content":`+atLimit+`,"tool_calls":[{"index":0}]}}]}`), true))
+	require.False(t, detector.DetectionIncomplete())
+
+	tooDeep := strings.Repeat("[", 9997) + strings.Repeat("]", 9997)
 	detector, err = NewResponseDetector(reqcommon.APITypeChatCompletions, false)
 	require.NoError(t, err)
 	require.False(t, detector.Observe([]byte(`{"choices":[{"message":{"content":`+tooDeep+`,"tool_calls":[{"index":0}]}}]}`), true))
