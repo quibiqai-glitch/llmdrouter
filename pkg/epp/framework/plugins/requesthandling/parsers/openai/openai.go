@@ -434,10 +434,10 @@ func (c *completionChoices) completion(bodyLen int) *fwkrh.Completion {
 }
 
 func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
-	usage := extractUsageStreaming(chunk)
+	usage, events := extractUsageStreaming(chunk)
 	return &fwkrh.ParsedResponse{
 		Usage:          usage,
-		StreamedEvents: reqcommon.CountSSEDataEvents(chunk),
+		StreamedEvents: events,
 	}, nil
 }
 
@@ -1223,18 +1223,24 @@ func trimLeadingJSONSpace(b []byte) []byte {
 //	data: {"response":{"usage":{"input_tokens":31,..},...},"type":"response.completed"}
 //
 // It extracts usage from those three events and from "speech.audio.done".
-func extractUsageStreaming(responseBytes []byte) *request.Usage {
+// extractUsageStreaming also counts the data events in the same pass, with
+// the semantics of reqcommon.CountSSEDataEvents: every data line except the
+// [DONE] terminator. Counting continues past a speech.audio.done event,
+// whose usage is final, so the count covers the whole chunk.
+func extractUsageStreaming(responseBytes []byte) (*request.Usage, int) {
 	// Keep the last usage event: a stream with continuous usage stats reports cumulative usage
 	// on every chunk, so a later event in the same body supersedes an earlier one.
 	var result *request.Usage
-	lines := bytes.SplitSeq(responseBytes, []byte("\n"))
-	for line := range lines {
+	events := 0
+	usageFinal := false
+	for line := range bytes.SplitSeq(responseBytes, []byte("\n")) {
 		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
-		if !ok {
+		if !ok || reqcommon.SSEIsDone(payload) {
 			continue
 		}
-		// Skip [DONE] and chunks that carry no usage object (such as "usage":null).
-		if reqcommon.SSEIsDone(payload) || !hasUsageObject(payload) {
+		events++
+		// Skip chunks that carry no usage object (such as "usage":null).
+		if usageFinal || !hasUsageObject(payload) {
 			continue
 		}
 		var streamResponse struct {
@@ -1251,10 +1257,8 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 		if len(streamResponse.Usage) > 0 {
 			if strings.HasPrefix(streamResponse.Type, reqcommon.SpeechAudioEventPrefix) {
 				if streamResponse.Type == reqcommon.SpeechAudioEventDone {
-					if bytes.Equal(streamResponse.Usage, jsonNull) {
-						return nil
-					}
-					return extractRawUsage(streamResponse.Usage)
+					usageFinal = true
+					result = extractRawUsage(streamResponse.Usage)
 				}
 				continue
 			}
@@ -1271,7 +1275,7 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			}
 		}
 	}
-	return result
+	return result, events
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {

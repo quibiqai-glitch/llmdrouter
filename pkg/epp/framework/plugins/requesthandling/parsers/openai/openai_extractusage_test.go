@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
 
@@ -111,7 +112,7 @@ func TestExtractUsage_StringCachedTokens(t *testing.T) {
 // non-streaming response does; both paths read it through usage.Count.
 func TestExtractUsageStreaming_StringCoercion(t *testing.T) {
 	body := "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":\"1024\",\"completion_tokens\":\"7\",\"total_tokens\":\"1031\"}}\n\n"
-	u := extractUsageStreaming([]byte(body))
+	u, _ := extractUsageStreaming([]byte(body))
 	if u == nil {
 		t.Fatal("usage is nil")
 	}
@@ -130,7 +131,7 @@ func TestExtractUsageStreaming_StringCoercion(t *testing.T) {
 // in that form reads the same as the spaced wire form.
 func TestExtractUsageStreaming_NoSpaceDataLine(t *testing.T) {
 	body := "data:{\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"total_tokens\":9}}\n\n"
-	u := extractUsageStreaming([]byte(body))
+	u, _ := extractUsageStreaming([]byte(body))
 	if u == nil {
 		t.Fatal("usage is nil")
 	}
@@ -205,7 +206,7 @@ func TestExtractUsageStreaming_UsageObjectGuard(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := extractUsageStreaming([]byte(tc.chunk))
+			got, _ := extractUsageStreaming([]byte(tc.chunk))
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("extractUsageStreaming() mismatch (-want +got):\n%s", diff)
 			}
@@ -289,7 +290,7 @@ func TestExtractUsageStreaming_NullUsageZeroAllocs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			allocs := testing.AllocsPerRun(100, func() {
-				if u := extractUsageStreaming(tc.chunk); u != nil {
+				if u, _ := extractUsageStreaming(tc.chunk); u != nil {
 					t.Fatalf("unexpected usage: %+v", u)
 				}
 			})
@@ -332,5 +333,31 @@ func TestExtractRawUsage_DirectDecodeAllocs(t *testing.T) {
 	})
 	if allocs > maxDirectDecodeAllocs {
 		t.Errorf("extractRawUsage allocated %.1f times, ceiling %d", allocs, maxDirectDecodeAllocs)
+	}
+}
+
+// The fused event count must match counting the chunk on its own, including
+// past a speech.audio.done event whose usage is final.
+func TestExtractUsageStreaming_EventCountMatchesCountSSEDataEvents(t *testing.T) {
+	chunks := []string{
+		"",
+		"data: [DONE]\n\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+		"event: speech.audio.done\ndata: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}\n\ndata: {\"choices\":[]}\n\ndata: [DONE]\n\n",
+		"event: speech.audio.done\ndata: {\"type\":\"speech.audio.done\",\"usage\":null}\n\ndata: {\"usage\":{\"prompt_tokens\":9}}\n\n",
+		"data:{\"usage\":{\"prompt_tokens\":7}}\r\n\r\ndata: \r\ndata:  [DONE] \r\n",
+		": keepalive\ndatax: {}\ndata: {\"usage\":null}\n",
+	}
+	for _, chunk := range chunks {
+		_, events := extractUsageStreaming([]byte(chunk))
+		if want := reqcommon.CountSSEDataEvents([]byte(chunk)); events != want {
+			t.Errorf("events = %d, want %d for %q", events, want, chunk)
+		}
+	}
+	// A speech.audio.done with "usage":null carries no usage object, so it
+	// does not finalise usage; a later usage event still counts.
+	u, _ := extractUsageStreaming([]byte(chunks[4]))
+	if u == nil || u.PromptTokens != 9 {
+		t.Errorf("usage = %+v, want prompt_tokens 9 after null-usage speech.audio.done", u)
 	}
 }
