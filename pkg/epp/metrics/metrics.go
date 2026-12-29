@@ -684,23 +684,51 @@ type pluginLatencyKey struct {
 	pluginName     string
 }
 
+type pluginLatencyEntry struct {
+	key      pluginLatencyKey
+	observer prometheus.Observer
+}
+
 // pluginLatencyObservers caches the resolved histogram observer per series,
 // so recording a plugin latency does not re-hash the label values, take the
-// metric vector's lock and look the series up on every invocation. It holds
-// at most one entry per series the vector itself would create. Reset clears
-// it together with the vector, so a cached observer never outlives a reset.
-var pluginLatencyObservers sync.Map // map[pluginLatencyKey]prometheus.Observer
+// metric vector's lock and look the series up on every invocation. It is
+// keyed by plugin name alone, holding the few series that share a name, so
+// a lookup hashes one label instead of three. It holds at most one entry
+// per series the vector itself would create. Reset clears it together with
+// the vector, so a cached observer never outlives a reset. Stored entry
+// slices are immutable; a first-touch store replaces the slice.
+var pluginLatencyObservers sync.Map // map[string][]pluginLatencyEntry
 
 // PluginProcessingLatencyObserver returns the histogram observer for a plugin
 // at an extension point, resolving and caching it on first use.
 func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName string) prometheus.Observer {
-	key := pluginLatencyKey{extensionPoint, pluginType, pluginName}
-	if observer, ok := pluginLatencyObservers.Load(key); ok {
-		return observer.(prometheus.Observer)
+	if entries, ok := pluginLatencyObservers.Load(pluginName); ok {
+		for _, entry := range entries.([]pluginLatencyEntry) {
+			if entry.key.extensionPoint == extensionPoint && entry.key.pluginType == pluginType {
+				return entry.observer
+			}
+		}
 	}
 	observer := llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
-	actual, _ := pluginLatencyObservers.LoadOrStore(key, observer)
-	return actual.(prometheus.Observer)
+	key := pluginLatencyKey{extensionPoint, pluginType, pluginName}
+	for {
+		entries, loaded := pluginLatencyObservers.LoadOrStore(pluginName, []pluginLatencyEntry{{key, observer}})
+		if !loaded {
+			return observer
+		}
+		current := entries.([]pluginLatencyEntry)
+		for _, entry := range current {
+			if entry.key == key {
+				return entry.observer
+			}
+		}
+		next := make([]pluginLatencyEntry, len(current)+1)
+		copy(next, current)
+		next[len(current)] = pluginLatencyEntry{key, observer}
+		if pluginLatencyObservers.CompareAndSwap(pluginName, entries, next) {
+			return observer
+		}
+	}
 }
 
 // RecordPluginProcessingLatency records the processing latency for a plugin.

@@ -153,6 +153,14 @@ func BenchmarkRecordPluginProcessingLatency(b *testing.B) {
 			}
 		}
 	})
+	b.Run("direct_observe_floor", func(b *testing.B) {
+		Reset()
+		observer := PluginProcessingLatencyObserver("Scorer", "QueueScorer", "queue")
+		b.ReportAllocs()
+		for b.Loop() {
+			observer.Observe(duration.Seconds())
+		}
+	})
 	b.Run("cached_parallel", func(b *testing.B) {
 		Reset()
 		RecordPluginProcessingLatency("Scorer", "QueueScorer", "queue", duration)
