@@ -1018,7 +1018,15 @@ func TestRenderStep_RawPromptAndTokenIDs(t *testing.T) {
 		{name: "string_token_ids", tokenIDs: `"x"`, wantErr: "token_ids must be an array, got string"},
 		{name: "overflow_scalar_token_ids", tokenIDs: `1e999`, wantErr: "token_ids must be an array, got float64"},
 		{name: "empty_token_ids", tokenIDs: `[]`, wantErr: "token_ids must not be empty"},
+		{name: "empty_token_ids_spaced", tokenIDs: `[ ]`, wantErr: "token_ids must not be empty"},
+		{name: "object_token_ids", tokenIDs: `{"a":1}`, wantErr: "token_ids must be an array, got map[string]interface {}"},
+		{name: "whitespace_padded_token_ids", tokenIDs: " [ 1 , 2 ] "},
 		{name: "over_limit", tokenIDs: `[1,2,3]`, maxTokens: 2, wantErr: "too many total tokens: got 3, max 2"},
+		{name: "over_limit_beats_bad_element", tokenIDs: `[1,2,"x"]`, maxTokens: 2, wantErr: "too many total tokens"},
+		// Malformed raw bytes cannot arrive from the handler, which only
+		// forwards valid JSON; an in-process caller constructing them gets
+		// the parse error rather than a not-an-array error.
+		{name: "malformed_token_ids", tokenIDs: `[1,2`, wantErr: "unexpected end of JSON array of token ids"},
 	}
 	for _, tc := range generate {
 		t.Run(tc.name, func(t *testing.T) {

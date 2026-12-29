@@ -681,16 +681,18 @@ func extractTokenIDs(raw any) ([]uint32, error) {
 		return nil, fmt.Errorf("token_ids is required: %w", pipeline.ErrBadRequest)
 	}
 	if msg, ok := raw.(json.RawMessage); ok {
-		n, isArray := reqcommon.JSONArrayLen(msg)
-		if !isArray {
+		// Parse is the only scan here: non-array is settled by the first byte
+		// and empty by a zero-length result. Counting first would rescan the
+		// whole array; the generate path counts only to enforce its limit.
+		if i := reqcommon.SkipJSONSpace(msg, 0); i >= len(msg) || msg[i] != '[' {
 			return nil, fmt.Errorf("token_ids must be an array, got %s: %w", reqcommon.RawJSONTypeName(msg), pipeline.ErrBadRequest)
-		}
-		if n == 0 {
-			return nil, fmt.Errorf("token_ids must not be empty: %w", pipeline.ErrBadRequest)
 		}
 		ids, err := reqcommon.ParseTokenIDList(msg)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", err, pipeline.ErrBadRequest)
+		}
+		if len(ids) == 0 {
+			return nil, fmt.Errorf("token_ids must not be empty: %w", pipeline.ErrBadRequest)
 		}
 		return ids, nil
 	}
