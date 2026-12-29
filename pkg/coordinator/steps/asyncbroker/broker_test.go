@@ -293,6 +293,19 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			wantErr: "tenant_header must differ from mode_header",
 		},
 		{
+			name:    "tenant_header equals objective header",
+			mutate:  func(p map[string]any) { p["tenant_header"] = "X-LLM-D-Inference-Objective" },
+			wantErr: "tenant_header must differ from objective_header",
+		},
+		{
+			name: "tenant_header equals custom objective header",
+			mutate: func(p map[string]any) {
+				p["objective_header"] = "x-custom-objective"
+				p["tenant_header"] = "X-Custom-Objective"
+			},
+			wantErr: "tenant_header must differ from objective_header",
+		},
+		{
 			name:    "tenant_header equals fairness header",
 			mutate:  func(p map[string]any) { p["tenant_header"] = "x-llm-d-inference-fairness-id" },
 			wantErr: "tenant_header must differ from fairness_header",
