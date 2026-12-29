@@ -1580,6 +1580,12 @@ func TestExtractUsageParity(t *testing.T) {
 		{name: "object cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":{}}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
 		{name: "negative cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":-1}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
 		{name: "fractional cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":1.5}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
+		{name: "negative input contributes nothing", body: `{"usage":{"input_tokens":-5,"output_tokens":1,"cache_creation_input_tokens":3}}`, want: &request.Usage{PromptTokens: 3, CompletionTokens: 1, TotalTokens: 4}},
+		{name: "negative string input contributes nothing", body: `{"usage":{"input_tokens":"-5","output_tokens":1}}`, want: &request.Usage{CompletionTokens: 1, TotalTokens: 1}},
+		{name: "negative cache creation contributes nothing", body: `{"usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":-3}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "negative output contributes nothing", body: `{"usage":{"input_tokens":5,"output_tokens":-1}}`, want: &request.Usage{PromptTokens: 5, TotalTokens: 5}},
+		{name: "duplicate count object then scalar last wins", body: `{"usage":{"input_tokens":{"a":1},"input_tokens":5,"output_tokens":1}}`, want: &request.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6}},
+		{name: "duplicate count scalar then object contributes nothing", body: `{"usage":{"input_tokens":5,"input_tokens":{"a":1},"output_tokens":1}}`, want: &request.Usage{CompletionTokens: 1, TotalTokens: 1}},
 		{name: "null cache read has no details", body: `{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":null}}`, want: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}},
 	}
 	for _, tt := range tests {
