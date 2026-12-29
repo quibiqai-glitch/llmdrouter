@@ -694,3 +694,281 @@ func TestCloneRequestWithBodyReplaysBody(t *testing.T) {
 		}
 	}
 }
+
+// bodyAsJSON reads the whole inference request body on every
+// prefill/decode connector path. The content string pads the body to
+// the named size; a long prompt is the representative large case.
+func BenchmarkBodyAsJSON(b *testing.B) {
+	for _, size := range []int{1 << 10, 64 << 10, 1 << 20} {
+		b.Run(sizeName(size), func(b *testing.B) {
+			body := []byte(`{"model":"m","messages":[{"role":"user","content":"` +
+				strings.Repeat("a", size) + `"}]}`)
+			rc := &resetReadCloser{Reader: bytes.NewReader(body)}
+			req := &http.Request{Body: rc, ContentLength: int64(len(body))}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				rc.Reset(body)
+				raw, _, err := bodyAsJSON(req)
+				if err != nil || len(raw) != len(body) {
+					b.Fatalf("bodyAsJSON = %d bytes, err %v", len(raw), err)
+				}
+			}
+		})
+	}
+}
+
+func sizeName(size int) string {
+	switch size {
+	case 1 << 10:
+		return "1KiB"
+	case 64 << 10:
+		return "64KiB"
+	default:
+		return "1MiB"
+	}
+}
+
+type resetReadCloser struct{ *bytes.Reader }
+
+func (resetReadCloser) Close() error { return nil }
+
+// A false or absent Content-Length must not size the body buffer:
+// readBody bounds the presize, so bodyAsJSON still reads the body.
+func TestBodyAsJSONIgnoresFalseContentLength(t *testing.T) {
+	for _, contentLength := range []int64{math.MaxInt64, -1, 1} {
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"model":"m"}`))
+		r.ContentLength = contentLength
+		raw, parsed, err := bodyAsJSON(r)
+		if err != nil {
+			t.Fatalf("ContentLength %d: %v", contentLength, err)
+		}
+		model, _ := parsed["model"].(json.RawMessage)
+		if string(raw) != `{"model":"m"}` || string(model) != `"m"` {
+			t.Errorf("ContentLength %d: raw %q parsed %v", contentLength, raw, parsed)
+		}
+	}
+}
+
+// exactSizeJSON returns a valid JSON object of exactly n bytes.
+func exactSizeJSON(n int) string {
+	const prefix = `{"model":"m","content":"`
+	const suffix = `"}`
+	return prefix + strings.Repeat("a", n-len(prefix)-len(suffix)) + suffix
+}
+
+func presizeRequest(body io.Reader, contentLength int64) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/", body)
+	r.ContentLength = contentLength
+	return r
+}
+
+// The 4MiB bound is on the presize reserve, never on the body: a body at
+// or past the bound, or one that overruns its Content-Length, still reads
+// in full. cap(raw) pins the reserve because the reserve is the mechanism
+// and its security bound; the fallback side is pinned only by inequality.
+func TestReadBodyPresizeBoundary(t *testing.T) {
+	const maxPresize = 4 << 20
+	small := `{"model":"m"}`
+	tests := []struct {
+		name          string
+		contentLength int64
+		body          string
+		wantCap       int
+		maxCap        int
+	}{
+		{name: "presize_at_bound_with_small_body", contentLength: maxPresize, body: small, wantCap: maxPresize + bytes.MinRead},
+		{name: "no_presize_above_bound_with_small_body", contentLength: maxPresize + 1, body: small, maxCap: 1 << 20},
+		{name: "exact_bound_body", contentLength: maxPresize, body: exactSizeJSON(maxPresize), wantCap: maxPresize + bytes.MinRead},
+		{name: "above_bound_body_read_in_full", contentLength: maxPresize + 1, body: exactSizeJSON(maxPresize + 1)},
+		{name: "underdeclared_at_bound", contentLength: maxPresize - 1, body: exactSizeJSON(maxPresize)},
+		{name: "overrun_past_bound", contentLength: maxPresize, body: exactSizeJSON(maxPresize + 1)},
+		{name: "short_body_at_bound", contentLength: maxPresize, body: exactSizeJSON(maxPresize - 1), wantCap: maxPresize + bytes.MinRead},
+		{name: "zero_content_length_large_body", contentLength: 0, body: exactSizeJSON(1 << 20)},
+		{name: "absent_content_length_large_body", contentLength: -1, body: exactSizeJSON(1 << 20)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, parsed, err := bodyAsJSON(presizeRequest(strings.NewReader(tt.body), tt.contentLength))
+			if err != nil {
+				t.Fatalf("bodyAsJSON: %v", err)
+			}
+			model, _ := parsed["model"].(json.RawMessage)
+			if len(raw) != len(tt.body) || raw[len(raw)-1] != '}' || string(model) != `"m"` {
+				t.Errorf("bodyAsJSON = %d bytes, model %v, want %d bytes", len(raw), parsed["model"], len(tt.body))
+			}
+			if tt.wantCap != 0 && cap(raw) != tt.wantCap {
+				t.Errorf("cap(raw) = %d, want %d", cap(raw), tt.wantCap)
+			}
+			if tt.maxCap != 0 && cap(raw) >= tt.maxCap {
+				t.Errorf("cap(raw) = %d, want < %d (no reserve above the bound)", cap(raw), tt.maxCap)
+			}
+		})
+	}
+}
+
+type chunkedBodyReader struct {
+	reader io.Reader
+	chunk  int
+}
+
+func (r *chunkedBodyReader) Read(p []byte) (int, error) {
+	if len(p) > r.chunk {
+		p = p[:r.chunk]
+	}
+	return r.reader.Read(p)
+}
+
+// Chunk boundaries around bytes.MinRead must not grow the presized buffer
+// or lose bytes.
+func TestReadBodyChunkedPresize(t *testing.T) {
+	for _, size := range []int{1 << 20, 4 << 20} {
+		for _, chunk := range []int{bytes.MinRead - 1, bytes.MinRead, bytes.MinRead + 1} {
+			body := exactSizeJSON(size)
+			raw, err := readBody(presizeRequest(
+				&chunkedBodyReader{reader: strings.NewReader(body), chunk: chunk}, int64(size)))
+			if err != nil {
+				t.Fatalf("size %d chunk %d: %v", size, chunk, err)
+			}
+			if !bytes.Equal(raw, []byte(body)) {
+				t.Errorf("size %d chunk %d: read %d bytes, want %d exact", size, chunk, len(raw), size)
+			}
+			if cap(raw) != size+bytes.MinRead {
+				t.Errorf("size %d chunk %d: cap(raw) = %d, want %d", size, chunk, cap(raw), size+bytes.MinRead)
+			}
+		}
+	}
+}
+
+var errScriptedRead = errors.New("scripted read failure")
+
+// scriptedBodyReader yields data, then fails; with together it returns the
+// data and the failure from the same Read call.
+type scriptedBodyReader struct {
+	data     string
+	together bool
+	done     bool
+}
+
+func (r *scriptedBodyReader) Read(p []byte) (int, error) {
+	if r.done || r.data == "" {
+		return 0, errScriptedRead
+	}
+	r.done = true
+	n := copy(p, r.data)
+	if r.together {
+		return n, errScriptedRead
+	}
+	return n, nil
+}
+
+// Both the presize and fallback paths surface a read failure the same
+// way: unwrapped from readBody, wrapped by bodyAsJSON with the partial
+// body discarded.
+func TestBodyAsJSONReadErrors(t *testing.T) {
+	const maxPresize = 4 << 20
+	tests := []struct {
+		name          string
+		contentLength int64
+		data          string
+		together      bool
+	}{
+		{name: "presize_partial_then_error", contentLength: 100, data: "partial"},
+		{name: "fallback_above_bound_partial_then_error", contentLength: maxPresize + 1, data: "partial"},
+		{name: "fallback_absent_length_partial_then_error", contentLength: -1, data: "partial"},
+		{name: "presize_error_at_byte_zero", contentLength: maxPresize},
+		{name: "presize_data_with_error", contentLength: 100, data: "partial", together: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := readBody(presizeRequest(
+				&scriptedBodyReader{data: tt.data, together: tt.together}, tt.contentLength))
+			if !errors.Is(err, errScriptedRead) {
+				t.Errorf("readBody err = %v, want scripted read failure", err)
+			}
+			raw, parsed, err := bodyAsJSON(presizeRequest(
+				&scriptedBodyReader{data: tt.data, together: tt.together}, tt.contentLength))
+			if raw != nil || parsed != nil {
+				t.Errorf("bodyAsJSON = %q, %v, want nil, nil", raw, parsed)
+			}
+			if !errors.Is(err, errScriptedRead) || errors.Is(err, errInvalidJSON) {
+				t.Errorf("bodyAsJSON err = %v, want wrapped read failure", err)
+			}
+			if err == nil || !strings.Contains(err.Error(), "failed to read request body") {
+				t.Errorf("bodyAsJSON err = %v, want read failure context", err)
+			}
+		})
+	}
+}
+
+// Garbage at or past the bound is a decode failure, not a read failure,
+// and an empty body is invalid JSON on both paths.
+func TestBodyAsJSONInvalidAndEmptyAtBound(t *testing.T) {
+	const maxPresize = 4 << 20
+	for _, size := range []int{maxPresize, maxPresize + 1} {
+		raw, parsed, err := bodyAsJSON(presizeRequest(
+			strings.NewReader(strings.Repeat("x", size)), int64(size)))
+		if raw != nil || parsed != nil || !errors.Is(err, errInvalidJSON) {
+			t.Errorf("size %d: bodyAsJSON = %d bytes, %v, err %v, want invalid JSON", size, len(raw), parsed, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "failed to read request body") {
+			t.Errorf("size %d: err = %v, want decode failure only", size, err)
+		}
+	}
+	for _, contentLength := range []int64{0, maxPresize} {
+		raw, err := readBody(presizeRequest(strings.NewReader(""), contentLength))
+		if err != nil || len(raw) != 0 {
+			t.Errorf("ContentLength %d: readBody = %q, err %v, want empty", contentLength, raw, err)
+		}
+		if _, _, err := bodyAsJSON(presizeRequest(strings.NewReader(""), contentLength)); !errors.Is(err, errInvalidJSON) {
+			t.Errorf("ContentLength %d: bodyAsJSON err = %v, want invalid JSON", contentLength, err)
+		}
+	}
+}
+
+type closeCountingBody struct {
+	io.Reader
+	closes *int
+}
+
+func (b closeCountingBody) Close() error {
+	*b.closes++
+	return nil
+}
+
+// bodyAsJSON closes the body exactly once on every outcome; readBody
+// alone never closes it.
+func TestBodyAsJSONClosesBodyOnce(t *testing.T) {
+	tests := []struct {
+		name string
+		body io.Reader
+	}{
+		{name: "success", body: strings.NewReader(`{"model":"m"}`)},
+		{name: "read_error", body: &scriptedBodyReader{data: "partial"}},
+		{name: "invalid_JSON", body: strings.NewReader("x")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			closes := 0
+			r := &http.Request{
+				Body:          closeCountingBody{Reader: tt.body, closes: &closes},
+				ContentLength: 100,
+			}
+			_, _, _ = bodyAsJSON(r)
+			if closes != 1 {
+				t.Errorf("closes = %d, want 1", closes)
+			}
+		})
+	}
+	closes := 0
+	r := &http.Request{
+		Body:          closeCountingBody{Reader: strings.NewReader(`{"model":"m"}`), closes: &closes},
+		ContentLength: 13,
+	}
+	if _, err := readBody(r); err != nil {
+		t.Fatal(err)
+	}
+	if closes != 0 {
+		t.Errorf("readBody closes = %d, want 0", closes)
+	}
+}

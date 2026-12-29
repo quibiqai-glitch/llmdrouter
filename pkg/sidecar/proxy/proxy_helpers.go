@@ -282,7 +282,7 @@ func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 func bodyAsJSON(r *http.Request) ([]byte, map[string]any, error) {
 	defer r.Body.Close()
-	raw, err := io.ReadAll(r.Body)
+	raw, err := readBody(r)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read request body: %w", err)
 	}
