@@ -1335,6 +1335,11 @@ and the one role, and fullnameOverride cleared.
 {{- $role := index .root.Values.router.coordinator.roles .role -}}
 {{- $router := deepCopy .root.Values.router -}}
 {{- $_ := set $router "fullnameOverride" "" -}}
+{{- /* Thread the release-level proxy identity before it is forced off below:
+       the per-role NetworkPolicy scopes ext_proc/health to those pods. */ -}}
+{{- $_ = set $router "releaseProxyName" (include "llm-d-router.proxyName" .root) -}}
+{{- $_ = set $router "releaseProxyMode" (include "llm-d-router.proxyMode" .root) -}}
+{{- $_ = set $router "releaseProxyEnabled" (dig "enabled" false (include "llm-d-router.proxy" .root | fromYaml)) -}}
 {{- /* merge drops a false value, so set each key. */ -}}
 {{- $proxy := $router.proxy | default dict -}}
 {{- $_ = set $proxy "enabled" false -}}

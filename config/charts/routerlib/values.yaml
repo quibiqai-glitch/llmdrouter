@@ -65,6 +65,26 @@ epp:
       refreshInterval: 100ms
       # Most endpoints with peer values under one state key. 0 uses the default, 16384.
       maxEntriesPerKey: 0
+      # NetworkPolicy for the EPP pods, rendered only with type=p2p. Empty
+      # keeps the defaults: enabled, no extraIngress, and the chart default
+      # for appPortsFromAnySource. Set enabled=false to render no policy,
+      # extraIngress to a list of ingress rules appended verbatim (any other
+      # shape fails the render), and appPortsFromAnySource=false in the
+      # linked and gateway charts to allow the application ports only
+      # through extraIngress. Reachable from any source by default: the
+      # linked port and metrics (linked chart); ext_proc, gRPC health and
+      # metrics (gateway chart); the proxy ports and metrics with ext_proc
+      # and gRPC health scoped to the proxy pods (standalone sidecar), or
+      # metrics only with ext_proc and gRPC health scoped to the proxy pods
+      # (standalone service mode and perRole topology). With the standalone
+      # proxy disabled, or appPortsFromAnySource=true, ext_proc and gRPC
+      # health are reachable from any source. Ports not allowed by this
+      # policy are blocked where the CNI enforces NetworkPolicy; allow
+      # additional sources through extraIngress. Egress is unrestricted.
+      # The policy restricts
+      # traffic only where the CNI enforces NetworkPolicy, and peer pods
+      # are same-namespace only.
+      networkPolicy: {}
     redis:
       address: ""
       db: 0
