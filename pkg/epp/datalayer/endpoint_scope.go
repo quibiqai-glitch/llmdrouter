@@ -180,9 +180,17 @@ func (e *ScopedEndpoint) Index() int { return int(e.index) }
 func (e *ScopedEndpoint) Unwrap() fwksched.Endpoint { return e.inner }
 
 func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
-	allowed, active := e.scope.checkPut(key, uint64(e.generation))
-	if !active {
+	// The check is inlined here rather than called through checkPut: this
+	// runs on every candidate endpoint, and the spec/generation loads plus
+	// the map lookup are the whole cost. The spec loads before the
+	// generation check, as in checkPut.
+	spec := e.scope.spec.Load()
+	if e.scope.generation.Load() != uint64(e.generation) {
 		return
+	}
+	allowed := false
+	if spec != nil {
+		_, allowed = spec.allowedPut[key]
 	}
 	if !allowed {
 		e.scope.reject(metrics.DataScopeAccessWrite, key, uint64(e.generation),
@@ -193,9 +201,13 @@ func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
 }
 
 func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
-	allowed, active := e.scope.checkGet(key, uint64(e.generation))
-	if !active {
+	spec := e.scope.spec.Load()
+	if e.scope.generation.Load() != uint64(e.generation) {
 		return nil, false
+	}
+	allowed := false
+	if spec != nil {
+		_, allowed = spec.allowedGet[key]
 	}
 	if !allowed {
 		e.scope.reject(metrics.DataScopeAccessRead, key, uint64(e.generation),
@@ -209,9 +221,13 @@ func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 // endpoint supports Peek. Callers must not mutate the result. Falls back to
 // Get otherwise.
 func (e *ScopedEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
-	allowed, active := e.scope.checkGet(key, uint64(e.generation))
-	if !active {
+	spec := e.scope.spec.Load()
+	if e.scope.generation.Load() != uint64(e.generation) {
 		return nil, false
+	}
+	allowed := false
+	if spec != nil {
+		_, allowed = spec.allowedGet[key]
 	}
 	if !allowed {
 		e.scope.reject(metrics.DataScopeAccessRead, key, uint64(e.generation),
@@ -272,12 +288,13 @@ func (s *invocationScope) reject(access string, key fwkplugin.DataKey, generatio
 // Keys returns only the declared keys that are present, so enumeration cannot
 // be used to discover an attribute the plugin may not read.
 func (e *ScopedEndpoint) Keys() []fwkplugin.DataKey {
-	if !e.scope.active(uint64(e.generation)) {
+	spec := e.scope.spec.Load()
+	if e.scope.generation.Load() != uint64(e.generation) || spec == nil {
 		return nil
 	}
 	var keys []fwkplugin.DataKey
 	for _, key := range e.inner.Keys() {
-		if allowed, _ := e.scope.checkGet(key, uint64(e.generation)); allowed {
+		if _, allowed := spec.allowedGet[key]; allowed {
 			keys = append(keys, key)
 		}
 	}
