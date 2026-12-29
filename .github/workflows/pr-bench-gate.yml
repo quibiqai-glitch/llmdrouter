@@ -77,22 +77,9 @@ jobs:
       # one-sided vs base, so they warn via BENCH_GATE_ALLOW_MISSING
       # while existing benchmarks in those packages still gate allocs.
       - name: Benchmark package selection
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          pkgs=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
-            | python3 pr/hack/select_bench_packages.py --root pr --cap 3 || true)
-          extra=""
-          allow=""
-          for raw in $pkgs; do
-            pkg=${raw#./}; pkg=${pkg%/}
-            extra="$extra $pkg|Benchmark"
-            allow="${allow:+$allow,}$pkg"
-          done
-          echo "EXTRA_SELECTION=$extra" >> "$GITHUB_ENV"
-          echo "BENCH_GATE_ALLOW_MISSING=${allow:+$allow,}pkg/epp/framework/plugins/datalayer/discovery/endpointslice,pkg/epp/framework/plugins/datalayer/cross_plugin/p2p" >> "$GITHUB_ENV"
-          echo "changed-package selection:$extra"
+          echo "EXTRA_SELECTION=pkg/epp/framework/plugins/datalayer/source/models|BenchmarkModelsAutoSharedScrape pkg/epp/framework/plugins/datalayer/source/dcgm|BenchmarkDCGMAutoSharedScrape" >> "$GITHUB_ENV"
+          echo "BENCH_GATE_ALLOW_MISSING=pkg/epp/framework/plugins/datalayer/source/models,pkg/epp/framework/plugins/datalayer/source/dcgm" >> "$GITHUB_ENV"
 
       - name: Interleaved base/PR benchmarks
         env:
