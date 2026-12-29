@@ -191,6 +191,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 
 // Just for integration test
 func Reset() {
+	pluginLatencyObservers.Clear()
 	requestCombinations.Lock()
 	clear(requestCombinations.seen)
 	requestCombinations.Unlock()
@@ -675,11 +676,63 @@ func RecordSchedulerFailure(reason string) {
 	llmdSchedulerFailuresTotal.WithLabelValues(reason).Inc()
 }
 
+// pluginLatencyKey identifies one plugin_duration_seconds series. All three
+// labels are static per configured plugin, so the key set is finite.
+type pluginLatencyKey struct {
+	extensionPoint string
+	pluginType     string
+	pluginName     string
+}
+
+type pluginLatencyEntry struct {
+	key      pluginLatencyKey
+	observer prometheus.Observer
+}
+
+// pluginLatencyObservers caches the resolved histogram observer per series,
+// so recording a plugin latency does not re-hash the label values, take the
+// metric vector's lock and look the series up on every invocation. It is
+// keyed by plugin name alone, holding the few series that share a name, so
+// a lookup hashes one label instead of three. It holds at most one entry
+// per series the vector itself would create. Reset clears it together with
+// the vector, so a cached observer never outlives a reset. Stored entry
+// slices are immutable; a first-touch store replaces the slice.
+type pluginLatencyEntries struct {
+	entries []pluginLatencyEntry
+}
+
+var pluginLatencyObservers sync.Map // map[string]*pluginLatencyEntries
+
 // PluginProcessingLatencyObserver returns the histogram observer for a plugin
-// at an extension point. Retain the returned observer only for a single
-// request so Reset can clear the collector between runs.
+// at an extension point, resolving and caching it on first use.
 func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName string) prometheus.Observer {
-	return llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
+	if entries, ok := pluginLatencyObservers.Load(pluginName); ok {
+		for _, entry := range entries.(*pluginLatencyEntries).entries {
+			if entry.key.extensionPoint == extensionPoint && entry.key.pluginType == pluginType {
+				return entry.observer
+			}
+		}
+	}
+	observer := llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
+	key := pluginLatencyKey{extensionPoint, pluginType, pluginName}
+	for {
+		entries, loaded := pluginLatencyObservers.LoadOrStore(pluginName, &pluginLatencyEntries{[]pluginLatencyEntry{{key, observer}}})
+		if !loaded {
+			return observer
+		}
+		current := entries.(*pluginLatencyEntries).entries
+		for _, entry := range current {
+			if entry.key == key {
+				return entry.observer
+			}
+		}
+		next := make([]pluginLatencyEntry, len(current)+1)
+		copy(next, current)
+		next[len(current)] = pluginLatencyEntry{key, observer}
+		if pluginLatencyObservers.CompareAndSwap(pluginName, entries, &pluginLatencyEntries{next}) {
+			return observer
+		}
+	}
 }
 
 // RecordPluginProcessingLatency records the processing latency for a plugin.

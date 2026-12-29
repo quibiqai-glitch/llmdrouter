@@ -38,6 +38,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/loraaffinity"
 	schedprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // BenchmarkSchedule measures the per-request cost of the scheduler hot path
@@ -106,6 +107,9 @@ func BenchmarkSchedule(b *testing.B) {
 	for _, n := range []int{5, 25, 100} {
 		endpoints := makeBenchmarkEndpoints(n)
 		b.Run(fmt.Sprintf("endpoints=%d", n), func(b *testing.B) {
+			// Start from clean metric state so series creation and any
+			// observer caching are in the same state for every fleet size.
+			metrics.Reset()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
