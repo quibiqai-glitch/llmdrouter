@@ -33,7 +33,7 @@ Both teams send more requests than the pool can serve, so requests queue in the 
 2.  **Picking**: `Pick` serves the active flow with the smallest virtual service. Among flows with equal virtual service, the one whose head request has waited longest wins. Head wait does not otherwise affect the ranking.
 3.  **No idle credit**: Each band keeps a minimum virtual service, set to the virtual service of the flow it last picked (the smallest among the flows competing at that pick). Before ranking, any candidate below it is raised to it. A flow that stayed backlogged is already at or ahead of it. A flow that was idle, or is new, rejoins level with the band instead of arriving with credit for the time it was absent, so it cannot take every dispatch in a burst on return. A flow that used capacity while others were idle is not penalized for it afterwards.
 4.  **Weight resolution**: The weight is looked up in the `flowWeights` table by the flow's fairness ID, falling back to `defaultFlowWeight` for any ID the table does not name. Requests carry no weight.
-5.  **Pruning**: Flows idle beyond `idleTtlSeconds` are swept out, at most once per `sweepSeconds`, on the `Pick` path. The policy owns no goroutine. A pruned flow that returns starts at the band's minimum virtual service.
+5.  **Pruning**: Flows idle beyond `idleTtlSeconds` are swept out, at most once per `sweepSeconds`. A `Pick` that finds a sweep due starts it in the background, so the sweep never stalls dispatch; at most one sweep runs at a time, and a flow that returns while a sweep is running is never deleted under it. A pruned flow that returns starts at the band's minimum virtual service.
 
 ## Unit of Fairness
 
