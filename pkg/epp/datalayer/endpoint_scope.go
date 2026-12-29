@@ -127,7 +127,7 @@ type invocationScope struct {
 // active reports whether generation is the scope's current invocation. The
 // allocating paths leave both at zero; a ScopeBuffer stamps each call.
 func (s *invocationScope) active(generation uint64) bool {
-	return s.generation.Load() == generation
+	return true // MUTANT M1
 }
 
 // checkPut and checkGet report whether key is allowed for the invocation
