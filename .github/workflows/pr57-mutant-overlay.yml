@@ -1,0 +1,64 @@
+name: PR57 Mutant Overlay
+on:
+  push:
+    branches: [agent/pr57-mutant-overlay]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mutants:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Baseline and mutants
+        run: |
+          python3 - <<'PY'
+          import subprocess, pathlib, sys
+          p = pathlib.Path("pkg/epp/framework/plugins/requesthandling/parsers/anthropic/anthropic.go")
+          orig = p.read_text()
+          pkg = "./pkg/epp/framework/plugins/requesthandling/parsers/anthropic/"
+          def run():
+              r = subprocess.run(["go","test",pkg,"-run","TestExtractUsage","-count=1","-timeout=3m"],capture_output=True,text=True)
+              tail = [l for l in (r.stdout+r.stderr).splitlines() if "FAIL" in l or "ok " in l or "---" in l][-6:]
+              return r.returncode, " | ".join(tail)
+          mutants = [
+           ("M01-no-reset-duplicate-merge", "*v = usageCounts{present: true}", "v.present = true"),
+           ("M02-drop-object-check", "if !envelope.Usage.present || !envelope.Usage.object {", "if !envelope.Usage.present {"),
+           ("M03-swap-cache-read-creation", "tokens.addCounts(envelope.Usage.input, envelope.Usage.cacheRead, envelope.Usage.cacheCreation)", "tokens.addCounts(envelope.Usage.input, envelope.Usage.cacheCreation, envelope.Usage.cacheRead)"),
+           ("M04-output-from-input", "usagecommon.Count(envelope.Usage.output)", "usagecommon.Count(envelope.Usage.input)"),
+           ("M05-case-insensitive-envelope", "request.UnmarshalExactCase(responseBytes, &envelope)", "json.Unmarshal(responseBytes, &envelope)"),
+           ("M06-total-drop-completion", "usage.CompletionTokens, _ = usagecommon.Count(envelope.Usage.output)\n\tusage.TotalTokens = usage.PromptTokens + usage.CompletionTokens", "usage.CompletionTokens, _ = usagecommon.Count(envelope.Usage.output)\n\tusage.TotalTokens = usage.PromptTokens"),
+           ("M07-hasread-unconditional", "if read, ok := usagecommon.Count(cacheRead); ok {", "if read, ok := usagecommon.Count(cacheRead); ok || true {"),
+           ("M08-present-never-set", "*v = usageCounts{present: true}", "*v = usageCounts{}"),
+           ("M09-negative-input-accepted", "if n, _ := usagecommon.Count(input); n > 0 {", "if n, _ := usagecommon.Count(input); n != 0 {"),
+           ("M10-nonobject-not-decoded", "return jsonv2.UnmarshalDecode(dec, &raw)", "_ = raw; return dec.SkipValue()"),
+           ("M11-target-not-cleared", "\t\t*target = nil\n", ""),
+           ("M12-creation-negative-accepted", "if creation, _ := usagecommon.Count(cacheCreation); creation > 0 {", "if creation, _ := usagecommon.Count(cacheCreation); creation != 0 {"),
+          ]
+          lines=[]
+          rc,tail = run(); lines.append(f"BASELINE rc={rc} {tail}"); print(lines[-1],flush=True)
+          if rc!=0:
+              pathlib.Path("mutants.md").write_text("\n".join(lines)); sys.exit(1)
+          for name,old,new in mutants:
+              assert orig.count(old)==1, (name, orig.count(old))
+              p.write_text(orig.replace(old,new))
+              rc,tail = run()
+              verdict = "KILLED" if rc!=0 else "SURVIVED"
+              lines.append(f"{name} {verdict} rc={rc} {tail}"); print(lines[-1],flush=True)
+              p.write_text(orig)
+          pathlib.Path("mutants.md").write_text("\n".join(lines)+"\n")
+          PY
+          cat mutants.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: pr57-mutants
+          path: mutants.md
