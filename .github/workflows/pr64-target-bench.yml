@@ -1,0 +1,41 @@
+name: PR64 Target Bench
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  target-bench:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: agent/swarm-tokenizer-render-budget-bench, path: base, persist-credentials: false}
+      - uses: actions/checkout@v7
+        with: {ref: 67d30ae9a62c9630be7f1f9c61e3f749d6f6f297, path: head, persist-credentials: false}
+      - uses: actions/setup-go@v7
+        with: {go-version-file: head/go.mod}
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
+      - name: A/A and A/B target rows
+        run: |
+          PKG=./pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/
+          for side in base head; do
+            (cd $side && go test -run '^$' -bench '^BenchmarkRenderOnlyBudget$' -benchmem -count=10 -benchtime=100ms $PKG) > $side.txt 2>&1 || { cat $side.txt; exit 1; }
+          done
+          (cd base && go test -run '^$' -bench '^BenchmarkRenderOnlyBudget$' -benchmem -count=10 -benchtime=100ms $PKG) > base2.txt 2>&1 || { cat base2.txt; exit 1; }
+          echo '## A/A (bench branch vs itself)' > summary.md
+          ~/go/bin/benchstat base.txt base2.txt >> summary.md || true
+          echo '## A/B (bench-only base vs PR head)' >> summary.md
+          ~/go/bin/benchstat base.txt head.txt >> summary.md || true
+          cat summary.md >> $GITHUB_STEP_SUMMARY
+          cat base.txt head.txt
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: pr64-target-bench
+          path: |
+            base.txt
+            base2.txt
+            head.txt
+            summary.md
