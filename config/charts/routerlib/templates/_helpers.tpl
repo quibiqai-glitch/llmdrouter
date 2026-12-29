@@ -209,12 +209,63 @@ of one coordinator role. Reads router.proxy directly, because llm-d-router.proxy
 {{- end -}}
 {{- end -}}
 
+{{- define "llm-d-router.epp.validatedPort" -}}
+{{- $portStr := "" -}}
+{{- if not (kindIs "invalid" .value) -}}
+{{- $portStr = trim (toString .value) -}}
+{{- end -}}
+{{- if eq $portStr "" -}}
+{{- .default -}}
+{{- else -}}
+  {{- if not (regexMatch "^[0-9]+$" $portStr) -}}
+    {{- fail (printf "%s must be numeric, got %q" .source $portStr) -}}
+  {{- end -}}
+  {{- $port := atoi $portStr -}}
+  {{- if or (lt $port 1) (gt $port 65535) -}}
+    {{- fail (printf "%s must be between 1 and 65535, got %d" .source $port) -}}
+  {{- end -}}
+  {{- $port -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "llm-d-router.epp.extProcPort" -}}
 {{- $flags := .Values.router.epp.flags | default dict -}}
+{{- $flagPort := "" -}}
 {{- if hasKey $flags "grpc-port" -}}
-{{- index $flags "grpc-port" -}}
+{{- $rawFlagPort := index $flags "grpc-port" -}}
+{{- if not (kindIs "invalid" $rawFlagPort) -}}
+{{- $flagPort = trim (toString $rawFlagPort) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $flagPort "" -}}
+{{- include "llm-d-router.epp.validatedPort" (dict "value" $flagPort "source" ".Values.router.epp.flags.grpc-port" "default" 9002) -}}
 {{- else -}}
-{{- .Values.router.epp.extProcPort | default 9002 -}}
+{{- include "llm-d-router.epp.validatedPort" (dict "value" .Values.router.epp.extProcPort "source" ".Values.router.epp.extProcPort" "default" 9002) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.grpcHealthPort" -}}
+{{- $flags := .Values.router.epp.flags | default dict -}}
+{{- $flagPort := "" -}}
+{{- if hasKey $flags "grpc-health-port" -}}
+{{- $rawFlagPort := index $flags "grpc-health-port" -}}
+{{- if not (kindIs "invalid" $rawFlagPort) -}}
+{{- $flagPort = trim (toString $rawFlagPort) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $flagPort "" -}}
+{{- include "llm-d-router.epp.validatedPort" (dict "value" $flagPort "source" ".Values.router.epp.flags.grpc-health-port" "default" 9003) -}}
+{{- else -}}
+{{- include "llm-d-router.epp.validatedPort" (dict "value" .Values.router.epp.grpcHealthPort "source" ".Values.router.epp.grpcHealthPort" "default" 9003) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.validations.epp.ports" -}}
+{{- $extProcPort := include "llm-d-router.epp.extProcPort" . | int -}}
+{{- $grpcHealthPort := include "llm-d-router.epp.grpcHealthPort" . | int -}}
+{{- $metricsPort := include "llm-d-router.epp.metricsPort" . | int -}}
+{{- if or (eq $extProcPort $grpcHealthPort) (eq $extProcPort $metricsPort) (eq $grpcHealthPort $metricsPort) -}}
+  {{- fail (printf "EPP built-in ports must differ (grpc=%d, grpc-health=%d, metrics=%d); two listeners cannot bind one port" $extProcPort $grpcHealthPort $metricsPort) -}}
 {{- end -}}
 {{- end -}}
 
@@ -864,6 +915,7 @@ true
 {{- end -}}
 
 {{- define "llm-d-router.validations.epp" -}}
+{{- include "llm-d-router.validations.epp.ports" . }}
 {{- include "llm-d-router.validations.deprecations" . }}
 {{- include "llm-d-router.validations.epp.haMode" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}

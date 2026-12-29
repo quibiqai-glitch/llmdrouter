@@ -20,7 +20,7 @@ if ((BASH_VERSINFO[0] < 4)); then
   exit 1
 fi
 
-SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
+SCRIPT_ROOT=$(dirname "${BASH_SOURCE[0]}")/..
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
 GIE_VERSION="${GIE_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api-inference-extension" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
@@ -1014,7 +1014,8 @@ verify_caller_auth_validation_failure "a callerAuth value that is not a map" --s
 echo "Caller-auth validation checks passed."
 
 echo "Verifying coordinator validations..."
-coordinator_args=(${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth)
+read -ra coordinator_args <<<"${coordinator_base_flags}"
+coordinator_args+=(--set router.callerAuth.secretName=caller-auth)
 render_coordinator() {
   "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
     "${coordinator_args[@]}" "$@" || { echo "Coordinator render failed: $*" >&2; exit 1; }
@@ -1121,10 +1122,10 @@ output=$(render_coordinator --set router.coordinator.gatewayPort=9500 --set rout
 drain_count=$(grep -F 'active=$(' <<<"${output}")
 for counts in "0 0 0" "1 0 1" "0 2 2" "1 2 3" "0 - "; do
   IFS=' ' read -r client_count gateway_count expected <<<"${counts}"
-  stats="http.http-8081.downstream_rq_active: ${client_count}
+  export stats="http.http-8081.downstream_rq_active: ${client_count}
 http.http-9500.downstream_rq_active: ${gateway_count}
 http.admin.downstream_rq_active: 1"
-  active=unset
+  active="unset"
   eval "${drain_count}"
   if [ "${active}" != "${expected}" ]; then
     echo "graceful drain with client and gateway requests '${client_count} ${gateway_count}': expected '${expected}', got '${active}'"
@@ -1235,7 +1236,8 @@ expect_reject llm-d-router-gateway 'add /v1/run to requestHandler.httpAllowedPat
   "${omni_stage_flags[@]}" "${custom_epp_flags[@]}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/run' > /dev/null || exit 1
 expect_reject llm-d-router-gateway 'is not a valid HTTPRoute name' \
   ${coordinator_gateway_flags} "${omni_stage_flags[@]}" --set 'router.coordinator.config.pipeline.steps[0].params.profile=Thinker_1'
-frontend_args=("${coordinator_args[@]}" ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc)
+read -ra frontend_flags <<<"${coordinator_frontend_flags}"
+frontend_args=("${coordinator_args[@]}" "${frontend_flags[@]}" --set router.coordinator.config.pipeline.worker_protocol=grpc)
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.enabled must be a boolean' "${coordinator_args[@]}" \
   --set-string router.coordinator.frontend.enabled=false
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.image.registry, repository and tag (or digest) are required' "${coordinator_args[@]}" \
@@ -1861,6 +1863,155 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   done
 done
 
+echo "Verifying EPP built-in ports validate range and collisions..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  epp_ports_output="${TEMP_DIR}/${chart}-epp-ports-render.yaml"
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.extProcPort=19002 --set router.epp.grpcHealthPort=19003 --set router.metricsPort=19090 \
+    > "${epp_ports_output}" || exit 1
+  # Per-reader assertions: each named reader must carry its own custom
+  # port, so a reader wired to a wrong port fails even when the correct
+  # port appears elsewhere in the render.
+  if ! awk '
+    function want(field, value) { pending_field = field; pending_value = value; pending_ttl = 3 }
+    /- name: grpc$/ { want("containerPort:", 19002) }
+    /- name: grpc-health$/ { health_ttl = 3 }
+    /- name: metrics$/ { want("containerPort:", 19090) }
+    /- name: grpc-ext-proc$/ { want("port:", 19002) }
+    /- name: http-metrics$/ { want("port:", 19090) }
+    /(startup|liveness|readiness)Probe:/ { probe = $1; probe_ttl = 3; probe_grpc = 0 }
+    /endpointPickerRef:/ { pool_ttl = 4 }
+    /--grpc-health-port$/ { health_arg = 1; next }
+    health_arg { if ($0 ~ /- "19003"$/) health_arg_ok = 1; health_arg = 0 }
+    /--grpc-port=19002$/ { grpc_arg_ok = 1 }
+    /--metrics-port=19090$/ { metrics_arg_ok = 1 }
+    {
+      if (pending_ttl > 0) {
+        if ($1 == pending_field) {
+          if ($2 != pending_value) bad = 1; else seen[pending_field pending_value] = 1
+          pending_ttl = 0
+        } else if (--pending_ttl == 0) bad = 1
+      }
+      if (health_ttl > 0) {
+        if ($1 == "containerPort:" || $1 == "port:") {
+          if ($2 != 19003) bad = 1
+          else if ($1 == "containerPort:") seen["containerPort:19003"] = 1
+          health_ttl = 0
+        } else if (--health_ttl == 0) bad = 1
+      }
+      # Only grpc-handler probes are EPP health readers; the standalone
+      # proxy sidecar has httpGet probes on its own port in the same render.
+      if (probe_ttl > 0) {
+        if ($1 == "grpc:") {
+          probe_grpc = 1
+        } else if ($1 == "port:") {
+          if (probe_grpc) {
+            if ($2 != 19003) bad = 1; else probes[probe] = 1
+          }
+          probe_ttl = 0
+        } else if (--probe_ttl == 0 && probe_grpc) bad = 1
+      }
+      if (pool_ttl > 0) {
+        if ($1 == "number:") {
+          if ($2 != 19002) bad = 1; else pool_ok = 1
+          pool_ttl = 0
+        } else if (--pool_ttl == 0) bad = 1
+      }
+    }
+    END {
+      if (bad || !health_arg_ok || !grpc_arg_ok || !metrics_arg_ok || !pool_ok) exit 1
+      if (!seen["containerPort:19002"] || !seen["containerPort:19003"] || !seen["containerPort:19090"]) exit 1
+      if (!seen["port:19002"] || !seen["port:19090"]) exit 1
+      if (!probes["startupProbe:"] || !probes["livenessProbe:"] || !probes["readinessProbe:"]) exit 1
+    }' "${epp_ports_output}"; then
+    echo "${chart} custom EPP ports missing or wrong at a named reader (containerPort, probe, arg, Service, InferencePool)"
+    exit 1
+  fi
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.extProcPort=9003
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.grpcHealthPort=9090
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.metricsPort=9002
+  expect_reject "${chart}" 'router.epp.extProcPort must be between 1 and 65535' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.extProcPort=65536
+  expect_reject "${chart}" 'router.epp.grpcHealthPort must be between 1 and 65535' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.grpcHealthPort=0
+  expect_reject "${chart}" 'router.epp.flags.grpc-port must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.flags.grpc-port=abc
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-port=9003
+  expect_reject "${chart}" 'router.epp.grpcHealthPort must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.grpcHealthPort=abc
+  expect_reject "${chart}" 'router.epp.extProcPort must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.extProcPort=-1
+  expect_reject "${chart}" 'router.epp.grpcHealthPort must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.grpcHealthPort=9003.5
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-health-port=9002
+  expect_reject "${chart}" 'router.epp.flags.grpc-health-port must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.flags.grpc-health-port=abc
+  expect_reject "${chart}" 'router.epp.flags.grpc-health-port must be between 1 and 65535' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-health-port=0
+  expect_reject "${chart}" 'router.epp.flags.grpc-health-port must be between 1 and 65535' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-health-port=65536
+  # A custom grpc-health-port flag moves the health readers and renders
+  # exactly one health arg (the validated chart arg, no raw flag copy).
+  epp_health_flag_output="${TEMP_DIR}/${chart}-epp-health-flag-render.yaml"
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.flags.grpc-health-port=19003 \
+    > "${epp_health_flag_output}" || exit 1
+  if ! grep -q 'containerPort: 19003' "${epp_health_flag_output}" \
+    || ! grep -q 'port: 19003' "${epp_health_flag_output}" \
+    || ! grep -q -- '- "19003"' "${epp_health_flag_output}" \
+    || grep -q -- '--grpc-health-port=' "${epp_health_flag_output}"; then
+    echo "${chart} grpc-health-port flag did not move every health reader to 19003 exactly once"
+    exit 1
+  fi
+  # An empty grpc-port flag falls through to extProcPort instead of
+  # rendering an empty --grpc-port= arg.
+  epp_empty_grpc_output="${TEMP_DIR}/${chart}-epp-empty-grpc-render.yaml"
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.extProcPort=19002 --set-string router.epp.flags.grpc-port= \
+    > "${epp_empty_grpc_output}" || exit 1
+  if ! grep -q -- '--grpc-port=19002' "${epp_empty_grpc_output}" \
+    || ! grep -q 'containerPort: 19002' "${epp_empty_grpc_output}" \
+    || grep -q '"--grpc-port="' "${epp_empty_grpc_output}"; then
+    echo "${chart} empty grpc-port flag did not fall through to extProcPort 19002"
+    exit 1
+  fi
+done
+# Valid range edges render at their named containerPorts.
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  epp_edge_output="${TEMP_DIR}/${chart}-epp-edge-render.yaml"
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.extProcPort=1 --set router.epp.grpcHealthPort=65535 \
+    > "${epp_edge_output}" || exit 1
+  if ! awk '
+    /- name: grpc$/ { want = 1; ttl = 3 }
+    /- name: grpc-health$/ { want = 65535; ttl = 3 }
+    ttl > 0 && $1 == "containerPort:" { if ($2 != want) bad = 1; else seen[want] = 1; ttl = 0 }
+    ttl > 0 && $1 == "port:" { ttl = 0 }
+    ttl > 0 { ttl-- }
+    END { exit (bad || !seen[1] || !seen[65535]) }' "${epp_edge_output}"; then
+    echo "${chart} valid EPP port edges 1/65535 missing or wrong at containerPort"
+    exit 1
+  fi
+done
+# The GKE HealthCheckPolicy reader carries the custom health port.
+epp_gke_output="${TEMP_DIR}/llm-d-router-gateway-epp-gke-render.yaml"
+${HELM} template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --set provider.name=gke \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.grpcHealthPort=19003 \
+  > "${epp_gke_output}" || exit 1
+if ! awk '
+  /grpcHealthCheck:/ { ttl = 4 }
+  ttl > 0 && $1 == "port:" { if ($2 != 19003) bad = 1; else ok = 1; ttl = 0 }
+  ttl > 0 { ttl-- }
+  END { exit (bad || !ok) }' "${epp_gke_output}"; then
+  echo "llm-d-router-gateway GKE HealthCheckPolicy did not render grpc health port 19003"
+  exit 1
+fi
+
 echo "Verifying router.epp.metricsDataSource.filterByQueryParam renders into both built-in configs only when set..."
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   for filter_case in "default:0" "false:2" "true:2"; do
@@ -2316,8 +2467,8 @@ echo "Verifying priority routing discovers each standby through its own ClusterI
 standby_output="${TEMP_DIR}/priority-standby.yaml"
 standby_args=(template ha "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace proxy-ns
   -f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml"
-  --set router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2
-  --set router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local)
+  --set 'router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2'
+  --set 'router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local')
 # Only the Envoy proxy config carries the priority levels that reach the standby Services.
 expect_reject llm-d-router-standalone 'router.epp.haMode=priority-routing requires router.proxy.proxyType=envoy' \
   "${standby_args[@]:3}" --set router.proxy.proxyType=agentgateway

@@ -39,7 +39,7 @@ spec:
         grpcServiceName: {{ $modelServers.grpcServiceName | quote }}
         {{- end }}
     {{- end }}
-{{- $eppHealthPort := int (.Values.router.epp.grpcHealthPort | default 9003) }}
+{{- $eppHealthPort := include "llm-d-router.epp.grpcHealthPort" . | int }}
 {{- /* The GKE gateway controller health-checks the EPP backend on gRPC port
 9003 by default, so an explicit HealthCheckPolicy is only needed for other ports. */}}
 {{- if ne $eppHealthPort 9003 }}

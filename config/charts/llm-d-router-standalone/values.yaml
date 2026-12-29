@@ -634,7 +634,7 @@ router:
                   {{- range $extProc := $extProcClusters }}
                   {{- /* The release context, with the router.epp values of the EPP of this cluster. */}}
                   {{- with dict "Release" $.Release "Values" (set (omit $.Values "router") "router" (set (omit $.Values.router "epp") "epp" $extProc.epp)) }}
-                  {{- $eppHealthPort := .Values.router.epp.grpcHealthPort | default 9003 }}
+                  {{- $eppHealthPort := include "llm-d-router.epp.grpcHealthPort" . }}
                   {{- $extProcPort := include "llm-d-router.epp.extProcPort" . }}
                   - name: {{ $extProc.cluster }}
                     type: {{ include "llm-d-router.proxy.extProcClusterType" . }}

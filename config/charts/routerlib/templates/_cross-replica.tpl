@@ -38,7 +38,7 @@ The cross-replica type, empty when router.epp.crossReplica.enabled is false.
   {{- fail (printf "router.epp.crossReplica.p2p.port must be between 1 and 65535, got %d" $port) -}}
 {{- end -}}
 {{- $extProcPort := include "llm-d-router.epp.extProcPort" . | int -}}
-{{- $grpcHealthPort := .Values.router.epp.grpcHealthPort | default 9003 | int -}}
+{{- $grpcHealthPort := include "llm-d-router.epp.grpcHealthPort" . | int -}}
 {{- $metricsPort := include "llm-d-router.epp.metricsPort" . | int -}}
 {{- if or (eq $port $extProcPort) (eq $port $grpcHealthPort) (eq $port $metricsPort) -}}
   {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an EPP built-in port (grpc=%d, grpc-health=%d, metrics=%d)" $port $extProcPort $grpcHealthPort $metricsPort) -}}
