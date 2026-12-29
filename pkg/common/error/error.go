@@ -24,7 +24,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 
@@ -91,10 +93,68 @@ func (e Error) Error() string {
 	return fmt.Sprintf("inference error: %s - %s", e.Code, e.Msg)
 }
 
+// asError returns the first Error in err's chain, in value or pointer
+// form, in chain order: a joined error is searched branch by branch, so
+// errors.Join(&Error{...}, Error{...}) yields the pointer branch. A
+// wrapper exposing the Error only through an As method is probed at its
+// own position in the chain, so branch order holds for it too.
+// Wrapping an Error therefore keeps its code, message, and headers; the
+// wrapper's own text is not part of the client answer.
+func asError(err error) (Error, bool) {
+	if e, ok := firstError(err); ok {
+		return e, true
+	}
+	// Unreachable while firstError probes As methods, but kept so a
+	// future walk change cannot silently drop As-only wrappers.
+	var e Error
+	if errors.As(err, &e) {
+		return e, true
+	}
+	var p *Error
+	if errors.As(err, &p) && p != nil {
+		return *p, true
+	}
+	return Error{}, false
+}
+
+// firstError walks err's unwrap tree in order and returns the first Error
+// it reaches. A typed-nil *Error is skipped, not returned.
+func firstError(err error) (Error, bool) {
+	for err != nil {
+		switch e := err.(type) {
+		case Error:
+			return e, true
+		case *Error:
+			if e != nil {
+				return *e, true
+			}
+		}
+		if as, ok := err.(interface{ As(any) bool }); ok {
+			var e Error
+			if as.As(&e) {
+				return e, true
+			}
+			var p *Error
+			if as.As(&p) && p != nil {
+				return *p, true
+			}
+		}
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				if e, found := firstError(child); found {
+					return e, true
+				}
+			}
+			return Error{}, false
+		}
+		err = errors.Unwrap(err)
+	}
+	return Error{}, false
+}
+
 // CanonicalCode returns the error's ErrorCode.
 func CanonicalCode(err error) string {
-	e, ok := err.(Error)
-	if ok {
+	if e, ok := asError(err); ok {
 		return e.Code
 	}
 	return Unknown
@@ -128,6 +188,9 @@ var httpCodes = map[string]int{
 	ResourceExhausted:  http.StatusTooManyRequests,
 	Internal:           http.StatusInternalServerError,
 	ServiceUnavailable: http.StatusServiceUnavailable,
+
+	ModelServerError:       http.StatusBadGateway,
+	ModelServerClientError: http.StatusBadRequest,
 }
 
 // grpcCodes maps a canonical code to the gRPC status of the answer to a gRPC
@@ -146,6 +209,9 @@ var grpcCodes = map[string]codes.Code{
 	ResourceExhausted:  codes.ResourceExhausted,
 	Internal:           codes.Internal,
 	ServiceUnavailable: codes.Unavailable,
+
+	ModelServerError:       codes.Unavailable,
+	ModelServerClientError: codes.InvalidArgument,
 }
 
 // errorBody serializes the error in the envelope of the API the request was sent to.
@@ -183,13 +249,23 @@ type Response struct {
 // FormatError maps an error to its HTTP status, gRPC status, headers and a JSON
 // body in the error envelope of apiType, with requestID appended to the
 // message. It returns ErrNoHTTPStatus if the error code is not recognized.
+// ModelServerError and ModelServerClientError keep their status but not their
+// message or headers: neither states a client answer of ours, so its text is
+// upstream detail. Every other code keeps its message, so its constructors
+// must not put secrets in Msg.
 func FormatError(err error, apiType reqcommon.APIType, requestID string) (Response, error) {
 	httpCode, ok := httpCodes[CanonicalCode(err)]
 	if !ok {
 		return Response{}, ErrNoHTTPStatus
 	}
 
-	e, _ := err.(Error)
+	e, _ := asError(err)
+	switch e.Code {
+	case ModelServerError:
+		e.Msg, e.Headers = "model server error", nil
+	case ModelServerClientError:
+		e.Msg, e.Headers = "model server client error", nil
+	}
 	e.Msg = reqcommon.WithRequestID(e.Msg, requestID)
 	body, encodeErr := errorBody(apiType, e, httpCode)
 	if encodeErr != nil {
@@ -199,7 +275,141 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 	return Response{
 		StatusCode: httpCode,
 		GRPCCode:   grpcCodes[e.Code],
-		Headers:    maps.Clone(e.Headers),
+		Headers:    validHeaders(e.Headers),
 		Body:       body,
 	}, nil
+}
+
+// Bounds on error headers, keeping the reply too small for Envoy to reject
+// for size and fail open under failure_mode_allow. The largest producer
+// emits four headers (dropped reason, retry-after, QoS class, and QoS
+// concurrency remaining), so the count bound admits that set with room for
+// correlation headers while still capping a flood. Oversized headers are
+// dropped whole, never truncated.
+const (
+	maxErrorHeaders = 16
+	// Above this many input headers only the contract headers are kept:
+	// sorting a flood to pick 16 would cost more than the reply it bounds.
+	maxErrorHeaderScan       = 1024
+	maxErrorHeaderBytes      = 8192
+	maxErrorHeaderKeyBytes   = 128
+	maxErrorHeaderValueBytes = 2048
+)
+
+// validHeaders copies headers within the bounds above, dropping any Envoy or
+// net/http cannot serialize (empty or non-token key, control character in the
+// value). Contract headers go first (exact spelling before case variants),
+// then sorted order, so a flood cannot push retry-after past the caps;
+// over-cap headers are skipped and smaller later ones may fit. Case variants
+// collapse to the first valid one. A flood over maxErrorHeaderScan keeps
+// only the contract headers, found by one map scan with no sort.
+func validHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return maps.Clone(headers)
+	}
+	if len(headers) > maxErrorHeaderScan {
+		contract := make(map[string]string, 2)
+		for key, value := range headers {
+			// Validate during selection: an invalid preferred variant
+			// must not discard a valid one, because the keep loop
+			// below would drop the invalid candidate and the valid
+			// variant would already be gone.
+			if headerPriority(key) < 2 && validHeader(key, value) {
+				lower := strings.ToLower(key)
+				if prev, ok := contract[lower]; !ok || key < prev {
+					contract[lower] = key
+				}
+			}
+		}
+		// Exact spelling wins over any case variant, when it is valid.
+		for _, name := range []string{RetryAfterHeaderKey, RequestDroppedReasonHeaderKey} {
+			if value, ok := headers[name]; ok && validHeader(name, value) {
+				contract[name] = name
+			}
+		}
+		kept := make(map[string]string, len(contract))
+		for _, key := range contract {
+			kept[key] = headers[key]
+		}
+		headers = kept
+	}
+	keys := slices.Sorted(maps.Keys(headers))
+	slices.SortStableFunc(keys, func(a, b string) int {
+		return headerPriority(a) - headerPriority(b)
+	})
+	out := make(map[string]string, min(len(headers), maxErrorHeaders))
+	seen := make(map[string]struct{}, min(len(headers), maxErrorHeaders))
+	total := 0
+	for _, key := range keys {
+		if len(out) == maxErrorHeaders {
+			break
+		}
+		value := headers[key]
+		if len(key) > maxErrorHeaderKeyBytes ||
+			len(value) > maxErrorHeaderValueBytes ||
+			total+len(key)+len(value) > maxErrorHeaderBytes {
+			continue
+		}
+		lower := strings.ToLower(key)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		if validHeaderKey(key) && validHeaderValue(value) {
+			seen[lower] = struct{}{}
+			out[key] = value
+			total += len(key) + len(value)
+		}
+	}
+	return out
+}
+
+func headerPriority(key string) int {
+	switch key {
+	case RetryAfterHeaderKey, RequestDroppedReasonHeaderKey:
+		return 0
+	}
+	// Length first: a flood of oversized keys must not pay a case fold
+	// per key, and EqualFold allocates nothing for the keys that pass.
+	if len(key) != len(RetryAfterHeaderKey) &&
+		len(key) != len(RequestDroppedReasonHeaderKey) {
+		return 2
+	}
+	if strings.EqualFold(key, RetryAfterHeaderKey) ||
+		strings.EqualFold(key, RequestDroppedReasonHeaderKey) {
+		return 1
+	}
+	return 2
+}
+
+// validHeader reports whether a header is within the per-header bounds
+// and serializable. The total-bytes bound is the keep loop's concern.
+func validHeader(key, value string) bool {
+	return len(key) <= maxErrorHeaderKeyBytes &&
+		len(value) <= maxErrorHeaderValueBytes &&
+		validHeaderKey(key) && validHeaderValue(value)
+}
+
+func validHeaderKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }

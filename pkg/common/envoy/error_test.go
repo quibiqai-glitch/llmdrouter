@@ -323,3 +323,52 @@ func BenchmarkBuildErrResponse(b *testing.B) {
 		})
 	}
 }
+
+// The sanitized headers are the ones set on the ext_proc
+// ImmediateResponse Envoy sends to the client: a wrapped model-server
+// error contributes no headers beyond content-type, and a wrapped
+// rejection keeps its contract headers.
+func TestBuildErrResponse_WrappedHeadersEmitted(t *testing.T) {
+	upstream := fmt.Errorf("dispatch: %w", errcommon.Error{
+		Code:    errcommon.ModelServerError,
+		Msg:     "upstream secret detail",
+		Headers: map[string]string{"x-upstream": "secret"},
+	})
+	resp, err := BuildErrResponse(upstream, reqcommon.APITypeCompletions, "req-1")
+	if err != nil {
+		t.Fatalf("BuildErrResponse: %v", err)
+	}
+	ir := resp.GetImmediateResponse()
+	if got := int32(ir.GetStatus().GetCode()); got != 502 {
+		t.Errorf("status = %d, want 502", got)
+	}
+	setHeaders := ir.GetHeaders().GetSetHeaders()
+	if len(setHeaders) != 1 || setHeaders[0].GetHeader().GetKey() != reqcommon.HeaderContentType {
+		t.Errorf("headers = %v, want content-type only", setHeaders)
+	}
+	wantBody := `{"error":{"message":"model server error (request_id: req-1)","type":"server_error","code":502}}`
+	if body := string(ir.GetBody()); body != wantBody {
+		t.Errorf("body = %s, want exact sanitized envelope %s", body, wantBody)
+	}
+
+	rejected := fmt.Errorf("admission: %w", errcommon.Error{
+		Code:    errcommon.ResourceExhausted,
+		Msg:     "no capacity",
+		Headers: map[string]string{errcommon.RetryAfterHeaderKey: "5"},
+	})
+	resp, err = BuildErrResponse(rejected, reqcommon.APITypeCompletions, "req-1")
+	if err != nil {
+		t.Fatalf("BuildErrResponse: %v", err)
+	}
+	got := map[string]string{}
+	for _, h := range resp.GetImmediateResponse().GetHeaders().GetSetHeaders() {
+		got[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+	}
+	want := map[string]string{
+		reqcommon.HeaderContentType:   reqcommon.ContentTypeJSON,
+		errcommon.RetryAfterHeaderKey: "5",
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("headers = %v, want %v", got, want)
+	}
+}
