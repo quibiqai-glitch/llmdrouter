@@ -166,6 +166,45 @@ func TestExpireWatermarkExact(t *testing.T) {
 	require.Empty(t, f.syncer.peers)
 }
 
+// TestExpireWatermarkSoonerDeadlineInsert pins that an insert whose deadline
+// is sooner than the current watermark lowers it. A retained peer's
+// long-TTL value sets the watermark far out (the peer itself is excluded
+// while retained); a short-TTL value then inserted by that existing peer
+// must still expire at its own deadline, not the long one.
+func TestExpireWatermarkSoonerDeadlineInsert(t *testing.T) {
+	f := newAllocBenchFixture(t, 1)
+	longKey := fwkdl.StateKey("inflight:long")
+	longSpec := f.spec
+	longSpec.StateKey = longKey
+	longSpec.StateTTL = 2 * time.Minute
+	require.Empty(t, f.syncer.SetBatch(context.Background(), longSpec, f.ids, time.Second))
+	f.syncer.apply(longKey, envelope{
+		Replica: "peer-0",
+		Values:  map[string][]byte{f.ids[0]: f.raw},
+	}, f.now)
+	// Past stateTTL the peer is retained by its long-TTL value, so the scan
+	// notes only that value's deadline: the watermark is far in the future.
+	insertAt := f.now.Add(f.syncer.stateTTL + time.Second)
+	f.syncer.expire(insertAt)
+	require.True(t, f.syncer.nextExpire.Equal(f.now.Add(longSpec.StateTTL)))
+	// A changed short-TTL value from the existing peer (no peer-creation
+	// note) has a sooner deadline and must lower the watermark.
+	changed, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 6})
+	require.NoError(t, err)
+	f.syncer.apply(testStateKey, envelope{
+		Replica: "peer-0",
+		Values:  map[string][]byte{f.ids[0]: changed},
+	}, insertAt)
+	shortTTL := f.syncer.specs[testStateKey].ttl
+	require.True(t, f.syncer.nextExpire.Equal(insertAt.Add(shortTTL)))
+	f.syncer.expire(insertAt.Add(shortTTL + time.Second))
+	require.Empty(t, f.syncer.received[testStateKey][f.ids[0]].byReplica)
+	require.Len(t, f.syncer.received[longKey][f.ids[0]].byReplica, 1)
+	f.syncer.expire(f.now.Add(longSpec.StateTTL + time.Second))
+	require.Empty(t, f.syncer.received[longKey][f.ids[0]].byReplica)
+	require.Empty(t, f.syncer.peers)
+}
+
 // BenchmarkRefreshAggregate recomputes one endpoint's peer aggregate from
 // the stored peer values, as apply does for every changed endpoint.
 func BenchmarkRefreshAggregate(b *testing.B) {
