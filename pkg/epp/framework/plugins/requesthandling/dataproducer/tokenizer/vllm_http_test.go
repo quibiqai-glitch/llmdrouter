@@ -1090,3 +1090,22 @@ func TestVLLMHTTPRendererRejectsRedirect(t *testing.T) {
 	_, err = readModelLimit(t.Context(), renderer.client, probe.URL, "m")
 	require.ErrorContains(t, err, "HTTP 302")
 }
+
+func BenchmarkRenderOnlyBudget(b *testing.B) {
+	for _, size := range []int{1024, 65536, 1048576} {
+		payload := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` +
+			strings.Repeat("A", size) +
+			`"}}]}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"max_tokens":32000,"max_completion_tokens":32000,"min_tokens":5}`)
+		b.Run(fmt.Sprintf("bytes_%d", size), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				out, err := renderOnlyBudget(chatRenderPath, payload)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = out
+			}
+		})
+	}
+}

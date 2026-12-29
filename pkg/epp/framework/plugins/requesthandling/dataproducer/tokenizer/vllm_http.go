@@ -554,22 +554,87 @@ func compareRenderToolFields(ctx context.Context, surface reqcommon.APIType, inb
 }
 
 // renderOnlyBudget caps the output budget on the render copy of a JSON
-// envelope. Nested values stay raw JSON, so message and tool content reaches
-// the renderer with its key order intact.
+// envelope. It scans the top level once with the zero-copy visitor and
+// appends overriding budget fields before the closing brace: a later
+// duplicate key wins in the renderer's parser, the same property
+// omitMMKwargs relies on. Decoding the envelope into a map and
+// re-marshaling it instead copies every nested value twice, which for a
+// body carrying megabytes of base64 media dominates the render setup.
+// Nested content therefore reaches the renderer byte-identical, key
+// order included. The one case an append cannot express is dropping an
+// enabled Messages thinking object, so that path keeps the decode.
 func renderOnlyBudget(path string, payload []byte) ([]byte, error) {
+	var truncate, truncation, thinking json.RawMessage
+	var hasCompletion, hasOutput, hasMin bool
+	valid, _ := reqcommon.VisitJSONObjectBytes(payload, func(key []byte, raw json.RawMessage) error {
+		switch string(key) {
+		case reqcommon.FieldTruncatePromptTokens:
+			truncate = raw
+		case "truncation":
+			truncation = raw
+		case "thinking":
+			thinking = raw
+		case "max_completion_tokens":
+			hasCompletion = true
+		case "max_output_tokens":
+			hasOutput = true
+		case "min_tokens":
+			hasMin = true
+		}
+		return nil
+	})
+	if !valid {
+		return nil, errors.New("render payload is not a JSON object")
+	}
+	// Automatic prompt truncation depends on the original output budget.
+	if len(truncate) > 0 && !bytes.Equal(bytes.TrimSpace(truncate), []byte("null")) {
+		return payload, nil
+	}
+	// vLLM requires an enabled thinking's budget_tokens to stay below max_tokens and applies
+	// it only as a sampling budget, so dropping it leaves the rendered prompt unchanged.
+	if path == messagesRenderPath && len(thinking) > 0 {
+		var th struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(thinking, &th) == nil && th.Type == reqcommon.ThinkingTypeEnabled {
+			return renderOnlyBudgetDecoded(path, payload)
+		}
+	}
+	// vLLM truncates a Responses prompt for any truncation value except "disabled", including null.
+	capOutput := hasOutput && (len(truncation) == 0 || bytes.Equal(bytes.TrimSpace(truncation), []byte(`"disabled"`)))
+	var overrides [96]byte
+	n := copy(overrides[:], `"max_tokens":1`)
+	if hasCompletion {
+		n += copy(overrides[n:], `,"max_completion_tokens":1`)
+	}
+	if capOutput {
+		n += copy(overrides[n:], `,"max_output_tokens":1`)
+	}
+	if hasMin {
+		n += copy(overrides[n:], `,"min_tokens":0`)
+	}
+	end := bytes.LastIndexByte(payload, '}')
+	head := bytes.TrimSpace(payload[:end])
+	out := make([]byte, 0, len(payload)+n+1)
+	out = append(out, payload[:end]...)
+	if len(head) > 0 && head[len(head)-1] != '{' {
+		out = append(out, ',')
+	}
+	out = append(out, overrides[:n]...)
+	return append(out, payload[end:]...), nil
+}
+
+// renderOnlyBudgetDecoded is the envelope decode renderOnlyBudget falls
+// back to when a field must be removed rather than overridden.
+func renderOnlyBudgetDecoded(path string, payload []byte) ([]byte, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &envelope); err != nil {
 		return nil, err
-	}
-	// Automatic prompt truncation depends on the original output budget.
-	if truncate, ok := envelope[reqcommon.FieldTruncatePromptTokens]; ok && !bytes.Equal(bytes.TrimSpace(truncate), []byte("null")) {
-		return payload, nil
 	}
 	envelope["max_tokens"] = json.RawMessage("1")
 	if _, ok := envelope["max_completion_tokens"]; ok {
 		envelope["max_completion_tokens"] = json.RawMessage("1")
 	}
-	// vLLM truncates a Responses prompt for any truncation value except "disabled", including null.
 	if _, ok := envelope["max_output_tokens"]; ok {
 		if truncation, set := envelope["truncation"]; !set || bytes.Equal(bytes.TrimSpace(truncation), []byte(`"disabled"`)) {
 			envelope["max_output_tokens"] = json.RawMessage("1")
@@ -578,15 +643,8 @@ func renderOnlyBudget(path string, payload []byte) ([]byte, error) {
 	if _, ok := envelope["min_tokens"]; ok {
 		envelope["min_tokens"] = json.RawMessage("0")
 	}
-	// vLLM requires an enabled thinking's budget_tokens to stay below max_tokens and applies
-	// it only as a sampling budget, so dropping it leaves the rendered prompt unchanged.
 	if path == messagesRenderPath {
-		var thinking struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal(envelope["thinking"], &thinking) == nil && thinking.Type == reqcommon.ThinkingTypeEnabled {
-			delete(envelope, "thinking")
-		}
+		delete(envelope, "thinking")
 	}
 	return json.Marshal(envelope)
 }
