@@ -593,7 +593,7 @@ func (v *plainValue) Clone() fwkdl.Cloneable {
 }
 
 func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
-	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 5*time.Second)
 	// A large slice makes the encoded form big enough that encoding it
 	// again would allocate far more than the unchanged check below, so
 	// the allocation bound can tell a skipped encode from an encode
@@ -617,7 +617,11 @@ func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 	require.Greater(t, len(firstData), 8192, "encoded form must dwarf the unchanged check")
 	// The first unchanged republication establishes the retained clone
 	// through the byte comparison; later republications skip the encode.
+	// Establishing the clone replaces the sent entry, so capture it again
+	// before the measured republication.
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	sent = s.sent[spec.StateKey][testEndpointID]
+	require.NotNil(t, sent)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
@@ -653,7 +657,7 @@ func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
 	// Once the last send is older than the refresh interval, an unchanged
 	// value is encoded and resent.
 	s.sendMu.Lock()
-	sent.sentAt = time.Now().Add(-time.Second)
+	sent.sentAt = time.Now().Add(-10 * time.Second)
 	s.sendMu.Unlock()
 	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
 	assert.NotSame(t, sent, s.sent[spec.StateKey][testEndpointID],
