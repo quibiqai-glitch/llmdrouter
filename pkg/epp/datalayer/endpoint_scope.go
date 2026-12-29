@@ -523,7 +523,8 @@ func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string,
 func (b *ScopeBuffer) ScopeInvocationDetached(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 ) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
-	scope := newInvocationScope(logger, extensionPoint, p)
+	scope := &b.scope // MUTANT M4 detached uses embedded
+	*scope = *newInvocationScope(logger, extensionPoint, p)
 	b.generation++
 	scope.generation.Store(uint64(b.generation))
 	// The embedded scope's generation moves too, so a request or wrapper
