@@ -29,12 +29,13 @@ import (
 )
 
 // BenchmarkLocateAll measures the all-endpoints Locate path against a real
-// datastore. The copy-control rows call PodList(AllPodsPredicate), the
-// previous Locate implementation, in the same binary so the allocation
-// delta is falsifiable without a second checkout: locate must report
-// exactly one fewer alloc/op and 16 fewer B/op per endpoint than
-// copy-control at every size. The subset row is the unchanged filtered
-// path as a control.
+// datastore. The podlistall and copy-control rows call the datastore
+// directly, so the mechanism delta is isolated from Locate wrapper
+// overhead: podlistall must report 0 allocs/op and 0 B/op while
+// copy-control reports 1 alloc/op and at least 16 B/op per endpoint, at
+// every size. The locate row measures the full all-endpoints path; its
+// cost must stay constant as the endpoint count grows. The subset row is
+// the unchanged filtered path as a control.
 func BenchmarkLocateAll(b *testing.B) {
 	for _, endpoints := range []int{10, 100, 500, 1000} {
 		ctx := context.Background()
@@ -58,6 +59,14 @@ func BenchmarkLocateAll(b *testing.B) {
 			for b.Loop() {
 				if got := candidates.Locate(ctx, nil); len(got) != endpoints {
 					b.Fatalf("Locate returned %d endpoints, want %d", len(got), endpoints)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("endpoints=%d/podlistall", endpoints), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := ds.PodListAll(); len(got) != endpoints {
+					b.Fatalf("PodListAll returned %d endpoints, want %d", len(got), endpoints)
 				}
 			}
 		})
