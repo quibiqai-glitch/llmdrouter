@@ -130,15 +130,24 @@ var nestedLeafKeys = []string{FieldKVTransferParams, FieldECTransferParams, Fiel
 var nestedLeafNeedles = [][]byte{[]byte(nestedLeafKeys[0]), []byte(nestedLeafKeys[1]), []byte(nestedLeafKeys[2])}
 
 type nestedGroup struct {
-	segment, prefix string
-	children        []nestedGroup
+	segment  string
+	names    [3]string // prefix + "." + nestedLeafKeys[i], precomputed
+	children []nestedGroup
+}
+
+func leafGroup(segment, prefix string) nestedGroup {
+	return nestedGroup{segment: segment, names: [3]string{
+		prefix + "." + nestedLeafKeys[0],
+		prefix + "." + nestedLeafKeys[1],
+		prefix + "." + nestedLeafKeys[2],
+	}}
 }
 
 var nestedGroups = []nestedGroup{
-	{segment: FieldVLLMXArgs, prefix: FieldVLLMXArgs},
+	leafGroup(FieldVLLMXArgs, FieldVLLMXArgs),
 	{segment: FieldSamplingParams, children: []nestedGroup{
-		{segment: FieldExtraArgs, prefix: FieldSamplingParams + "." + FieldExtraArgs},
-		{segment: FieldVLLMXArgs, prefix: FieldSamplingParams + "." + FieldVLLMXArgs}}},
+		leafGroup(FieldExtraArgs, FieldSamplingParams+"."+FieldExtraArgs),
+		leafGroup(FieldVLLMXArgs, FieldSamplingParams+"."+FieldVLLMXArgs)}},
 }
 
 // processNested reports leaf copies under one group, deleting on strip.
@@ -159,9 +168,9 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 				}
 			}
 		} else {
-			for _, key := range nestedLeafKeys {
+			for i, key := range nestedLeafKeys {
 				if _, ok := obj[key]; ok {
-					found = append(found, group.prefix+"."+key)
+					found = append(found, group.names[i])
 					if strip {
 						delete(obj, key)
 						changed = true
@@ -174,10 +183,13 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 		if len(obj) == 0 { // absent child of a raw parent
 			return value, nil, false
 		}
-		// A leaf key not written literally has an escape, hence a backslash.
-		// Absence needs both: no backslash in the complete object and no
-		// leaf needle present. Segment names are not needles.
-		if bytes.IndexByte(obj, '\\') < 0 && !bytes.Contains(obj, nestedLeafNeedles[0]) &&
+		// A leaf key is written literally (needle present) or with an
+		// escape. Only a \u escape can produce a letter or underscore of
+		// a leaf key; the other JSON escapes cannot. Absence
+		// needs no needle and no \u in the complete object. Segment
+		// names are not needles: an escaped segment still leaves a
+		// literal leaf needle, or a \u in the leaf key itself.
+		if !bytes.Contains(obj, []byte(`\u`)) && !bytes.Contains(obj, nestedLeafNeedles[0]) &&
 			!bytes.Contains(obj, nestedLeafNeedles[1]) && !bytes.Contains(obj, nestedLeafNeedles[2]) {
 			return value, nil, false
 		}
@@ -196,9 +208,9 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 				}
 			}
 		} else {
-			for _, key := range nestedLeafKeys {
+			for i, key := range nestedLeafKeys {
 				if _, ok := fields[key]; ok {
-					found = append(found, group.prefix+"."+key)
+					found = append(found, group.names[i])
 					if strip {
 						delete(fields, key)
 						changed = true

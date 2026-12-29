@@ -428,6 +428,16 @@ func TestNestedTransferGroupedWalk(t *testing.T) {
 			wantRaw:   `{"extra_args":{"k":1},"vllm_xargs":{}}`,
 		},
 		{
+			name: "backslash_without_unicode_escape",
+			raw:  `{"extra_args":{"k":"a\/b\n"},"vllm_xargs":{"k":"x\"y"}}`,
+		},
+		{
+			name:      "partially_escaped_leaf_key",
+			raw:       `{"extra_args":{"kv_transfer_param\u0073":{},"k":1}}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantRaw:   `{"extra_args":{"k":1}}`,
+		},
+		{
 			name: "needle_in_value_and_backslash",
 			raw:  `{"extra_args":{"k":"kv_transfer_params","p":"a\/b"},"vllm_xargs":{"k":"ec_transfer_params"}}`,
 		},
@@ -523,6 +533,7 @@ func BenchmarkFindStripSanitize(b *testing.B) {
 	}{
 		{"find_clean_raw", FieldSamplingParams, `{"max_tokens":4,"extra_args":{"temperature":0.7},"vllm_xargs":{"k":"v"}}`, false},
 		{"find_backslash_raw", FieldSamplingParams, `{"extra_args":{"k":"a\/b"},"vllm_xargs":{"k":"x\"y"}}`, false},
+		{"find_unicode_escape_raw", FieldSamplingParams, `{"extra_args":{"k":"\u00e9"},"vllm_xargs":{"k":"v"}}`, false},
 		{"find_dirty_raw", FieldSamplingParams, `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, false},
 		{"strip_dirty_raw", FieldSamplingParams, `{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full"},"vllm_xargs":{"kv_transfer_params":{}}}`, true},
 		{"strip_dirty_top_level_raw", FieldVLLMXArgs, `{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":"v"}`, true},
