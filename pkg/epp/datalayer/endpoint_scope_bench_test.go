@@ -64,7 +64,7 @@ func BenchmarkScope(b *testing.B) {
 }
 
 func BenchmarkScopeBuffer(b *testing.B) {
-	for _, count := range []int{10, 100} {
+	for _, count := range []int{1, 10, 100, 1000} {
 		b.Run(fmt.Sprintf("endpoints=%d", count), func(b *testing.B) {
 			endpoints, plugin := benchEndpoints(count), benchPlugin()
 			logger := testLogger()
@@ -97,6 +97,51 @@ func BenchmarkUnscopeEndpoint(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				for endpoint, score := range scores {
 					totals[UnscopeEndpoint(endpoint)] += score
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkScopeBufferInvocation measures the warm per-plugin cost of
+// confining both the request and the endpoints, the shape the scheduler and
+// request-control paths run for every filter, scorer and producer.
+func BenchmarkScopeBufferInvocation(b *testing.B) {
+	for _, count := range []int{1, 10, 100, 1000} {
+		b.Run(fmt.Sprintf("endpoints=%d", count), func(b *testing.B) {
+			endpoints, plugin := benchEndpoints(count), benchPlugin()
+			logger := testLogger()
+			request := &fwksched.InferenceRequest{RequestID: "req"}
+			var buf ScopeBuffer
+			_, sc, _ := buf.ScopeInvocation(logger, "test-extension-point", plugin, request, endpoints)
+			_ = buf.Unscope(sc)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, scoped, _ := buf.ScopeInvocation(logger, "test-extension-point", plugin, request, endpoints)
+				_ = buf.Unscope(scoped)
+			}
+		})
+	}
+}
+
+// BenchmarkScopeBufferAccess measures the per-endpoint Get/Put confinement
+// checks inside one scoped invocation, separately from Scope/Unscope setup:
+// a scorer reads its consumed key and writes its produced key on every
+// candidate, so this is the access cost multiplied by the candidate count.
+func BenchmarkScopeBufferAccess(b *testing.B) {
+	for _, count := range []int{1, 10, 100, 1000} {
+		b.Run(fmt.Sprintf("endpoints=%d", count), func(b *testing.B) {
+			endpoints, plugin := benchEndpoints(count), benchPlugin()
+			var buf ScopeBuffer
+			scoped, _ := buf.Scope(testLogger(), "test-extension-point", plugin, endpoints)
+			value := cloneableStr("v")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for _, endpoint := range scoped {
+					_, _ = endpoint.Get(consumedKey)
+					endpoint.Put(producedKey, value)
 				}
 			}
 		})

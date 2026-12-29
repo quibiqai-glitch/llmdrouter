@@ -70,6 +70,10 @@ type InferenceRequest struct {
 	// the request the framework owns, which reaches the store unconfined; set
 	// on the shallow copy WithAttributeScope hands to a plugin.
 	scope AttributeScope
+	// scopeGeneration is the stamp scope was issued under, copied by value
+	// with the request so a retained copy keeps its own stamp after the
+	// issuer moves on; scope decides whether the stamp is still current.
+	scopeGeneration uint64
 }
 
 func (r *InferenceRequest) String() string {

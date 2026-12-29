@@ -140,7 +140,10 @@ func dataProducerPluginsWithTimeout(ctx context.Context, logger logr.Logger, ext
 		// Scoping copies the request and populates scopeBuf, so it runs on the
 		// caller's goroutine rather than on one the timeout path may abandon
 		// while the director keeps writing request fields.
-		scopedRequest, scopedEndpoints, violations := scopeBuf.ScopeInvocation(logger, extensionPoint, plugin, request, endpoints)
+		// Detached: the timeout path below may abandon this goroutine and
+		// reset scopeBuf, which must not overwrite the scope or scoped
+		// request the producer is still using.
+		scopedRequest, scopedEndpoints, violations := scopeBuf.ScopeInvocationDetached(logger, extensionPoint, plugin, request, endpoints)
 		release := fwkrequest.RetainRequestBody(timeoutCtx)
 		go func() {
 			defer release()
@@ -150,7 +153,7 @@ func dataProducerPluginsWithTimeout(ctx context.Context, logger logr.Logger, ext
 		select {
 		case err := <-errCh:
 			if err != nil {
-				*scopeBuf = datalayer.ScopeBuffer{}
+				scopeBuf.Reset()
 				return err
 			}
 		case <-timeoutCtx.Done():
@@ -161,7 +164,7 @@ func dataProducerPluginsWithTimeout(ctx context.Context, logger logr.Logger, ext
 			if hasBody {
 				request.Body = detachRequestBody(bodySnapshot, tokenizedSnapshot)
 			}
-			*scopeBuf = datalayer.ScopeBuffer{}
+			scopeBuf.Reset()
 			if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
 				return fmt.Errorf("DataProducer execution timed out: %w", timeoutCtx.Err())
 			}
