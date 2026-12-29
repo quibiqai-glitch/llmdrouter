@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"runtime"
@@ -561,6 +562,758 @@ func TestSetBatchReleasesLocksBeforeReadAndEncode(t *testing.T) {
 	}
 	assert.Equal(t, 2, reads, "the first publish also supplies the prototype")
 	assert.Equal(t, 2, encodes)
+}
+
+// countedValue counts its own gob encodes and encodes the count, so its
+// encoded bytes change on every encode even when its fields do not.
+type countedValue struct {
+	Requests int64
+	encodes  *int
+}
+
+func (v *countedValue) Clone() fwkdl.Cloneable {
+	return &countedValue{Requests: v.Requests, encodes: v.encodes}
+}
+
+func (v *countedValue) GobEncode() ([]byte, error) {
+	*v.encodes++
+	return []byte{byte(v.Requests), byte(*v.encodes)}, nil
+}
+
+// plainValue is a gob-encoded value with a float field and a slice field.
+// Clone copies the slice, as the Cloneable contract requires.
+type plainValue struct {
+	Requests int64
+	Rate     float64
+	Values   []int64
+}
+
+func (v *plainValue) Clone() fwkdl.Cloneable {
+	return &plainValue{Requests: v.Requests, Rate: v.Rate, Values: slices.Clone(v.Values)}
+}
+
+func TestSetBatchSkipsEncodeForUnchangedValue(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 5*time.Second)
+	// A large slice makes the encoded form big enough that encoding it
+	// again would allocate far more than the unchanged check below, so
+	// the allocation bound can tell a skipped encode from an encode
+	// whose bytes merely compare equal.
+	values := make([]int64, 8192)
+	for i := range values {
+		values[i] = 1<<40 | int64(i)
+	}
+	live := &plainValue{Requests: 5, Values: values}
+	spec := newLoads().spec()
+	// Read returns the same live value every time: the syncer must clone
+	// what it sent, or the mutations below would look unchanged. A shallow
+	// Clone fails this test at the slice mutation.
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	sent := s.sent[spec.StateKey][testEndpointID]
+	require.NotNil(t, sent)
+	firstData := sent.data
+
+	require.Greater(t, len(firstData), 8192, "encoded form must dwarf the unchanged check")
+	// The first unchanged republication establishes the retained clone
+	// through the byte comparison; later republications skip the encode.
+	// Establishing the clone replaces the sent entry, so capture it again
+	// before the measured republication.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	sent = s.sent[spec.StateKey][testEndpointID]
+	require.NotNil(t, sent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	runtime.ReadMemStats(&after)
+	assert.Same(t, sent, s.sent[spec.StateKey][testEndpointID],
+		"unchanged value inside the refresh interval must not be resent")
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(firstData))/2,
+		"unchanged value inside the refresh interval must not be re-encoded")
+
+	live.Values[0] = 9
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	sent = s.sent[spec.StateKey][testEndpointID]
+	assert.NotEqual(t, firstData, sent.data, "mutated slice element must be encoded and sent")
+
+	// DeepEqual equates +0 and -0, but gob can preserve the sign bit, so
+	// the sign change must take the encode path. A zero struct field is
+	// omitted from the wire form, so the bytes match and nothing is
+	// resent; the retained clone must still be refreshed, or every later
+	// republication would re-encode.
+	live.Rate = math.Copysign(0, -1)
+	sentAt := time.Now().Add(-50 * time.Millisecond)
+	s.sendMu.Lock()
+	s.sent[spec.StateKey][testEndpointID].sentAt = sentAt
+	s.sendMu.Unlock()
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	sent = s.sent[spec.StateKey][testEndpointID]
+	clone, ok := sent.value.(*plainValue)
+	require.True(t, ok)
+	assert.True(t, math.Signbit(clone.Rate), "negative zero must replace the sent clone")
+	assert.Equal(t, sentAt, sent.sentAt,
+		"refreshing the clone must not delay the forced refresh resend")
+
+	// Once the last send is older than the refresh interval, an unchanged
+	// value is encoded and resent.
+	s.sendMu.Lock()
+	sent.sentAt = time.Now().Add(-10 * time.Second)
+	s.sendMu.Unlock()
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotSame(t, sent, s.sent[spec.StateKey][testEndpointID],
+		"unchanged value past the refresh interval must be resent")
+}
+
+// nilReceiverValue encodes successfully even on a nil receiver, but its
+// Clone dereferences the receiver and panics on a typed nil. It is the
+// mutant shape for the typed-nil guard: without the guard, SetBatch
+// encodes the typed nil, calls Clone to retain it, and panics.
+type nilReceiverValue struct {
+	Requests int64
+}
+
+func (v *nilReceiverValue) Clone() fwkdl.Cloneable {
+	return &nilReceiverValue{Requests: v.Requests}
+}
+
+func (v *nilReceiverValue) Encoded() ([]byte, error) {
+	// Deliberately does not dereference v, so encoding a typed nil
+	// succeeds and only the Clone call would panic.
+	return []byte{1}, nil
+}
+
+func TestSetBatchTypedNilValueDoesNotPanic(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	spec := newLoads().spec()
+	var typedNil *nilReceiverValue
+	spec.Read = func(string) fwkdl.Cloneable { return typedNil }
+
+	// Per-replica ownership: a typed nil is an encode failure, reported
+	// per endpoint, never a panic and never a retained clone.
+	err := s.Set(t.Context(), spec, testEndpointID)
+	require.ErrorContains(t, err, "cannot encode nil value")
+	assert.Nil(t, s.sent[spec.StateKey][testEndpointID])
+
+	// Single-owner: a typed nil means this replica holds no value, the
+	// same as an untyped nil, so it is not an error.
+	spec.Ownership = fwkdl.OwnershipSingleOwner
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Nil(t, s.sent[spec.StateKey][testEndpointID])
+
+	// A plain gob value as a typed nil takes the same path.
+	spec.Ownership = fwkdl.OwnershipPerReplica
+	var plainNil *plainValue
+	spec.Read = func(string) fwkdl.Cloneable { return plainNil }
+	require.ErrorContains(t, s.Set(t.Context(), spec, testEndpointID), "cannot encode nil value")
+}
+
+func TestSetBatchReencodesGobEncoderValue(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &countedValue{Requests: 5, encodes: &encodes}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	require.Equal(t, 1, encodes)
+	// The fields are unchanged, but a GobEncoder can encode state that
+	// DeepEqual does not see, so the value must be encoded again and the
+	// differing bytes sent.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 2, encodes, "GobEncoder value must not skip encoding")
+}
+
+// complexValue carries complex fields whose zero parts can change sign
+// without changing DeepEqual equality.
+type complexValue struct {
+	Z complex128
+	W complex64
+}
+
+func (v *complexValue) Clone() fwkdl.Cloneable { return &complexValue{Z: v.Z, W: v.W} }
+
+func TestSetBatchReencodesComplexSignOfZero(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	negZero := math.Copysign(0, -1)
+	live := &complexValue{Z: complex(negZero, 1), W: complex64(complex(1, negZero))}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstData := s.sent[spec.StateKey][testEndpointID].data
+
+	// DeepEqual equates -0 and +0 in each part, but gob preserves the
+	// sign bits when the other part is non-zero, so the sign change
+	// must be encoded and sent.
+	live.Z = complex(0, 1)
+	live.W = complex64(complex(1, 0))
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotEqual(t, firstData, s.sent[spec.StateKey][testEndpointID].data,
+		"complex sign-of-zero change must be encoded and sent")
+
+	// A wholly zero complex field is omitted from the wire form, so a
+	// sign change there encodes to the same bytes; the retained clone
+	// must still be refreshed or every republication would re-encode.
+	live.Z = complex(negZero, negZero)
+	live.W = complex64(complex(negZero, negZero))
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	live.Z = complex(0, 0)
+	live.W = complex64(complex(0, 0))
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	clone, ok := s.sent[spec.StateKey][testEndpointID].value.(*complexValue)
+	require.True(t, ok)
+	assert.False(t, math.Signbit(real(clone.Z)), "positive zero must replace the sent clone")
+	assert.False(t, math.Signbit(imag(clone.Z)), "positive zero must replace the sent clone")
+}
+
+// floatKeyValue keys a map by float, whose sign DeepEqual does not see.
+type floatKeyValue struct {
+	M map[float64]int64
+}
+
+func (v *floatKeyValue) Clone() fwkdl.Cloneable { return &floatKeyValue{M: maps.Clone(v.M)} }
+
+func TestSetBatchReencodesFloatMapKeySignOfZero(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	live := &floatKeyValue{M: map[float64]int64{math.Copysign(0, -1): 1}}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstData := s.sent[spec.StateKey][testEndpointID].data
+
+	// MapIndex matches the +0 key against the -0 entry, so only
+	// rejecting float keys outright keeps the sign change visible.
+	live.M = map[float64]int64{0: 1}
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotEqual(t, firstData, s.sent[spec.StateKey][testEndpointID].data,
+		"float map key sign-of-zero change must be encoded and sent")
+}
+
+// countedKey is a map key type that encodes state DeepEqual does not see.
+type countedKey struct {
+	Name    string
+	encodes *int
+}
+
+func (k countedKey) GobEncode() ([]byte, error) {
+	*k.encodes++
+	return append([]byte(k.Name), byte(*k.encodes)), nil
+}
+
+type keyValue struct {
+	M map[countedKey]int64
+}
+
+func (v *keyValue) Clone() fwkdl.Cloneable { return &keyValue{M: maps.Clone(v.M)} }
+
+func TestSetBatchReencodesEncoderMapKey(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &keyValue{M: map[countedKey]int64{{Name: "a", encodes: &encodes}: 1}}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstEncodes := encodes
+	require.Greater(t, firstEncodes, 0)
+	// The key is never walked value by value, so an encoder key type
+	// must take the encode path on every republication.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Greater(t, encodes, firstEncodes, "encoder map key must not skip encoding")
+}
+
+var countedStringEncodes int
+
+// countedString is a named string whose gob encoding carries state
+// DeepEqual does not see.
+type countedString string
+
+func (v countedString) GobEncode() ([]byte, error) {
+	countedStringEncodes++
+	return append([]byte(v), byte(countedStringEncodes)), nil
+}
+
+type stringSliceValue struct {
+	Items []countedString
+}
+
+func (v *stringSliceValue) Clone() fwkdl.Cloneable {
+	return &stringSliceValue{Items: slices.Clone(v.Items)}
+}
+
+func TestSetBatchReencodesEncoderSliceElement(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	live := &stringSliceValue{Items: []countedString{"a"}}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstEncodes := countedStringEncodes
+	// Primitive slice elements skip the walk only when the element
+	// type has no encoder of its own.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Greater(t, countedStringEncodes, firstEncodes,
+		"encoder slice element must not skip encoding")
+}
+
+// countedBinaryValue encodes through BinaryMarshaler, which gob treats
+// as opaque bytes like GobEncoder.
+type countedBinaryValue struct {
+	Requests int64
+	encodes  *int
+}
+
+func (v *countedBinaryValue) Clone() fwkdl.Cloneable {
+	return &countedBinaryValue{Requests: v.Requests, encodes: v.encodes}
+}
+
+func (v *countedBinaryValue) MarshalBinary() ([]byte, error) {
+	*v.encodes++
+	return []byte{byte(v.Requests), byte(*v.encodes)}, nil
+}
+
+func TestSetBatchReencodesBinaryMarshalerValue(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &countedBinaryValue{Requests: 5, encodes: &encodes}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	require.Equal(t, 1, encodes)
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 2, encodes, "BinaryMarshaler value must not skip encoding")
+}
+
+var countedBinaryIntEncodes int
+
+// countedBinaryInt is a named integer whose binary encoding carries
+// state DeepEqual does not see.
+type countedBinaryInt int64
+
+func (v countedBinaryInt) MarshalBinary() ([]byte, error) {
+	countedBinaryIntEncodes++
+	return []byte{byte(v), byte(countedBinaryIntEncodes)}, nil
+}
+
+type binarySliceValue struct {
+	Items []countedBinaryInt
+}
+
+func (v *binarySliceValue) Clone() fwkdl.Cloneable {
+	return &binarySliceValue{Items: slices.Clone(v.Items)}
+}
+
+func TestSetBatchReencodesBinaryMarshalerSliceElement(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	live := &binarySliceValue{Items: []countedBinaryInt{7}}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	firstEncodes := countedBinaryIntEncodes
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Greater(t, countedBinaryIntEncodes, firstEncodes,
+		"BinaryMarshaler slice element must not skip encoding")
+}
+
+func TestSetBatchClonesValueAsEncoded(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	live := &plainValue{Requests: 5}
+	spec := newLoads().spec()
+	// Reading the second endpoint mutates the first endpoint's live
+	// value after it was encoded. The retained clone must be the
+	// value as encoded, or the mutation would look already sent.
+	spec.Read = func(endpointID string) fwkdl.Cloneable {
+		if endpointID == testEndpointID {
+			return live
+		}
+		live.Requests = 9
+		return &plainValue{Requests: 1}
+	}
+
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{testEndpointID, "vortex/backend-rank-1"}, time.Second))
+	firstData := s.sent[spec.StateKey][testEndpointID].data
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotEqual(t, firstData, s.sent[spec.StateKey][testEndpointID].data,
+		"value mutated after encoding must be encoded and sent on the next publish")
+}
+
+// hiddenSignValue carries an unexported float field, which gob ignores.
+type hiddenSignValue struct {
+	Requests int64
+	rate     float64
+}
+
+func (v *hiddenSignValue) Clone() fwkdl.Cloneable {
+	return &hiddenSignValue{Requests: v.Requests, rate: v.rate}
+}
+
+type embeddedSign struct{ Rate float64 }
+
+type promotedSignValue struct{ embeddedSign }
+
+func (v *promotedSignValue) Clone() fwkdl.Cloneable {
+	return &promotedSignValue{embeddedSign: v.embeddedSign}
+}
+
+type hiddenKey struct {
+	Name string
+	rate float64
+}
+
+type hiddenKeyValue struct{ M map[hiddenKey]int64 }
+
+func (v *hiddenKeyValue) Clone() fwkdl.Cloneable {
+	return &hiddenKeyValue{M: maps.Clone(v.M)}
+}
+
+func TestUnchangedSinceSentIgnoresUnexportedFields(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	assert.True(t, unchangedSinceSent(
+		&hiddenSignValue{Requests: 5, rate: negZero},
+		&hiddenSignValue{Requests: 5}),
+		"unexported field sign must not force re-encode: gob ignores it")
+	assert.False(t, unchangedSinceSent(
+		&hiddenKeyValue{M: map[hiddenKey]int64{{Name: "a", rate: negZero}: 1}},
+		&hiddenKeyValue{M: map[hiddenKey]int64{{Name: "a"}: 1}}),
+		"struct map keys are never walked, so they must take the encode path")
+	assert.False(t, unchangedSinceSent(
+		&promotedSignValue{embeddedSign: embeddedSign{Rate: negZero}},
+		&promotedSignValue{}),
+		"promoted exported field sign must still force re-encode")
+}
+
+// countedEncodedValue keeps its own encoding and clones to itself, like
+// the metrics scrape. Encoded counts its calls and returns different
+// bytes each time, as age renewal does when the age has doubled.
+type countedEncodedValue struct {
+	Requests int64
+	encodes  *int
+}
+
+func (v *countedEncodedValue) Clone() fwkdl.Cloneable { return v }
+
+func (v *countedEncodedValue) Encoded() ([]byte, error) {
+	*v.encodes++
+	return []byte{byte(v.Requests), byte(*v.encodes)}, nil
+}
+
+func TestSetBatchReencodesEncodedValue(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	encodes := 0
+	live := &countedEncodedValue{Requests: 5, encodes: &encodes}
+	spec := newLoads().spec()
+	spec.Read = func(string) fwkdl.Cloneable { return live }
+
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	require.Equal(t, 1, encodes)
+	// The value is unchanged and its clone is itself, but skipping the
+	// encode would also skip Encoded, so the renewed bytes a peer needs
+	// would never be produced. It must take the encode path every time.
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.Equal(t, 2, encodes, "EncodedValue must not skip encoding")
+	assert.False(t, unchangedSinceSent(live, live),
+		"EncodedValue must be rejected before any comparison")
+}
+
+// shapeValue carries one field of any shape for direct unchanged checks.
+// Clone is shallow: these tests construct both sides themselves.
+type shapeValue struct{ V any }
+
+func (v *shapeValue) Clone() fwkdl.Cloneable { return &shapeValue{V: v.V} }
+
+type signKey struct {
+	Name string
+	Rate float64
+}
+
+// box carries one concrete field shape for direct unchanged checks.
+// Clone is shallow: these tests construct both sides themselves.
+type box[T any] struct{ V T }
+
+func (v *box[T]) Clone() fwkdl.Cloneable { return &box[T]{V: v.V} }
+
+func TestUnchangedSinceSentSignPositions(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	negPtr, posPtr := negZero, 0.0
+	encodes := 0
+	// A value carried in an interface field is never skipped, whatever
+	// the dynamic type: the static shape cannot prove the dynamic
+	// value has no sign bit or opaque state DeepEqual cannot see.
+	for name, tc := range map[string]struct{ value, prev any }{
+		"interface float sign": {negZero, 0.0},
+		"interface plain":      {int64(1), int64(1)},
+		"interface slice":      {[]int64{1, 2}, []int64{1, 2}},
+		"interface encoded":    {&countedEncodedValue{Requests: 5, encodes: &encodes}, &countedEncodedValue{Requests: 5, encodes: &encodes}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.False(t, unchangedSinceSent(
+				&shapeValue{V: tc.value}, &shapeValue{V: tc.prev}),
+				"interface-carried values must take the encode path")
+		})
+	}
+	assert.False(t, unchangedSinceSent(
+		&box[[]any]{V: []any{negZero}}, &box[[]any]{V: []any{0.0}}),
+		"sign of zero inside []any must take the encode path")
+	assert.False(t, unchangedSinceSent(
+		&box[map[string]any]{V: map[string]any{"a": negZero}},
+		&box[map[string]any]{V: map[string]any{"a": 0.0}}),
+		"sign of zero inside map[string]any must take the encode path")
+
+	assert.False(t, unchangedSinceSent(
+		&box[[]float64]{V: []float64{negZero}}, &box[[]float64]{V: []float64{0}}))
+	assert.True(t, unchangedSinceSent(
+		&box[[]float64]{V: []float64{negZero}}, &box[[]float64]{V: []float64{negZero}}))
+	assert.False(t, unchangedSinceSent(
+		&box[map[string]float64]{V: map[string]float64{"a": negZero}},
+		&box[map[string]float64]{V: map[string]float64{"a": 0}}))
+	assert.False(t, unchangedSinceSent(
+		&box[*float64]{V: &negPtr}, &box[*float64]{V: &posPtr}))
+	assert.False(t, unchangedSinceSent(
+		&box[float32]{V: float32(negZero)}, &box[float32]{V: 0}))
+	assert.False(t, unchangedSinceSent(
+		&box[complex128]{V: complex(1, negZero)}, &box[complex128]{V: complex(1, 0)}))
+	assert.False(t, unchangedSinceSent(
+		&box[complex64]{V: complex64(complex(1, negZero))},
+		&box[complex64]{V: complex64(complex(1, 0))}))
+	assert.True(t, unchangedSinceSent(
+		&box[[]int64]{V: []int64{1, 2}}, &box[[]int64]{V: []int64{1, 2}}))
+	assert.True(t, unchangedSinceSent(
+		&box[map[string]int64]{V: map[string]int64{"a": 1}},
+		&box[map[string]int64]{V: map[string]int64{"a": 1}}))
+	assert.True(t, unchangedSinceSent(
+		&box[map[uint64]int64]{V: map[uint64]int64{7: 1}},
+		&box[map[uint64]int64]{V: map[uint64]int64{7: 1}}),
+		"plain integer map keys keep the skip")
+
+	// Map keys are never walked value by value, so only plain bool,
+	// string and integer key kinds may skip. Struct, array, float and
+	// uintptr keys take the encode path even when DeepEqual.
+	assert.False(t, unchangedSinceSent(
+		&box[map[signKey]int64]{V: map[signKey]int64{{Name: "a", Rate: negZero}: 1}},
+		&box[map[signKey]int64]{V: map[signKey]int64{{Name: "a"}: 1}}))
+	assert.False(t, unchangedSinceSent(
+		&box[map[[1]float64]int64]{V: map[[1]float64]int64{{negZero}: 1}},
+		&box[map[[1]float64]int64]{V: map[[1]float64]int64{{0}: 1}}))
+	assert.False(t, unchangedSinceSent(
+		&box[map[[2]string]int64]{V: map[[2]string]int64{{"a", "b"}: 1}},
+		&box[map[[2]string]int64]{V: map[[2]string]int64{{"a", "b"}: 1}}),
+		"array map keys must take the encode path")
+	assert.False(t, unchangedSinceSent(
+		&box[map[uintptr]int64]{V: map[uintptr]int64{7: 1}},
+		&box[map[uintptr]int64]{V: map[uintptr]int64{7: 1}}),
+		"uintptr map keys must take the encode path")
+}
+
+// nestValue is a pointer chain for depth-bound checks.
+type nestValue struct {
+	Next *nestValue
+	Rate float64
+}
+
+func (v *nestValue) Clone() fwkdl.Cloneable {
+	if v == nil {
+		return (*nestValue)(nil)
+	}
+	clone := &nestValue{Rate: v.Rate}
+	if v.Next != nil {
+		clone.Next = v.Next.Clone().(*nestValue)
+	}
+	return clone
+}
+
+func nestChain(depth int) *nestValue {
+	var head *nestValue
+	for range depth {
+		head = &nestValue{Next: head, Rate: 1}
+	}
+	return head
+}
+
+// dagValue shares both children, so the walk reaches its leaves by
+// exponentially many paths while staying shallow.
+type dagValue struct {
+	L, R *dagValue
+	Rate float64
+}
+
+func (v *dagValue) Clone() fwkdl.Cloneable { return v }
+
+func dagShared(levels int) *dagValue {
+	node := &dagValue{Rate: 1}
+	for range levels {
+		node = &dagValue{L: node, R: node, Rate: 1}
+	}
+	return node
+}
+
+func TestUnchangedSinceSentDepthAndBudget(t *testing.T) {
+	assert.True(t, unchangedSinceSent(nestChain(16), nestChain(16)),
+		"chain at the depth bound must still skip")
+	assert.False(t, unchangedSinceSent(nestChain(17), nestChain(17)),
+		"chain past the depth bound must take the encode path")
+
+	cyclic := &nestValue{Rate: 1}
+	cyclic.Next = cyclic
+	other := &nestValue{Rate: 1}
+	other.Next = other
+	assert.False(t, unchangedSinceSent(cyclic, other),
+		"cyclic value must take the encode path, not walk forever")
+
+	assert.True(t, unchangedSinceSent(dagShared(10), dagShared(10)),
+		"small shared substructure must still skip")
+	assert.False(t, unchangedSinceSent(dagShared(14), dagShared(14)),
+		"shared substructure past the walk budget must take the encode path")
+}
+
+func TestSentClonesDropsFailedClones(t *testing.T) {
+	clones := map[string]fwkdl.Cloneable{
+		"a": &plainValue{Requests: 1},
+		"b": &plainValue{Requests: 2},
+	}
+	kept := sentClones(clones, map[string]error{"a": errors.New("too large")})
+	assert.NotContains(t, kept, "a",
+		"clone of a value that never sent must not suppress its first send")
+	assert.Contains(t, kept, "b")
+
+	// With no failure intersecting, the map is returned as is rather
+	// than copied on every changed batch.
+	same := sentClones(clones, map[string]error{"c": errors.New("unrelated")})
+	same["c"] = &plainValue{Requests: 3}
+	assert.Contains(t, clones, "c", "no intersecting failure must not copy the map")
+}
+
+// mutualA and mutualB recurse through each other; the float field sits
+// after the cycle edge, so a shape check that stops at the revisited
+// type must still see it from the frame that expanded the type first.
+type mutualA struct {
+	B    *mutualB
+	Rate float64
+}
+
+func (v *mutualA) Clone() fwkdl.Cloneable { return &mutualA{B: v.B, Rate: v.Rate} }
+
+type mutualB struct {
+	A *mutualA
+	N int64
+}
+
+// mapCycleValue recurses through a map value.
+type mapCycleValue struct {
+	M    map[string]*mapCycleValue
+	Rate float64
+}
+
+func (v *mapCycleValue) Clone() fwkdl.Cloneable {
+	return &mapCycleValue{M: maps.Clone(v.M), Rate: v.Rate}
+}
+
+func TestUnchangedSinceSentCyclicTypes(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	assert.True(t, unchangedSinceSent(
+		&mutualA{B: &mutualB{N: 1}, Rate: negZero},
+		&mutualA{B: &mutualB{N: 1}, Rate: negZero}))
+	assert.False(t, unchangedSinceSent(
+		&mutualA{B: &mutualB{N: 1}, Rate: negZero},
+		&mutualA{B: &mutualB{N: 1}}),
+		"float sign after a mutual-recursion edge must force re-encode")
+	assert.True(t, unchangedSinceSent(
+		&mapCycleValue{M: map[string]*mapCycleValue{"x": {Rate: negZero}}},
+		&mapCycleValue{M: map[string]*mapCycleValue{"x": {Rate: negZero}}}))
+	assert.False(t, unchangedSinceSent(
+		&mapCycleValue{M: map[string]*mapCycleValue{"x": {Rate: negZero}}},
+		&mapCycleValue{M: map[string]*mapCycleValue{"x": {}}}),
+		"float sign below a map-value cycle edge must force re-encode")
+}
+
+// nilCloneValue returns a nil clone; typedNilCloneValue returns a typed
+// nil pointer clone. Neither may be retained.
+type nilCloneValue struct{ Requests int64 }
+
+func (v *nilCloneValue) Clone() fwkdl.Cloneable { return nil }
+
+type typedNilCloneValue struct{ Requests int64 }
+
+func (v *typedNilCloneValue) Clone() fwkdl.Cloneable {
+	return (*typedNilCloneValue)(nil)
+}
+
+func TestSetBatchNeverRetainsUnskippableOrNilClone(t *testing.T) {
+	for name, live := range map[string]fwkdl.Cloneable{
+		"gob encoder":     &countedValue{Requests: 5, encodes: new(int)},
+		"encoded value":   &countedEncodedValue{Requests: 5, encodes: new(int)},
+		"interface field": &shapeValue{},
+		"nil clone":       &nilCloneValue{Requests: 5},
+		"typed nil clone": &typedNilCloneValue{Requests: 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+			spec := newLoads().spec()
+			spec.Read = func(string) fwkdl.Cloneable { return live }
+			for range 2 {
+				require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+				sent := s.sent[spec.StateKey][testEndpointID]
+				require.NotNil(t, sent)
+				assert.Nil(t, sent.value,
+					"a value that can never skip encoding must not retain a clone")
+			}
+		})
+	}
+}
+
+// A v2 value that does not fit its frame was never sent, so its clone
+// must not be retained: retaining it would suppress the first send once
+// the value fits again.
+func TestSetBatchV2FramingFailureRetainsNoClone(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	s.protocolVersion = protocolVersionV2
+	size := maxV2MessageBytes
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey:  "blob",
+		Read:      func(string) fwkdl.Cloneable { return &blob{Data: make([]byte, size)} },
+		Aggregate: func(values []any) any { return values[0] },
+	}
+	for range 2 {
+		failures := s.SetBatch(t.Context(), spec, []string{"x/a"}, time.Second)
+		require.ErrorContains(t, failures["x/a"], "exceeds")
+		assert.Nil(t, s.sent[spec.StateKey]["x/a"],
+			"framing failure must not record the value as sent")
+	}
+	size = 1
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{"x/a"}, time.Second))
+	sent := s.sent[spec.StateKey]["x/a"]
+	require.NotNil(t, sent)
+	assert.Nil(t, sent.value,
+		"a first send retains no clone until an unchanged republication")
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{"x/a"}, time.Second))
+	assert.NotNil(t, s.sent[spec.StateKey]["x/a"].value,
+		"an unchanged republication retains the clone")
+}
+
+// A value that changes on every cycle must not retain a clone: the clone
+// and the comparison against it can only skip an encode for a value that
+// republishes unchanged, so retaining one taxes the changed path. The
+// first unchanged republication establishes the clone instead.
+func TestSetBatchChangedValueRetainsNoClone(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	loads := newLoads()
+	spec := loads.spec()
+	for requests := int64(5); requests < 9; requests++ {
+		loads.set(testEndpointID, requests)
+		require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+		assert.Nil(t, s.sent[spec.StateKey][testEndpointID].value,
+			"changed value at requests=%d must not retain a clone", requests)
+	}
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotNil(t, s.sent[spec.StateKey][testEndpointID].value,
+		"unchanged republication must retain the clone")
+	loads.set(testEndpointID, 9)
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	assert.NotNil(t, s.sent[spec.StateKey][testEndpointID].value,
+		"a change after republication replaces the retained clone")
 }
 
 func TestApplyDoesNotWaitForSendLock(t *testing.T) {
@@ -1496,7 +2249,7 @@ func (b *blob) Clone() fwkdl.Cloneable {
 
 func TestBatchOverMessageLimitFailsItsEndpointsUntilItFits(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	size := maxMessageBytes
+	size := maxV2MessageBytes
 	spec := fwkdl.CrossReplicaSpec{
 		StateKey:  "blob",
 		Read:      func(string) fwkdl.Cloneable { return &blob{Data: make([]byte, size)} },
@@ -1653,7 +2406,7 @@ func TestSyncLinkReleasesEachMessageOnceSent(t *testing.T) {
 				// Two values exceed either protocol's limit, so each message holds one.
 				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
 			}
-			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+			a.syncer.recordSent(testStateKey, values, nil, map[string]error{}, time.Now())
 
 			stream := &releasingStream{}
 			require.NoError(t, syncTestLink(t, a.syncer, stream, link))
@@ -1674,7 +2427,7 @@ func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
 			for i := range 8 {
 				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
 			}
-			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+			a.syncer.recordSent(testStateKey, values, nil, map[string]error{}, time.Now())
 
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
@@ -1730,11 +2483,11 @@ func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {
 	require.NoError(t, a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{}))
 	now := time.Now()
 	none := map[string]error{}
-	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, none, now.Add(-stateTTL))
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, nil, none, now.Add(-stateTTL))
 	// x/recorded is recorded but not queued yet, as between recordSent and
 	// enqueue in SetBatch.
-	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, none, now)
-	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, none, now.Add(-stateTTL))
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, nil, none, now)
+	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, nil, none, now.Add(-stateTTL))
 	link := &peerLink{}
 	link.setProtocol(linkProtocolV1)
 
@@ -2535,3 +3288,7 @@ func TestMaxEntriesPerKeyPeaksAtOneMessage(t *testing.T) {
 		})
 	}
 }
+
+// The peer aggregate receives values in sorted replica order, skipping a
+// replica whose stored value is nil. A refresh with values present always
+// advances the version; only a refresh that stays empty is a cache hit.

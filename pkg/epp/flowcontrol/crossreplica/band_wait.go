@@ -65,6 +65,9 @@ type bandSnapshot struct {
 }
 
 func (s *bandSnapshot) Clone() fwkdl.Cloneable {
+	if s == nil {
+		return nil
+	}
 	return &bandSnapshot{Bands: slices.Clone(s.Bands)}
 }
 

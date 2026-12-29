@@ -235,7 +235,13 @@ type keySpec struct {
 }
 
 type sentValue struct {
-	data   []byte
+	data []byte
+	// value is a clone of the value data was encoded from, kept so an
+	// unchanged republication can be recognised without re-encoding.
+	// It is never mutated after it is stored. Nil when no clone is held
+	// (sequenced values), in which case callers fall back to comparing
+	// encoded bytes.
+	value  fwkdl.Cloneable
 	sentAt time.Time
 }
 
@@ -644,21 +650,21 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	hasFirst := false
 	if s.protocolVersion == protocolVersionV2 && !singleOwner && ctx.Err() == nil {
 		firstVal = spec.Read(endpointIDs[0])
-		if seqVal, ok := firstVal.(fwkdl.SequencedValue); ok {
+		if seqVal, ok := firstVal.(fwkdl.SequencedValue); ok && !nilPointerValue(firstVal) {
 			return s.setBatchSequencedV2(ctx, spec, endpointIDs, seqVal, failures)
 		}
 		hasFirst = true
 	}
 
-	// Published bytes are immutable. Capture only the slice headers so a slow
-	// contributor or a large comparison cannot block other publishers.
+	// Published values are immutable. Capture only the sentValue pointers so
+	// a slow contributor or a large comparison cannot block other publishers.
 	now := time.Now()
-	recent := make([][]byte, len(endpointIDs))
+	recent := make([]*sentValue, len(endpointIDs))
 	s.sendMu.Lock()
 	sent := s.sent[spec.StateKey]
 	for i, endpointID := range endpointIDs {
 		if prev := sent[endpointID]; prev != nil && now.Sub(prev.sentAt) < s.refreshInterval {
-			recent[i] = prev.data
+			recent[i] = prev
 		}
 	}
 	s.sendMu.Unlock()
@@ -672,7 +678,8 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		}
 	}
 
-	values := make(map[string][]byte)
+	var values map[string][]byte
+	var clones map[string]fwkdl.Cloneable
 	var unheld []string
 	var prototype fwkdl.Cloneable
 	for i, endpointID := range endpointIDs {
@@ -690,18 +697,72 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			unheld = append(unheld, endpointID)
 			continue
 		}
+		if nilPointerValue(value) {
+			// A typed nil pointer is not caught by the check above, and
+			// its Encode or Clone may dereference the nil receiver.
+			// Treat it as the nil value it is: unheld for a single
+			// owner, an encode failure otherwise, and never call a
+			// method on it.
+			if singleOwner {
+				unheld = append(unheld, endpointID)
+			} else {
+				failures[endpointID] = errors.New("p2p-syncer: encode: cannot encode nil value")
+			}
+			continue
+		}
+		// A value equal to the one last sent needs no re-encode when
+		// gob encoding is deterministic for it, so the encoded bytes
+		// would compare equal below. Encoding is the dominant cost of
+		// an unchanged republication because a fresh gob encoder
+		// re-derives and re-sends the type descriptor for every value.
+		// unchangedSinceSent rejects values whose encoding can differ
+		// despite DeepEqual: GobEncoder, BinaryMarshaler and EncodedValue
+		// implementations can encode state DeepEqual does not see, gob
+		// can preserve the sign of a zero float or complex part that
+		// DeepEqual equates, and map keys are not compared sign by sign.
+		// Those values take the encode path and are suppressed by the byte
+		// comparison only when the bytes match. Values containing NaN
+		// are never DeepEqual and likewise fall through.
+		if prev := recent[i]; prev != nil && prev.value != nil && unchangedSinceSent(value, prev.value) {
+			continue
+		}
 		data, err := crossreplica.EncodeValue(value)
 		if err != nil {
 			failures[endpointID] = fmt.Errorf("p2p-syncer: encode: %w", err)
 			continue
 		}
-		if bytes.Equal(recent[i], data) {
+		if prev := recent[i]; prev != nil && bytes.Equal(prev.data, data) {
+			// The wire form is unchanged, so nothing is resent. Refresh
+			// the retained clone anyway: gob omits zero struct fields,
+			// so a +0 to -0 change encodes to the same bytes, and a
+			// stale clone would fail the sign check above and force a
+			// re-encode on every republication.
+			s.refreshSentClone(spec.StateKey, endpointID, prev, retainedClone(value))
 			continue
 		}
 		if prototype == nil {
 			prototype = value
 		}
+		if values == nil {
+			values = make(map[string][]byte)
+		}
 		values[endpointID] = data
+		// Retain a clone only once an unchanged republication has
+		// shown the endpoint republishes: the byte-equal path above
+		// establishes the first clone, and a changed value after that
+		// replaces it. An endpoint that changes on every cycle never
+		// pays for a clone, or for the comparison against one, that
+		// cannot skip an encode. Clone now, while the value still
+		// matches the bytes just encoded: cloning after the rest of
+		// the batch would retain any mutation made in between as if
+		// it had been sent. The clone is discarded below if framing
+		// the value fails.
+		if prev := recent[i]; prev != nil && prev.value != nil {
+			if clones == nil {
+				clones = make(map[string]fwkdl.Cloneable)
+			}
+			clones[endpointID] = retainedClone(value)
+		}
 	}
 
 	if len(unheld) > 0 {
@@ -730,9 +791,10 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	var queued int
 	if s.protocolVersion == protocolVersionV2 {
 		jobs, v1Msgs, recordFailures := s.encodeValuesV2(spec.StateKey, values, failures)
+		clones := sentClones(clones, recordFailures)
 		// A delete must see the snapshot in both sent and the v2 queues.
 		s.sendMu.Lock()
-		queued = s.recordSentLocked(spec.StateKey, values, recordFailures, now)
+		queued = s.recordSentLocked(spec.StateKey, values, clones, recordFailures, now)
 		s.queueTransfersV2(0, jobs)
 		s.sendMu.Unlock()
 		for _, msg := range v1Msgs {
@@ -744,7 +806,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			msgs = append(msgs, msg)
 			return nil
 		})
-		queued = s.recordSent(spec.StateKey, values, failures, now)
+		queued = s.recordSent(spec.StateKey, values, sentClones(clones, failures), failures, now)
 		for _, msg := range msgs {
 			s.enqueue(msg)
 		}
@@ -757,13 +819,13 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 
 // recordSent records the values about to be queued, read at now, and returns
 // how many there are.
-func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time) int {
+func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, clones map[string]fwkdl.Cloneable, failures map[string]error, now time.Time) int {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	return s.recordSentLocked(key, values, failures, now)
+	return s.recordSentLocked(key, values, clones, failures, now)
 }
 
-func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time) int {
+func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byte, clones map[string]fwkdl.Cloneable, failures map[string]error, now time.Time) int {
 	if s.sent[key] == nil {
 		s.sent[key] = make(map[string]*sentValue)
 	}
@@ -772,7 +834,7 @@ func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byt
 		if _, failed := failures[endpointID]; failed {
 			continue
 		}
-		s.sent[key][endpointID] = &sentValue{data: data, sentAt: now}
+		s.sent[key][endpointID] = &sentValue{data: data, value: clones[endpointID], sentAt: now}
 		s.cache.LoadOrStore(s.cacheKey(key, endpointID), &aggregateCacheEntry{})
 		queued++
 	}

@@ -42,6 +42,9 @@ type bandDemand struct {
 }
 
 func (d *bandDemand) Clone() fwkdl.Cloneable {
+	if d == nil {
+		return nil
+	}
 	c := *d
 	return &c
 }

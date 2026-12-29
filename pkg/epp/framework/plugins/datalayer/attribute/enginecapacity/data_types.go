@@ -56,5 +56,13 @@ func (c *EngineCapacity) Clone() fwkdl.Cloneable {
 		return nil
 	}
 	cp := *c
+	if c.MaxNumSeqs != nil {
+		v := *c.MaxNumSeqs
+		cp.MaxNumSeqs = &v
+	}
+	if c.MaxQueuedRequests != nil {
+		v := *c.MaxQueuedRequests
+		cp.MaxQueuedRequests = &v
+	}
 	return &cp
 }

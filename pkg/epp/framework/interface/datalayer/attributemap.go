@@ -25,6 +25,18 @@ import (
 )
 
 // Cloneable types support cloning of the value.
+//
+// For snapshot-like values, Clone must return a value independent of the
+// receiver: mutating the receiver, or any slice, map or pointed-to value
+// reachable from it, after Clone returns must not change the clone.
+// Callers retain clones and compare later values against them, so a shallow
+// clone makes a changed value look unchanged. DynamicAttribute is the
+// exception: it is a live getter, not a snapshot, and its clone shares the
+// getter (and therefore the state the getter captures) by design; resolve
+// it before retaining or comparing a value. EncodedValue implementations
+// such as the metrics scrape are the other exception: Clone returns the
+// receiver, which is safe only because syncers publish Encoded bytes for
+// them and never compare a retained clone against a later value.
 type Cloneable interface {
 	Clone() Cloneable
 }
@@ -34,7 +46,9 @@ type DynamicAttribute struct {
 	Get func() Cloneable
 }
 
-// Clone implements Cloneable. It copies the function pointer.
+// Clone implements Cloneable. It copies the function pointer, so the clone
+// shares the getter and any state it captures; it is not an independent
+// snapshot. Resolve the getter before retaining or comparing a value.
 func (d *DynamicAttribute) Clone() Cloneable {
 	if d == nil {
 		return nil

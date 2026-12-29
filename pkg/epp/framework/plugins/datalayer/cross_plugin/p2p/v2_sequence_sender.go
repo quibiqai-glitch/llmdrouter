@@ -158,6 +158,10 @@ func (s *P2PSyncer) setBatchSequencedV2(
 				failures[endpointID] = fmt.Errorf("p2p-syncer: expected SequencedValue, got %T", raw)
 				continue
 			}
+			if nilPointerValue(raw) {
+				failures[endpointID] = errors.New("p2p-syncer: encode: cannot encode nil value")
+				continue
+			}
 		}
 		reads = append(reads, sequencedRead{
 			endpointID: endpointID,

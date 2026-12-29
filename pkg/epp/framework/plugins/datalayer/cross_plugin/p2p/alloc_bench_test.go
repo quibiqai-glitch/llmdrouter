@@ -31,7 +31,7 @@ import (
 
 // Allocation benchmarks for the steady-state paths that run on every refresh
 // tick even when nothing changed: unchanged peer refreshes under recvMu,
-// SetBatch encode-before-compare, heartbeat encoding, no-op expiry, and
+// SetBatch unchanged republication, heartbeat encoding, no-op expiry, and
 // aggregate refresh. All in-process: the syncer is never Started, so no
 // sockets or goroutines are involved. Heartbeat therefore measures the
 // encode+enqueue core with zero links (v1 gob path); the socket write is
@@ -41,6 +41,7 @@ var allocBenchSink any
 
 type allocBenchFixture struct {
 	syncer *P2PSyncer
+	loads  *loads
 	spec   fwkdl.CrossReplicaSpec
 	ids    []string
 	raw    []byte
@@ -63,7 +64,7 @@ func newAllocBenchFixture(tb testing.TB, endpoints int) *allocBenchFixture {
 	require.Empty(tb, s.SetBatch(context.Background(), spec, ids, time.Second))
 	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
 	require.NoError(tb, err)
-	return &allocBenchFixture{syncer: s, spec: spec, ids: ids, raw: raw, now: time.Now()}
+	return &allocBenchFixture{syncer: s, loads: loads, spec: spec, ids: ids, raw: raw, now: time.Now()}
 }
 
 // applyFromPeers stores the same value from peers replicas for ids[0].
@@ -94,8 +95,8 @@ func BenchmarkApplyUnchangedRefresh(b *testing.B) {
 }
 
 // BenchmarkSetBatchUnchanged republishes unchanged local values inside the
-// refresh interval: every value is read and encoded before the byte
-// comparison decides nothing is sent.
+// refresh interval: every value is read and compared against the clone of
+// the last sent value, so nothing is encoded or sent.
 func BenchmarkSetBatchUnchanged(b *testing.B) {
 	f := newAllocBenchFixture(b, 32)
 	b.Run("endpoints=32", func(b *testing.B) {
@@ -104,6 +105,54 @@ func BenchmarkSetBatchUnchanged(b *testing.B) {
 			allocBenchSink = f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second)
 		}
 	})
+}
+
+// BenchmarkSetBatchChanged is the negative control for
+// BenchmarkSetBatchUnchanged: every value changes on every cycle, so the
+// unchanged check must not add material cost to the encode-and-send path.
+func BenchmarkSetBatchChanged(b *testing.B) {
+	benchmarkSetBatchChurn(b, 32)
+}
+
+// BenchmarkSetBatchMixed changes half the endpoints per cycle.
+func BenchmarkSetBatchMixed(b *testing.B) {
+	benchmarkSetBatchChurn(b, 16)
+}
+
+func benchmarkSetBatchChurn(b *testing.B, changing int) {
+	b.Helper()
+	f := newAllocBenchFixture(b, 32)
+	b.Run(fmt.Sprintf("endpoints=32/changing=%d", changing), func(b *testing.B) {
+		b.ReportAllocs()
+		requests := int64(5)
+		for b.Loop() {
+			b.StopTimer()
+			requests = 11 - requests
+			for _, id := range f.ids[:changing] {
+				f.loads.set(id, requests)
+			}
+			b.StartTimer()
+			allocBenchSink = f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second)
+		}
+	})
+}
+
+// TestSentCloneRetention bounds what the unchanged check retains: one clone
+// and one encoded copy per endpoint and spec.
+func TestSentCloneRetention(t *testing.T) {
+	f := newAllocBenchFixture(t, 32)
+	// One unchanged republication establishes the retained clones.
+	require.Empty(t, f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second))
+	sent := f.syncer.sent[testStateKey]
+	require.Len(t, sent, 32)
+	dataBytes := 0
+	for _, prev := range sent {
+		require.NotNil(t, prev.value, "every sent value keeps its clone")
+		require.NotEmpty(t, prev.data, "every sent value keeps its encoded copy for the byte-compare fallback")
+		dataBytes += len(prev.data)
+	}
+	t.Logf("retained clones=32 encodedBytes=%d perEndpoint=%d", dataBytes, dataBytes/32)
+	require.Less(t, dataBytes, 32*256)
 }
 
 // BenchmarkSendHeartbeat encodes and enqueues a heartbeat with no links:
@@ -146,26 +195,14 @@ func BenchmarkRefreshAggregate(b *testing.B) {
 
 // Allocation budgets: ceilings are the measured steady-state allocs/op plus
 // small headroom for toolchain variation. Measured values: apply unchanged
-// refresh 0, SetBatch unchanged 611 for 32 endpoints (read and encode run
-// before the byte comparison), heartbeat 23, expire no-op 0, aggregate
-// refresh 12 for 8 peers. Race instrumentation raises the SetBatch and
-// heartbeat floors deterministically, so those two ceilings are defined
-// per build mode in alloc_budget_race_test.go and
-// alloc_budget_norace_test.go. A failure means a refresh, heartbeat, or
-// expiry path started allocating more per tick; fix the allocation or
-// re-measure and justify the new ceiling in the commit.
+// refresh 0, SetBatch unchanged 34 for 32 endpoints (one Read allocation
+// per endpoint plus the failures map and recent-values slice; unchanged
+// values are recognised against the clone of the last sent value, so
+// nothing is encoded), heartbeat 23, expire no-op 0, aggregate
+// refresh 12 for 8 peers. A failure means a refresh, heartbeat, or expiry
+// path started allocating more per tick; fix the allocation or re-measure
+// and justify the new ceiling in the commit.
 func TestAllocBudgets(t *testing.T) {
-	// minAllocs: AllocsPerRun is polluted by parallel package tests;
-	// min of 5 measurements is the deterministic floor.
-	minAllocs := func(runs int, fn func()) float64 {
-		best := testing.AllocsPerRun(runs, fn)
-		for i := 0; i < 4; i++ {
-			if v := testing.AllocsPerRun(runs, fn); v < best {
-				best = v
-			}
-		}
-		return best
-	}
 	assertBudget := func(t *testing.T, ceiling, allocs float64) {
 		t.Helper()
 		t.Logf("allocs/op=%.1f ceiling=%.1f", allocs, ceiling)
@@ -180,21 +217,21 @@ func TestAllocBudgets(t *testing.T) {
 		}
 		env := envelope{Replica: "peer-0", Values: values}
 		f.syncer.apply(testStateKey, env, f.now)
-		assertBudget(t, 2, minAllocs(50, func() {
+		assertBudget(t, 2, testing.AllocsPerRun(50, func() {
 			f.syncer.apply(testStateKey, env, f.now)
 		}))
 	})
 
 	t.Run("setbatch_unchanged_endpoints32", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 32)
-		assertBudget(t, setBatchAllocCeiling, minAllocs(50, func() {
+		assertBudget(t, setBatchAllocCeiling, testing.AllocsPerRun(50, func() {
 			allocBenchSink = f.syncer.SetBatch(context.Background(), f.spec, f.ids, time.Second)
 		}))
 	})
 
 	t.Run("send_heartbeat_no_links", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 1)
-		assertBudget(t, heartbeatAllocCeiling, minAllocs(50, func() {
+		assertBudget(t, heartbeatAllocCeiling, testing.AllocsPerRun(50, func() {
 			f.syncer.sendHeartbeat()
 		}))
 	})
@@ -202,7 +239,7 @@ func TestAllocBudgets(t *testing.T) {
 	t.Run("expire_noop_peers8", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 1)
 		f.applyFromPeers()
-		assertBudget(t, 2, minAllocs(50, func() {
+		assertBudget(t, 2, testing.AllocsPerRun(50, func() {
 			f.syncer.expire(f.now)
 		}))
 	})
@@ -210,10 +247,80 @@ func TestAllocBudgets(t *testing.T) {
 	t.Run("refresh_aggregate_peers8", func(t *testing.T) {
 		f := newAllocBenchFixture(t, 1)
 		f.applyFromPeers()
-		assertBudget(t, 14, minAllocs(50, func() {
+		assertBudget(t, 14, testing.AllocsPerRun(50, func() {
 			f.syncer.recvMu.Lock()
 			f.syncer.refreshAggregateLocked(testStateKey, f.ids[0])
 			f.syncer.recvMu.Unlock()
 		}))
 	})
+}
+
+// bandShapedValue mirrors the small all-integer snapshot values some
+// contributors publish (two uint64 counters), so the unchanged and
+// changed rows below price a small value next to the larger in-flight
+// load fixture above.
+type bandShapedValue struct {
+	Queued uint64
+	Bytes  uint64
+}
+
+func (v *bandShapedValue) Clone() fwkdl.Cloneable {
+	cp := *v
+	return &cp
+}
+
+func benchmarkSetBatchBandShaped(b *testing.B, changing int) {
+	b.Helper()
+	s := newP2PSyncer(context.Background(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	ids := make([]string, 32)
+	values := make(map[string]uint64, len(ids))
+	for i := range ids {
+		ids[i] = fmt.Sprintf("vortex/backend-rank-%d", i)
+		values[ids[i]] = 5
+	}
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey: testStateKey,
+		Read: func(endpointID string) fwkdl.Cloneable {
+			return &bandShapedValue{Queued: values[endpointID], Bytes: 100}
+		},
+		Aggregate: func(vals []any) any {
+			total := &bandShapedValue{}
+			for _, v := range vals {
+				if band, ok := v.(*bandShapedValue); ok {
+					total.Queued += band.Queued
+					total.Bytes += band.Bytes
+				}
+			}
+			return total
+		},
+	}
+	require.Empty(b, s.SetBatch(context.Background(), spec, ids, time.Second))
+	b.Run(fmt.Sprintf("endpoints=32/changing=%d", changing), func(b *testing.B) {
+		b.ReportAllocs()
+		queued := uint64(5)
+		for b.Loop() {
+			if changing > 0 {
+				b.StopTimer()
+				queued = 11 - queued
+				for _, id := range ids[:changing] {
+					values[id] = queued
+				}
+				b.StartTimer()
+			}
+			allocBenchSink = s.SetBatch(context.Background(), spec, ids, time.Second)
+		}
+	})
+}
+
+// BenchmarkSetBatchUnchangedBandShaped republishes unchanged small
+// integer values: nothing is encoded or sent.
+func BenchmarkSetBatchUnchangedBandShaped(b *testing.B) {
+	benchmarkSetBatchBandShaped(b, 0)
+}
+
+// BenchmarkSetBatchChangedBandShaped changes every small integer value
+// on every cycle, pricing the unchanged check and clone retention on
+// the encode-and-send path for a small value.
+func BenchmarkSetBatchChangedBandShaped(b *testing.B) {
+	benchmarkSetBatchBandShaped(b, 32)
 }

@@ -562,6 +562,12 @@ func (w *workload) bulkBytes(t testing.TB, stats *workloadStats, frames int) int
 			if window.last == sent {
 				continue
 			}
+			// A clone refresh replaces the sent entry with the same bytes
+			// and send time and frames nothing, so it is already framed.
+			if window.last != nil && sent != nil && window.last.sentAt.Equal(sent.sentAt) && bytes.Equal(window.last.data, sent.data) {
+				window.last = sent
+				continue
+			}
 			window.last = sent
 			ev.EndpointId, ev.Payload = id, sent.data
 			entry := v2EndpointEntrySize(&ev)
@@ -580,12 +586,17 @@ func (w *workload) bulkBytes(t testing.TB, stats *workloadStats, frames int) int
 	var sample []byte
 	for id, window := range w.windows {
 		sent := w.sender.sent[workloadKey][id]
-		if window.last != sent {
+		// A clone refresh replaces the sent entry with the same bytes and
+		// send time and frames nothing, so it is already framed.
+		cloneRefresh := window.last != nil && sent != nil && window.last.sentAt.Equal(sent.sentAt) && bytes.Equal(window.last.data, sent.data)
+		if window.last != sent && !cloneRefresh {
 			window.last = sent
 			sample = sent.data
 			payload += len(sample)
 			entries++
 			stats.hashBytes += int64(window.hashes * 8 * len(w.links))
+		} else {
+			window.last = sent
 		}
 	}
 	if (entries == 0) != (frames == 0) || frames > entries*len(w.links) {
