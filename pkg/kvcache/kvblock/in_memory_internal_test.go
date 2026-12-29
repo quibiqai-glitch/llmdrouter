@@ -286,3 +286,22 @@ func TestInMemoryIndexAddKeepsItsOwnChain(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, found, 2)
 }
+
+func TestPodCacheMatchingOrdinalMask(t *testing.T) {
+	pc := &PodCache{}
+	entries := []EntryRef{
+		{PodEntry: PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu"}, PodOrdinal: 0},
+		{PodEntry: PodEntry{PodIdentifier: "pod-b", DeviceTier: "gpu"}, PodOrdinal: 64},
+		{PodEntry: PodEntry{PodIdentifier: "pod-c", DeviceTier: "cpu"}, PodOrdinal: 65},
+	}
+	pc.publish(entries)
+	// Ordinal 128 shares bit 0 with ordinals 0 and 64: the mask admits
+	// the scan, the ordinal comparison rejects every entry.
+	assert.Empty(t, pc.matchingOrdinal(128))
+	assert.Equal(t, []PodEntry{entries[1].PodEntry}, pc.matchingOrdinal(64))
+	// Ordinal 2 has no bit set: ruled out without a scan.
+	assert.Nil(t, pc.matchingOrdinal(2))
+	// Emptying the cache clears the mask.
+	pc.publish(nil)
+	assert.Nil(t, pc.matchingOrdinal(0))
+}

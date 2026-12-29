@@ -185,6 +185,56 @@ func (s *lruStore) Keys() []BlockHash {
 	return keys
 }
 
+// keyCache pairs a key with its cache in a snapshot chunk.
+type keyCache struct {
+	key BlockHash
+	pc  *PodCache
+}
+
+// snapshotCursor resumes a chunked snapshot scan. node is the next node to
+// visit and seq the sequence number of the last node visited, which lets
+// the scan resume by sequence when the cursor node was dropped (and its
+// links cleared) between chunks.
+type snapshotCursor struct {
+	node    *sieveNode
+	seq     uint64
+	started bool
+	done    bool
+}
+
+// snapshotChunk appends up to cap(buf) key/cache pairs, oldest first,
+// starting where cursor left off, under one shared lock acquisition. It
+// returns an empty slice when the scan is complete. A key dropped and
+// reinserted after it was visited can appear again; callers must tolerate
+// revisiting a key. Keys are not marked visited.
+func (s *lruStore) snapshotChunk(cursor *snapshotCursor, buf []keyCache) []keyCache {
+	if cursor.done {
+		return buf[:0]
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := cursor.node
+	if !cursor.started {
+		n = s.tail
+		cursor.started = true
+	} else if n != nil && s.nodes[n.key] != n {
+		// The cursor node left the store between chunks; resume at the
+		// first node inserted after the last one visited.
+		n = s.tail
+		for n != nil && n.seq <= cursor.seq {
+			n = n.prev
+		}
+	}
+	for n != nil && len(buf) < cap(buf) {
+		buf = append(buf, keyCache{key: n.key, pc: n.value})
+		cursor.seq = n.seq
+		n = n.prev
+	}
+	cursor.node = n
+	cursor.done = n == nil
+	return buf
+}
+
 func (s *lruStore) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

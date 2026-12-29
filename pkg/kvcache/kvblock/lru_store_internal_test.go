@@ -239,3 +239,30 @@ func TestLRUStoreConcurrentReadersAndWriter(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, 64, s.Len())
 }
+
+func TestSnapshotChunkResumesAfterCursorDrop(t *testing.T) {
+	s := fullStore(t, 8)
+	var cursor snapshotCursor
+	buf := make([]keyCache, 0, 3)
+	var got []BlockHash
+	chunk := s.snapshotChunk(&cursor, buf[:0])
+	for _, kc := range chunk {
+		got = append(got, kc.key)
+	}
+	// Drop the cursor node (key 4) and an already-visited key between
+	// chunks; the scan must resume after key 3 without revisiting it.
+	s.Remove(4)
+	s.Remove(1)
+	for {
+		chunk = s.snapshotChunk(&cursor, buf[:0])
+		if len(chunk) == 0 {
+			break
+		}
+		for _, kc := range chunk {
+			got = append(got, kc.key)
+		}
+	}
+	assert.Equal(t, []BlockHash{1, 2, 3, 5, 6, 7, 8}, got)
+	// A completed cursor stays complete.
+	assert.Empty(t, s.snapshotChunk(&cursor, buf[:0]))
+}

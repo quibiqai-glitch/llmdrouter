@@ -175,6 +175,14 @@ type PodCache struct {
 	// entries is the published slice, ordered least recently added first. It
 	// is nil when the cache is empty.
 	entries atomic.Pointer[[]EntryRef]
+	// podMask has bit PodOrdinal%64 set for each published entry's pod. It
+	// lets Clear skip a key without scanning its entries when the cleared
+	// pod cannot hold it; a set bit can be a false positive from another
+	// pod sharing the bit, never a false negative for the published slice
+	// it was computed from. publish stores the mask before the entries it
+	// describes, so a reader that sees new entries also sees their mask,
+	// and a reader racing a publish may scan on a stale set bit.
+	podMask atomic.Uint64
 }
 
 // load returns the published entries, which the caller must not modify.
@@ -189,6 +197,11 @@ func (pc *PodCache) load() []EntryRef {
 // load. It returns the change in allocated entry slots. pc.mu must be held.
 func (pc *PodCache) publish(entries []EntryRef) (slots int) {
 	before := cap(pc.load())
+	var mask uint64
+	for i := range entries {
+		mask |= 1 << (entries[i].PodOrdinal & 63)
+	}
+	pc.podMask.Store(mask)
 	if len(entries) == 0 {
 		pc.entries.Store(nil)
 		return -before
@@ -331,12 +344,16 @@ func (pc *PodCache) filteredEntries(allowed sets.Set[string]) (filtered []PodEnt
 	return filtered, total
 }
 
-// matching returns the entries belonging to podIdentifier.
-func (pc *PodCache) matching(podIdentifier string) []PodEntry {
+// matchingOrdinal returns the entries belonging to the pod with the given
+// ordinal, or nil without scanning when the pod mask rules the pod out.
+func (pc *PodCache) matchingOrdinal(ordinal uint32) []PodEntry {
+	if pc.podMask.Load()&(1<<(ordinal&63)) == 0 {
+		return nil
+	}
 	entries := pc.load()
 	var matched []PodEntry
 	for i := range entries {
-		if entries[i].PodIdentifier == podIdentifier {
+		if entries[i].PodOrdinal == ordinal {
 			matched = append(matched, entries[i].PodEntry)
 		}
 	}
@@ -728,31 +745,40 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 
 	// A pod is interned by its first Add and never released.
 	m.pods.mu.Lock()
-	_, interned := m.pods.ids[podIdentifier]
+	ordinal, interned := m.pods.ids[podIdentifier]
 	m.pods.mu.Unlock()
 	if !interned {
 		return nil
 	}
 
+	// Scan in snapshot chunks under one shared lock per chunk instead of
+	// materializing every key and taking the store lock per key. Keys
+	// inserted after the scan passes them are not cleared, as with the
+	// previous whole-index key snapshot taken at scan start.
 	var emptied []BlockHash
-	for _, requestKey := range m.data.Keys() {
-		// Peek so a clear does not mark the keys it scans visited.
-		podCache, found := m.data.Peek(requestKey)
-		if !found || podCache == nil {
-			continue
+	var cursor snapshotCursor
+	buf := make([]keyCache, 0, 1024)
+	for {
+		buf = m.data.snapshotChunk(&cursor, buf[:0])
+		if len(buf) == 0 {
+			break
 		}
-
-		matched := slices.DeleteFunc(podCache.matching(podIdentifier), func(e PodEntry) bool {
-			return !e.onTiers(deviceTiers)
-		})
-		if len(matched) == 0 {
-			continue
-		}
-		removed, slots, empty := podCache.removeAll(matched)
-		m.entries.Add(-int64(removed))
-		m.entrySlots.Add(int64(slots))
-		if empty {
-			emptied = append(emptied, requestKey)
+		for _, kc := range buf {
+			if kc.pc == nil {
+				continue
+			}
+			matched := slices.DeleteFunc(kc.pc.matchingOrdinal(ordinal), func(e PodEntry) bool {
+				return !e.onTiers(deviceTiers)
+			})
+			if len(matched) == 0 {
+				continue
+			}
+			removed, slots, empty := kc.pc.removeAll(matched)
+			m.entries.Add(-int64(removed))
+			m.entrySlots.Add(int64(slots))
+			if empty {
+				emptied = append(emptied, kc.key)
+			}
 		}
 	}
 
