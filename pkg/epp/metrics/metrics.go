@@ -697,13 +697,17 @@ type pluginLatencyEntry struct {
 // per series the vector itself would create. Reset clears it together with
 // the vector, so a cached observer never outlives a reset. Stored entry
 // slices are immutable; a first-touch store replaces the slice.
-var pluginLatencyObservers sync.Map // map[string][]pluginLatencyEntry
+type pluginLatencyEntries struct {
+	entries []pluginLatencyEntry
+}
+
+var pluginLatencyObservers sync.Map // map[string]*pluginLatencyEntries
 
 // PluginProcessingLatencyObserver returns the histogram observer for a plugin
 // at an extension point, resolving and caching it on first use.
 func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName string) prometheus.Observer {
 	if entries, ok := pluginLatencyObservers.Load(pluginName); ok {
-		for _, entry := range entries.([]pluginLatencyEntry) {
+		for _, entry := range entries.(*pluginLatencyEntries).entries {
 			if entry.key.extensionPoint == extensionPoint && entry.key.pluginType == pluginType {
 				return entry.observer
 			}
@@ -712,11 +716,11 @@ func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName stri
 	observer := llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
 	key := pluginLatencyKey{extensionPoint, pluginType, pluginName}
 	for {
-		entries, loaded := pluginLatencyObservers.LoadOrStore(pluginName, []pluginLatencyEntry{{key, observer}})
+		entries, loaded := pluginLatencyObservers.LoadOrStore(pluginName, &pluginLatencyEntries{[]pluginLatencyEntry{{key, observer}}})
 		if !loaded {
 			return observer
 		}
-		current := entries.([]pluginLatencyEntry)
+		current := entries.(*pluginLatencyEntries).entries
 		for _, entry := range current {
 			if entry.key == key {
 				return entry.observer
@@ -725,7 +729,7 @@ func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName stri
 		next := make([]pluginLatencyEntry, len(current)+1)
 		copy(next, current)
 		next[len(current)] = pluginLatencyEntry{key, observer}
-		if pluginLatencyObservers.CompareAndSwap(pluginName, entries, next) {
+		if pluginLatencyObservers.CompareAndSwap(pluginName, entries, &pluginLatencyEntries{next}) {
 			return observer
 		}
 	}
