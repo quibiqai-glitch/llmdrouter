@@ -191,6 +191,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 
 // Just for integration test
 func Reset() {
+	pluginLatencyObservers.Clear()
 	requestCombinations.Lock()
 	clear(requestCombinations.seen)
 	requestCombinations.Unlock()
@@ -675,11 +676,31 @@ func RecordSchedulerFailure(reason string) {
 	llmdSchedulerFailuresTotal.WithLabelValues(reason).Inc()
 }
 
+// pluginLatencyKey identifies one plugin_duration_seconds series. All three
+// labels are static per configured plugin, so the key set is finite.
+type pluginLatencyKey struct {
+	extensionPoint string
+	pluginType     string
+	pluginName     string
+}
+
+// pluginLatencyObservers caches the resolved histogram observer per series,
+// so recording a plugin latency does not re-hash the label values, take the
+// metric vector's lock and look the series up on every invocation. It holds
+// at most one entry per series the vector itself would create. Reset clears
+// it together with the vector, so a cached observer never outlives a reset.
+var pluginLatencyObservers sync.Map // map[pluginLatencyKey]prometheus.Observer
+
 // PluginProcessingLatencyObserver returns the histogram observer for a plugin
-// at an extension point. Retain the returned observer only for a single
-// request so Reset can clear the collector between runs.
+// at an extension point, resolving and caching it on first use.
 func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName string) prometheus.Observer {
-	return llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
+	key := pluginLatencyKey{extensionPoint, pluginType, pluginName}
+	if observer, ok := pluginLatencyObservers.Load(key); ok {
+		return observer.(prometheus.Observer)
+	}
+	observer := llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
+	actual, _ := pluginLatencyObservers.LoadOrStore(key, observer)
+	return actual.(prometheus.Observer)
 }
 
 // RecordPluginProcessingLatency records the processing latency for a plugin.
