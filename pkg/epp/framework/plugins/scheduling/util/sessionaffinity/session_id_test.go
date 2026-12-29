@@ -1078,6 +1078,85 @@ func TestResolveSessionID_BoundsLongIdentifiers(t *testing.T) {
 	})
 }
 
+// Boundary semantics pinned so a future trim/hash change cannot silently
+// rebind sessions: invalid UTF-8 hashes by bytes, NBSP is trimmed by
+// strings.TrimSpace, ZWSP/BOM are not, NUL and a colon-less "sha256"
+// pass through unchanged, and 127 bytes stays under the bound.
+func TestResolveSessionID_BoundarySemantics(t *testing.T) {
+	sources := []SessionIDSource{{Header: "x-session-id"}}
+	fromHeader := func(value string) string {
+		req := &scheduling.InferenceRequest{Headers: map[string]string{"x-session-id": value}}
+		return ResolveSessionID(context.Background(), req, sources)
+	}
+	hashOf := func(value string) string {
+		sum := sha256.Sum256([]byte(value))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	invalidUTF8 := strings.Repeat("\xff", 200)
+	if got := fromHeader(invalidUTF8); got != hashOf(invalidUTF8) {
+		t.Errorf("invalid UTF-8 long identifier = %q, want byte oracle %q", got, hashOf(invalidUTF8))
+	}
+	if got := fromHeader("\u00a0session-1\u00a0"); got != "session-1" {
+		t.Errorf("NBSP-padded identifier = %q, want trimmed %q", got, "session-1")
+	}
+	for _, tc := range []struct{ name, id string }{
+		{"zwsp", "\u200bsession-1"},
+		{"bom", "\ufeffsession-1"},
+		{"nul", "session\x001"},
+		{"colonless_prefix", "sha256"},
+		{"127_bytes", strings.Repeat("a", 127)},
+	} {
+		if got := fromHeader(tc.id); got != tc.id {
+			t.Errorf("%s identifier = %q, want unchanged %q", tc.name, got, tc.id)
+		}
+	}
+}
+
+// The bound is on the identifier's logical length. A short identifier
+// that arrives untrimmed as a substring of a larger backing string is
+// returned as that substring and retains the backing allocation; only
+// a trimmed identifier is cloned. Documented here so the claim and the
+// behaviour cannot drift apart unnoticed.
+func TestResolveSessionID_UntrimmedSubstringRetainsBacking(t *testing.T) {
+	huge := strings.Repeat("a", 36) + strings.Repeat("b", 8192)
+	req := &scheduling.InferenceRequest{Headers: map[string]string{"x-session-id": huge[:36]}}
+	got := ResolveSessionID(context.Background(), req, []SessionIDSource{{Header: "x-session-id"}})
+	if got != huge[:36] {
+		t.Fatalf("ResolveSessionID = %q, want %q", got, huge[:36])
+	}
+	if unsafe.StringData(got) != unsafe.StringData(huge) {
+		t.Errorf("untrimmed substring no longer retains backing; update the documented bound")
+	}
+}
+
+// Allocation ceiling as a unit test, so reverting the chunked digest to
+// a whole-string copy fails here rather than only in a benchmark row:
+// the normal path allocates nothing, hashing allocates once regardless
+// of identifier length, and a padded short identifier allocates once
+// for the trimmed clone.
+func TestResolveSessionID_AllocCeiling(t *testing.T) {
+	sources := []SessionIDSource{{Header: DefaultHeader}}
+	for _, tc := range []struct {
+		name string
+		id   string
+		max  float64
+	}{
+		{"short_36", strings.Repeat("a", 36), 0},
+		{"exact_128", strings.Repeat("a", 128), 0},
+		{"long_8192", strings.Repeat("a", 8192), 1},
+		{"long_65536", strings.Repeat("a", 65536), 1},
+		{"padded_short", strings.Repeat(" ", 8192) + strings.Repeat("a", 36) + strings.Repeat(" ", 8192), 1},
+	} {
+		req := &scheduling.InferenceRequest{Headers: map[string]string{DefaultHeader: tc.id}}
+		allocs := testing.AllocsPerRun(20, func() {
+			resolveSessionIDSink = ResolveSessionID(context.Background(), req, sources)
+		})
+		if allocs > tc.max {
+			t.Errorf("%s allocates %.0f/op, want <= %.0f", tc.name, allocs, tc.max)
+		}
+	}
+}
+
 var resolveSessionIDSink string
 
 func BenchmarkResolveSessionID(b *testing.B) {
