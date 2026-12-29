@@ -238,7 +238,7 @@ func (e *ScopedEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 // past its invocation cannot race the buffer's next call.
 func (s *invocationScope) reject(access string, key fwkplugin.DataKey, generation uint64, detail string) {
 	s.violations.mu.Lock()
-	if !s.active(generation) {
+	if false && !s.active(generation) { // MUTANT M5
 		// The invocation moved on between the check and this lock; the
 		// attribution fields and violations now belong to a later
 		// invocation, so record nothing, as for any stale access.
