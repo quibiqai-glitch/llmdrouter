@@ -21,6 +21,7 @@ import (
 	"encoding/gob"
 	"math"
 	"reflect"
+	"sync"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
@@ -47,7 +48,7 @@ func opaqueEncoder(t reflect.Type) bool {
 // uintptr is not a portable gob integer. Named types with a qualifying
 // underlying kind are allowed unless they encode opaquely.
 func mapKeyDeterministic(t reflect.Type) bool {
-	if opaqueEncoder(t) {
+	if opaqueValueType(t) {
 		return false
 	}
 	switch t.Kind() {
@@ -61,10 +62,31 @@ func mapKeyDeterministic(t reflect.Type) bool {
 
 // opaqueValueType reports whether values of type t encode through an
 // opaque encoder or keep their own encoding, so DeepEqual cannot predict
-// their encoded bytes.
+// their encoded bytes. The verdict depends only on the type, so it is
+// cached: reflect Implements checks on every walked node otherwise cost
+// more than the clone retention they guard on the changed path. The
+// verdict is computed without holding the cache lock.
+var opaqueTypeCache struct {
+	sync.RWMutex
+	byType map[reflect.Type]bool
+}
+
 func opaqueValueType(t reflect.Type) bool {
-	return opaqueEncoder(t) || t.Implements(encodedValueType) ||
+	opaqueTypeCache.RLock()
+	opaque, ok := opaqueTypeCache.byType[t]
+	opaqueTypeCache.RUnlock()
+	if ok {
+		return opaque
+	}
+	opaque = opaqueEncoder(t) || t.Implements(encodedValueType) ||
 		reflect.PointerTo(t).Implements(encodedValueType)
+	opaqueTypeCache.Lock()
+	if opaqueTypeCache.byType == nil {
+		opaqueTypeCache.byType = make(map[reflect.Type]bool)
+	}
+	opaqueTypeCache.byType[t] = opaque
+	opaqueTypeCache.Unlock()
+	return opaque
 }
 
 // nilPointerValue reports whether value is a typed nil pointer. Such a
@@ -148,7 +170,7 @@ func gobDeterministic(a, b reflect.Value, depth, budget int) (bool, int) {
 		// DeepEqual already compared primitive elements; only float
 		// sign and encoder shapes below need the walk. Walking a large
 		// []byte element by element would dwarf the encode it skips.
-		if !opaqueEncoder(a.Type().Elem()) {
+		if !opaqueValueType(a.Type().Elem()) {
 			switch a.Type().Elem().Kind() {
 			case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
