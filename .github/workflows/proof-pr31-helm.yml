@@ -16,10 +16,13 @@ jobs:
           path: head
       - uses: actions/checkout@v4
         with:
-          ref: 108ed65b6a487c8afa2af08f1951eadc74ee7e2d
+          ref: 69c6d90dc05431a903fa008f13cb46c8597253c2
           path: base
       - uses: azure/setup-helm@v4
       - run: pip install --quiet pyyaml && helm version
+      - name: Helm lint 3 charts at head
+        run: |
+          for c in linked gateway standalone; do helm lint head/config/charts/llm-d-router-$c; done
       - name: Render matrix (3 charts x p2p on/off x networkPolicy on/off) + diff vs main
         run: |
           python3 - <<'PY'
@@ -130,6 +133,27 @@ jobs:
                   for d in list(b - h)[:2]:
                       print("BASE-ONLY", d[:600])
 
+
+          # perRole leak probe (report-only): standalone coordinator perRole + p2p
+          cmd=["helm","template","rel","head/config/charts/llm-d-router-standalone","--namespace","np-ns",
+               "--set","router.modelServers.matchLabels.app=llm-instance-gateway",
+               "--set","router.inferencePool.create=false","--set","router.proxy.mode=service",
+               "--set","router.proxy.failOpen=false","--set","router.coordinator.enabled=true",
+               "--set","router.epp.flags.allow-experimental-plugins=true",
+               "--set","router.callerAuth.secretName=caller-auth",
+               "--set","router.coordinator.eppTopology=perRole",
+               "--set","router.coordinator.roles.encode.enabled=true",
+               "--set","router.epp.haMode=all-active",
+               "--set","router.epp.crossReplica.enabled=true",
+               "--set","router.epp.crossReplica.type=p2p"]
+          r=subprocess.run(cmd,capture_output=True,text=True)
+          if r.returncode!=0:
+              print("PERROLE RENDER FAIL",r.stderr[-800:])
+          else:
+              docs=[d for d in yaml.safe_load_all(r.stdout) if d]
+              nps,anyp,scoped,peerp,sel,peersel=summarize(docs)
+              print(f"PERROLE standalone p2p=on: NP={len(nps)} any={anyp} scoped={scoped} peer={peerp} docs={len(docs)}")
+              print("PERROLE leak extProc9002/health9003 any-source:", 9002 in anyp and 9003 in anyp)
           if failures:
               print("MATRIX FAIL:", failures)
               sys.exit(1)
