@@ -1837,7 +1837,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     /- name: metrics$/ { want("containerPort:", 19090) }
     /- name: grpc-ext-proc$/ { want("port:", 19002) }
     /- name: http-metrics$/ { want("port:", 19090) }
-    /(startup|liveness|readiness)Probe:/ { probe = $1; probe_ttl = 3 }
+    /(startup|liveness|readiness)Probe:/ { probe = $1; probe_ttl = 3; probe_grpc = 0 }
     /endpointPickerRef:/ { pool_ttl = 4 }
     /--grpc-health-port$/ { health_arg = 1; next }
     health_arg { if ($0 ~ /- "19003"$/) health_arg_ok = 1; health_arg = 0 }
@@ -1857,11 +1857,17 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
           health_ttl = 0
         } else if (--health_ttl == 0) bad = 1
       }
+      # Only grpc-handler probes are EPP health readers; the standalone
+      # proxy sidecar has httpGet probes on its own port in the same render.
       if (probe_ttl > 0) {
-        if ($1 == "port:") {
-          if ($2 != 19003) bad = 1; else probes[probe] = 1
+        if ($1 == "grpc:") {
+          probe_grpc = 1
+        } else if ($1 == "port:") {
+          if (probe_grpc) {
+            if ($2 != 19003) bad = 1; else probes[probe] = 1
+          }
           probe_ttl = 0
-        } else if (--probe_ttl == 0) bad = 1
+        } else if (--probe_ttl == 0 && probe_grpc) bad = 1
       }
       if (pool_ttl > 0) {
         if ($1 == "number:") {
