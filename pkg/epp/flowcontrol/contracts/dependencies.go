@@ -29,5 +29,7 @@ import (
 // enabling support for "Scale-from-Zero" scenarios where endpoints may not exist when the request is first enqueued.
 type EndpointCandidates interface {
 	// Locate returns a list of endpoint candidate metrics that match the criteria defined in the request metadata.
+	// The returned slice may be shared with concurrent callers and must not
+	// be modified; copy it before sorting or filtering in place.
 	Locate(ctx context.Context, requestMetadata map[string]any) []fwkdl.Endpoint
 }

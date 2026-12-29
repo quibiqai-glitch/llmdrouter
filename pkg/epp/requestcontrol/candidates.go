@@ -26,7 +26,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -87,24 +86,24 @@ func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadat
 	// If the user explicitly disabled subset filtering, return the default pool (all endpoint candidates).
 	if d.config.DisableEndpointSubsetFilter {
 		loggerTrace.Info("endpoint subset filtering is explicitly disabled, returning all endpoint candidates")
-		return d.datastore.PodList(datastore.AllPodsPredicate)
+		return d.datastore.PodListAll()
 	}
 
 	// Check if the subset filter namespace exists in metadata.
 	// If not, we assume the request targets the default pool (all endpoint candidates).
 	if requestMetadata == nil {
-		return d.datastore.PodList(datastore.AllPodsPredicate)
+		return d.datastore.PodListAll()
 	}
 
 	subsetMap, found := requestMetadata[metadata.SubsetFilterNamespace].(map[string]any)
 	if !found {
-		return d.datastore.PodList(datastore.AllPodsPredicate)
+		return d.datastore.PodListAll()
 	}
 
 	// Check if the specific endpoint key exists within the subset map.
 	endpointSubsetList, found := subsetMap[metadata.SubsetFilterKey].([]any)
 	if !found {
-		return d.datastore.PodList(datastore.AllPodsPredicate)
+		return d.datastore.PodListAll()
 	}
 
 	log.FromContext(ctx).V(logutil.DEFAULT).Info(

@@ -456,6 +456,11 @@ func (ds *mockDatastore) PoolGet() (*datalayer.EndpointPool, error) {
 func (ds *mockDatastore) ObjectiveGet(_ string) *apixv1.InferenceObjective {
 	return nil
 }
+
+func (ds *mockDatastore) PodListAll() []fwkdl.Endpoint {
+	return ds.pods
+}
+
 func (ds *mockDatastore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
 	res := []fwkdl.Endpoint{}
 	for _, pod := range ds.pods {
