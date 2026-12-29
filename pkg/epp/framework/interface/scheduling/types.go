@@ -202,7 +202,7 @@ func (ep *snapshotEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) 
 
 // NewEndpointsFromSnapshots is the batch form of NewEndpointFromSnapshot for
 // the per-request candidate list: one backing array of endpoints plus the
-// result slice, two allocations for any candidate count, instead of an
+// result slice, two allocations for any non-empty candidate count, instead of an
 // endpoint and an overlay allocation per candidate. Semantics match
 // NewEndpointFromSnapshot per element: meta and metrics are shared read-only
 // snapshots, attribute reads fall through to the snapshot's map, and Put
