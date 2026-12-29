@@ -89,13 +89,18 @@ func (v *Violations) Write() error {
 type ScopedEndpoint struct {
 	inner fwksched.Endpoint
 	scope *invocationScope
-	index int
+	// index and generation pack into the word the index alone used to
+	// occupy, so stamping the generation does not grow the wrapper: the
+	// buffer rewrites every wrapper on every call, and a wider wrapper
+	// measurably slows that rewrite at large candidate counts.
+	index int32
 	// generation is the ScopeBuffer call that produced this wrapper, or 0
 	// for a wrapper from the allocating Scope path. ScopeBuffer reuses one
 	// embedded scope across calls, so the scope pointer alone cannot tell a
 	// wrapper from the current call from one an earlier call left behind;
-	// Owns compares the generation.
-	generation uint64
+	// Owns compares the generation. A buffer is per-request and scopes once
+	// per plugin invocation, so 32 bits cannot wrap within a request.
+	generation uint32
 }
 
 // invocationScope is the confinement state shared by the scoped request and
@@ -167,7 +172,7 @@ func (e *ScopedEndpoint) String() string                       { return e.inner.
 // Index returns the endpoint's position in the slice passed to Scope or
 // ScopeInvocation, allowing callers such as the scheduler to accumulate scores
 // by index without map lookups.
-func (e *ScopedEndpoint) Index() int { return e.index }
+func (e *ScopedEndpoint) Index() int { return int(e.index) }
 
 // Unwrap returns the underlying endpoint. Callers hand plugin results back to
 // the framework unwrapped so endpoint identity -- which the scheduler relies on
@@ -175,12 +180,12 @@ func (e *ScopedEndpoint) Index() int { return e.index }
 func (e *ScopedEndpoint) Unwrap() fwksched.Endpoint { return e.inner }
 
 func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
-	allowed, active := e.scope.checkPut(key, e.generation)
+	allowed, active := e.scope.checkPut(key, uint64(e.generation))
 	if !active {
 		return
 	}
 	if !allowed {
-		e.scope.reject(metrics.DataScopeAccessWrite, key, e.generation,
+		e.scope.reject(metrics.DataScopeAccessWrite, key, uint64(e.generation),
 			"wrote undeclared DataKey %q; add it to Produces()")
 		return
 	}
@@ -188,12 +193,12 @@ func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
 }
 
 func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
-	allowed, active := e.scope.checkGet(key, e.generation)
+	allowed, active := e.scope.checkGet(key, uint64(e.generation))
 	if !active {
 		return nil, false
 	}
 	if !allowed {
-		e.scope.reject(metrics.DataScopeAccessRead, key, e.generation,
+		e.scope.reject(metrics.DataScopeAccessRead, key, uint64(e.generation),
 			"read undeclared DataKey %q; add it to Consumes()")
 		return nil, false
 	}
@@ -204,12 +209,12 @@ func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 // endpoint supports Peek. Callers must not mutate the result. Falls back to
 // Get otherwise.
 func (e *ScopedEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
-	allowed, active := e.scope.checkGet(key, e.generation)
+	allowed, active := e.scope.checkGet(key, uint64(e.generation))
 	if !active {
 		return nil, false
 	}
 	if !allowed {
-		e.scope.reject(metrics.DataScopeAccessRead, key, e.generation,
+		e.scope.reject(metrics.DataScopeAccessRead, key, uint64(e.generation),
 			"read undeclared DataKey %q; add it to Consumes()")
 		return nil, false
 	}
@@ -267,12 +272,12 @@ func (s *invocationScope) reject(access string, key fwkplugin.DataKey, generatio
 // Keys returns only the declared keys that are present, so enumeration cannot
 // be used to discover an attribute the plugin may not read.
 func (e *ScopedEndpoint) Keys() []fwkplugin.DataKey {
-	if !e.scope.active(e.generation) {
+	if !e.scope.active(uint64(e.generation)) {
 		return nil
 	}
 	var keys []fwkplugin.DataKey
 	for _, key := range e.inner.Keys() {
-		if allowed, _ := e.scope.checkGet(key, e.generation); allowed {
+		if allowed, _ := e.scope.checkGet(key, uint64(e.generation)); allowed {
 			keys = append(keys, key)
 		}
 	}
@@ -440,7 +445,7 @@ type ScopeBuffer struct {
 	// counts buffer calls so Owns can reject a wrapper an earlier call left
 	// pointing at the same embedded scope.
 	scope      invocationScope
-	generation uint64
+	generation uint32
 }
 
 // initScope points the buffer's embedded scope at the plugin's declarations
@@ -454,7 +459,7 @@ func (b *ScopeBuffer) initScope(logger logr.Logger, extensionPoint string, p fwk
 	typedName := p.TypedName()
 	spec := scopeSpecFor(logger, p, typedName)
 	b.generation++
-	b.scope.generation.Store(b.generation)
+	b.scope.generation.Store(uint64(b.generation))
 	b.scope.violations.mu.Lock()
 	b.scope.typedName = typedName
 	b.scope.extensionPoint = extensionPoint
@@ -477,7 +482,7 @@ func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksche
 		b.scoped = b.scoped[:n]
 	}
 	for i, endpoint := range endpoints {
-		b.wrappers[i] = ScopedEndpoint{inner: endpoint, scope: scope, index: i, generation: b.generation}
+		b.wrappers[i] = ScopedEndpoint{inner: endpoint, scope: scope, index: int32(i), generation: b.generation}
 		b.scoped[i] = &b.wrappers[i]
 	}
 	return b.scoped
@@ -502,7 +507,7 @@ func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string,
 	scope := b.initScope(logger, extensionPoint, p)
 	var scopedReq *fwksched.InferenceRequest
 	if request != nil {
-		scopedReq = request.WithAttributeScope(scope, b.generation)
+		scopedReq = request.WithAttributeScope(scope, uint64(b.generation))
 	}
 	return scopedReq, b.scopeEndpoints(scope, endpoints), &scope.violations
 }
@@ -520,14 +525,14 @@ func (b *ScopeBuffer) ScopeInvocationDetached(logger logr.Logger, extensionPoint
 ) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
 	scope := newInvocationScope(logger, extensionPoint, p)
 	b.generation++
-	scope.generation.Store(b.generation)
+	scope.generation.Store(uint64(b.generation))
 	// The embedded scope's generation moves too, so a request or wrapper
 	// copy retained from the previous sequential invocation fails closed
 	// during the detached call instead of staying active under it.
-	b.scope.generation.Store(b.generation)
+	b.scope.generation.Store(uint64(b.generation))
 	var scopedReq *fwksched.InferenceRequest
 	if request != nil {
-		scopedReq = request.WithAttributeScope(scope, b.generation)
+		scopedReq = request.WithAttributeScope(scope, uint64(b.generation))
 	}
 	return scopedReq, b.scopeEndpoints(scope, endpoints), &scope.violations
 }
@@ -579,7 +584,7 @@ func wrapEndpoints(scope *invocationScope, endpoints []fwksched.Endpoint) []fwks
 	wrappers := make([]ScopedEndpoint, len(endpoints))
 	scoped := make([]fwksched.Endpoint, len(endpoints))
 	for i, endpoint := range endpoints {
-		wrappers[i] = ScopedEndpoint{inner: endpoint, scope: scope, index: i}
+		wrappers[i] = ScopedEndpoint{inner: endpoint, scope: scope, index: int32(i)}
 		scoped[i] = &wrappers[i]
 	}
 	return scoped
