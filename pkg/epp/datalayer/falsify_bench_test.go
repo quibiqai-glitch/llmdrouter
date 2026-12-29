@@ -37,8 +37,8 @@ func falsifyPod() *unstructured.Unstructured {
 	for i := range 6 {
 		annotations[fmt.Sprintf("annotation-%d", i)] = "some longer annotation value here"
 	}
-	containers := []any{}
-	statuses := []any{}
+	containers := make([]any, 0, 3)
+	statuses := make([]any, 0, 3)
 	for i := range 3 {
 		containers = append(containers, map[string]any{
 			"name":  fmt.Sprintf("container-%d", i),
@@ -63,7 +63,7 @@ func falsifyPod() *unstructured.Unstructured {
 			"state":        map[string]any{"running": map[string]any{"startedAt": "2026-12-29T00:00:00Z"}},
 		})
 	}
-	conditions := []any{}
+	conditions := make([]any, 0, 4)
 	for _, t := range []string{"Initialized", "Ready", "ContainersReady", "PodScheduled"} {
 		conditions = append(conditions, map[string]any{
 			"type": t, "status": "True", "lastTransitionTime": "2026-12-29T00:00:00Z",
