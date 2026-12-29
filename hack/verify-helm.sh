@@ -1947,6 +1947,39 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.extProcPort=-1
   expect_reject "${chart}" 'router.epp.grpcHealthPort must be numeric' \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.grpcHealthPort=9003.5
+  expect_reject "${chart}" 'EPP built-in ports must differ' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-health-port=9002
+  expect_reject "${chart}" 'router.epp.flags.grpc-health-port must be numeric' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set-string router.epp.flags.grpc-health-port=abc
+  expect_reject "${chart}" 'router.epp.flags.grpc-health-port must be between 1 and 65535' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-health-port=0
+  expect_reject "${chart}" 'router.epp.flags.grpc-health-port must be between 1 and 65535' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.flags.grpc-health-port=65536
+  # A custom grpc-health-port flag moves the health readers and renders
+  # exactly one health arg (the validated chart arg, no raw flag copy).
+  epp_health_flag_output="${TEMP_DIR}/${chart}-epp-health-flag-render.yaml"
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.flags.grpc-health-port=19003 \
+    > "${epp_health_flag_output}" || exit 1
+  if ! grep -q 'containerPort: 19003' "${epp_health_flag_output}" \
+    || ! grep -q 'port: 19003' "${epp_health_flag_output}" \
+    || ! grep -q -- '- "19003"' "${epp_health_flag_output}" \
+    || grep -q -- '--grpc-health-port=' "${epp_health_flag_output}"; then
+    echo "${chart} grpc-health-port flag did not move every health reader to 19003 exactly once"
+    exit 1
+  fi
+  # An empty grpc-port flag falls through to extProcPort instead of
+  # rendering an empty --grpc-port= arg.
+  epp_empty_grpc_output="${TEMP_DIR}/${chart}-epp-empty-grpc-render.yaml"
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.extProcPort=19002 --set-string router.epp.flags.grpc-port= \
+    > "${epp_empty_grpc_output}" || exit 1
+  if ! grep -q -- '--grpc-port=19002' "${epp_empty_grpc_output}" \
+    || ! grep -q 'containerPort: 19002' "${epp_empty_grpc_output}" \
+    || grep -q '"--grpc-port="' "${epp_empty_grpc_output}"; then
+    echo "${chart} empty grpc-port flag did not fall through to extProcPort 19002"
+    exit 1
+  fi
 done
 # Valid range edges render at their named containerPorts.
 for chart in llm-d-router-gateway llm-d-router-standalone; do

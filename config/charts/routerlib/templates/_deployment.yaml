@@ -108,6 +108,20 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
           {{- $_ := set $eppFlags "metrics-port" (int $metricsPort) }}
         {{- end }}
       {{- end }}
+      {{- /* The chart renders --grpc-health-port from the validated helper,
+             which reads the flag first; drop the raw flag so it cannot
+             render a second, unvalidated value after the chart arg. */}}
+      {{- if hasKey $eppFlags "grpc-health-port" }}
+        {{- $_ := unset $eppFlags "grpc-health-port" }}
+      {{- end }}
+      {{- if hasKey $eppFlags "grpc-port" }}
+        {{- $rawGrpcPort := index $eppFlags "grpc-port" }}
+        {{- if or (kindIs "invalid" $rawGrpcPort) (eq (trim (toString $rawGrpcPort)) "") }}
+          {{- $_ := unset $eppFlags "grpc-port" }}
+        {{- else }}
+          {{- $_ := set $eppFlags "grpc-port" (int $extProcPort) }}
+        {{- end }}
+      {{- end }}
       {{- if and (eq $proxyType "agentgateway") (not (hasKey $eppFlags "secure-serving")) }}
         {{- $_ := set $eppFlags "secure-serving" false }}
       {{- end }}

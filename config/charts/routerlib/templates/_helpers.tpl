@@ -230,15 +230,34 @@ of one coordinator role. Reads router.proxy directly, because llm-d-router.proxy
 
 {{- define "llm-d-router.epp.extProcPort" -}}
 {{- $flags := .Values.router.epp.flags | default dict -}}
+{{- $flagPort := "" -}}
 {{- if hasKey $flags "grpc-port" -}}
-{{- include "llm-d-router.epp.validatedPort" (dict "value" (index $flags "grpc-port") "source" ".Values.router.epp.flags.grpc-port" "default" 9002) -}}
+{{- $rawFlagPort := index $flags "grpc-port" -}}
+{{- if not (kindIs "invalid" $rawFlagPort) -}}
+{{- $flagPort = trim (toString $rawFlagPort) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $flagPort "" -}}
+{{- include "llm-d-router.epp.validatedPort" (dict "value" $flagPort "source" ".Values.router.epp.flags.grpc-port" "default" 9002) -}}
 {{- else -}}
 {{- include "llm-d-router.epp.validatedPort" (dict "value" .Values.router.epp.extProcPort "source" ".Values.router.epp.extProcPort" "default" 9002) -}}
 {{- end -}}
 {{- end -}}
 
 {{- define "llm-d-router.epp.grpcHealthPort" -}}
+{{- $flags := .Values.router.epp.flags | default dict -}}
+{{- $flagPort := "" -}}
+{{- if hasKey $flags "grpc-health-port" -}}
+{{- $rawFlagPort := index $flags "grpc-health-port" -}}
+{{- if not (kindIs "invalid" $rawFlagPort) -}}
+{{- $flagPort = trim (toString $rawFlagPort) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $flagPort "" -}}
+{{- include "llm-d-router.epp.validatedPort" (dict "value" $flagPort "source" ".Values.router.epp.flags.grpc-health-port" "default" 9003) -}}
+{{- else -}}
 {{- include "llm-d-router.epp.validatedPort" (dict "value" .Values.router.epp.grpcHealthPort "source" ".Values.router.epp.grpcHealthPort" "default" 9003) -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "llm-d-router.validations.epp.ports" -}}
