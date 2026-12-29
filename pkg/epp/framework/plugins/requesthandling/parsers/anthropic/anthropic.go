@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -174,22 +176,93 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
+// usageCounts captures the four token counts of a usage block in the same
+// decode pass that reads the envelope, so extracting usage does not decode
+// the block a second time or allocate a map for it. Counts stay as any so
+// usagecommon.Count sees the same values a map decode produces, including
+// counts reported as strings.
+//
+// Each usage block is decoded as it is read, so a malformed duplicate block
+// errors even when a later block replaces it. Resetting on entry makes the
+// last block win as a whole, with no counts leaking from an earlier block.
+// A usage value that is null or not an object reports no usage, and a
+// malformed number anywhere inside usage still errors: values that are not
+// counts are decoded into a throwaway any rather than skipped, so overflow
+// in an extra field is rejected the same way a map decode rejects it.
+type usageCounts struct {
+	input         any
+	output        any
+	cacheRead     any
+	cacheCreation any
+	present       bool
+	object        bool
+}
+
+func (v *usageCounts) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	*v = usageCounts{present: true}
+	if dec.PeekKind() != '{' {
+		var raw any
+		return jsonv2.UnmarshalDecode(dec, &raw)
+	}
+	v.object = true
+	if _, err := dec.ReadToken(); err != nil {
+		return err
+	}
+	for dec.PeekKind() != '}' {
+		name, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		var target *any
+		switch name.String() {
+		case reqcommon.FieldInputTokens:
+			target = &v.input
+		case reqcommon.FieldOutputTokens:
+			target = &v.output
+		case reqcommon.FieldCacheReadInputTokens:
+			target = &v.cacheRead
+		case reqcommon.FieldCacheCreationInputTokens:
+			target = &v.cacheCreation
+		default:
+			var raw any
+			target = &raw
+		}
+		*target = nil
+		if err := jsonv2.UnmarshalDecode(dec, target); err != nil {
+			return err
+		}
+	}
+	_, err := dec.ReadToken()
+	return err
+}
+
+// usageEnvelope captures only the usage block of a Messages response, so
+// extracting it does not decode (and allocate for) the whole response body.
+type usageEnvelope struct {
+	Usage usageCounts `json:"usage"`
+}
+
 func extractUsage(responseBytes []byte) (*request.Usage, error) {
-	var responseBody map[string]any
-	if err := json.Unmarshal(responseBytes, &responseBody); err != nil {
+	// Exact-case matching keeps a case-variant key such as "Usage" unread,
+	// as the previous whole-body map decode did. Discarded fields are still
+	// syntax-checked, but no longer converted: a number outside usage that
+	// overflows float64 (1e999) no longer errors, matching the streaming
+	// path's struct decode. A number that underflows float64 to zero
+	// (1e-999) is accepted, as the map decode did: strconv.ParseFloat
+	// reports no range error on underflow.
+	var envelope usageEnvelope
+	if err := request.UnmarshalExactCase(responseBytes, &envelope); err != nil {
 		return nil, err
 	}
-
-	usg, ok := responseBody[reqcommon.FieldUsage].(map[string]any)
-	if !ok {
+	if !envelope.Usage.present || !envelope.Usage.object {
 		return nil, nil //nolint:nilnil
 	}
 
 	var tokens inputTokens
-	tokens.add(usg)
+	tokens.addCounts(envelope.Usage.input, envelope.Usage.cacheRead, envelope.Usage.cacheCreation)
 	var usage request.Usage
 	tokens.apply(&usage)
-	usage.CompletionTokens, _ = usagecommon.Count(usg[reqcommon.FieldOutputTokens])
+	usage.CompletionTokens, _ = usagecommon.Count(envelope.Usage.output)
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 
 	return &usage, nil
@@ -205,6 +278,21 @@ type inputTokens struct {
 func (t *inputTokens) add(usg map[string]any) {
 	if t.Add(usg) {
 		t.hasRead = true
+	}
+}
+
+func (t *inputTokens) addCounts(input, cacheRead, cacheCreation any) {
+	if n, _ := usagecommon.Count(input); n > 0 {
+		t.Uncached = n
+	}
+	if read, ok := usagecommon.Count(cacheRead); ok {
+		t.hasRead = true
+		if read > 0 {
+			t.CacheRead = read
+		}
+	}
+	if creation, _ := usagecommon.Count(cacheCreation); creation > 0 {
+		t.CacheCreation = creation
 	}
 }
 
