@@ -113,22 +113,23 @@ func BenchmarkInMemoryIndexClearUnseenPod(b *testing.B) {
 // BenchmarkInMemoryIndexClearSeenPod measures clearing a pod the index has
 // held, as a subscriber does when a pod disconnects or restarts. In the
 // sparse row the pod holds one of 262144 keys, so the scan over the rest
-// dominates; in the dense row it holds every key and the removal work
-// dominates. The pod is re-added between iterations with the timer stopped.
+// dominates; in the dense row it holds every one of 16384 keys and the
+// removal work dominates. The pod is re-added between iterations with the
+// timer stopped.
 func BenchmarkInMemoryIndexClearSeenPod(b *testing.B) {
-	const numKeys = 1 << 18
 	target := []kvblock.PodEntry{{PodIdentifier: "10.1.0.1:8000", DeviceTier: "gpu"}}
 	for _, tc := range []struct {
 		name string
 		keys int
+		held int
 	}{
-		{name: "sparse", keys: 1},
-		{name: "dense", keys: numKeys},
+		{name: "sparse", keys: 1 << 18, held: 1},
+		{name: "dense", keys: 1 << 14, held: 1 << 14},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			idx, keys := populateIndex(b, numKeys, 8)
+			idx, keys := populateIndex(b, tc.keys, 8)
 			ctx := context.Background()
-			held := keys[:tc.keys]
+			held := keys[:tc.held]
 			if err := idx.Add(ctx, nil, held, target); err != nil {
 				b.Fatal(err)
 			}
