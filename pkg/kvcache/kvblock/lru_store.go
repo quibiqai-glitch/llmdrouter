@@ -194,19 +194,25 @@ type keyCache struct {
 // snapshotCursor resumes a chunked snapshot scan. node is the next node to
 // visit and seq the sequence number of the last node visited, which lets
 // the scan resume by sequence when the cursor node was dropped (and its
-// links cleared) between chunks.
+// links cleared) between chunks. limit is the store sequence captured by
+// the first chunk: only nodes inserted before the scan started (seq below
+// limit) are visited, so inserts during the scan neither extend it nor are
+// cleared by it, matching a whole-index snapshot taken at scan start.
 type snapshotCursor struct {
 	node    *sieveNode
 	seq     uint64
+	limit   uint64
 	started bool
 	done    bool
 }
 
 // snapshotChunk appends up to cap(buf) key/cache pairs, oldest first,
-// starting where cursor left off, under one shared lock acquisition. It
-// returns an empty slice when the scan is complete. A key dropped and
-// reinserted after it was visited can appear again; callers must tolerate
-// revisiting a key. Keys are not marked visited.
+// starting where cursor left off, under one shared lock acquisition; buf
+// must have nonzero capacity. It returns an empty slice when the scan is
+// complete. Only keys present when the first chunk ran are visited: a key
+// inserted, or dropped and reinserted, after the scan started takes a
+// sequence at or past the captured limit and is not visited. Keys are not
+// marked visited.
 func (s *lruStore) snapshotChunk(cursor *snapshotCursor, buf []keyCache) []keyCache {
 	if cursor.done {
 		return buf[:0]
@@ -216,6 +222,7 @@ func (s *lruStore) snapshotChunk(cursor *snapshotCursor, buf []keyCache) []keyCa
 	n := cursor.node
 	if !cursor.started {
 		n = s.tail
+		cursor.limit = s.seq
 		cursor.started = true
 	} else if n != nil && s.nodes[n.key] != n {
 		// The cursor node left the store between chunks; resume at the
@@ -225,13 +232,13 @@ func (s *lruStore) snapshotChunk(cursor *snapshotCursor, buf []keyCache) []keyCa
 			n = n.prev
 		}
 	}
-	for n != nil && len(buf) < cap(buf) {
+	for n != nil && n.seq < cursor.limit && len(buf) < cap(buf) {
 		buf = append(buf, keyCache{key: n.key, pc: n.value})
 		cursor.seq = n.seq
 		n = n.prev
 	}
 	cursor.node = n
-	cursor.done = n == nil
+	cursor.done = n == nil || n.seq >= cursor.limit
 	return buf
 }
 

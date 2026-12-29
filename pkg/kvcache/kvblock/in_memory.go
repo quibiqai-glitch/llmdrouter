@@ -752,9 +752,10 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 	}
 
 	// Scan in snapshot chunks under one shared lock per chunk instead of
-	// materializing every key and taking the store lock per key. Keys
-	// inserted after the scan passes them are not cleared, as with the
-	// previous whole-index key snapshot taken at scan start.
+	// materializing every key and taking the store lock per key. The first
+	// chunk captures the store sequence, so keys inserted after the scan
+	// starts are not cleared, as with the previous whole-index key
+	// snapshot taken at scan start.
 	var emptied []BlockHash
 	var cursor snapshotCursor
 	buf := make([]keyCache, 0, 1024)
