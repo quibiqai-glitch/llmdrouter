@@ -544,6 +544,139 @@ func TestProxyBufferPoolGetPut(t *testing.T) {
 
 }
 
+func TestPrefillerProxyByteOracle(t *testing.T) {
+	// Same position-dependent oracle as the decoder leg, through the
+	// prefiller handler: both legs share the pool, so both must prove
+	// byte identity, not just pool identity.
+	want := make([]byte, 64*1024)
+	for i := range want {
+		want[i] = byte(i ^ (i >> 8))
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(want)
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewProxy(Config{Port: "0", DecoderURL: upstreamURL})
+	prefiller, err := s.prefillerProxyHandler(upstreamURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	prefiller.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("proxied response status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	if !bytes.Equal(recorder.Body.Bytes(), want) {
+		t.Fatalf("prefiller body differs from upstream body: got %d bytes, want %d identical bytes", recorder.Body.Len(), len(want))
+	}
+}
+
+func TestDecoderProxyStreamingChunkBoundaries(t *testing.T) {
+	// Chunk sizes straddle the 32768 copy buffer: one byte under, one
+	// byte, exactly one buffer, then a tail. A pooled buffer that is
+	// resliced or offset wrong corrupts bytes at a boundary.
+	want := make([]byte, 32767+1+32768+3)
+	for i := range want {
+		want[i] = byte(i ^ (i >> 8) ^ (i >> 16))
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("upstream ResponseWriter is not a Flusher")
+			return
+		}
+		rest := want
+		for _, n := range []int{32767, 1, 32768, 3} {
+			_, _ = w.Write(rest[:n])
+			flusher.Flush()
+			rest = rest[n:]
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := NewProxy(Config{Port: "0", DecoderURL: upstreamURL}).createDecoderProxyHandler(upstreamURL, false)
+	recorder := httptest.NewRecorder()
+	decoder.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("proxied response status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	if !bytes.Equal(recorder.Body.Bytes(), want) {
+		t.Fatalf("streamed body differs from upstream body: got %d bytes, want %d identical bytes", recorder.Body.Len(), len(want))
+	}
+}
+
+func TestProxyBufferPoolConcurrentUse(t *testing.T) {
+	// Concurrent Get/Put plus parallel proxied responses with distinct
+	// payloads through both legs. Run under -race in CI: a buffer handed
+	// to two responses at once corrupts bytes or trips the detector.
+	const workers = 16
+	payloads := make([][]byte, workers)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.Atoi(r.URL.Query().Get("id"))
+		if err != nil || id < 0 || id >= workers {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write(payloads[id])
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewProxy(Config{Port: "0", DecoderURL: upstreamURL})
+	decoder := s.createDecoderProxyHandler(upstreamURL, false)
+	prefiller, err := s.prefillerProxyHandler(upstreamURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range payloads {
+		payloads[id] = make([]byte, 40*1024)
+		for i := range payloads[id] {
+			payloads[id][i] = byte(id ^ i ^ (i >> 8))
+		}
+	}
+	var wg sync.WaitGroup
+	for id := range workers {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				buf := sharedProxyBufferPool.Get()
+				buf[0] = byte(id)
+				sharedProxyBufferPool.Put(buf)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			handler := decoder
+			if id%2 == 1 {
+				handler = prefiller
+			}
+			for range 10 {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/chat/completions?id="+strconv.Itoa(id), nil))
+				if recorder.Code != http.StatusOK {
+					t.Errorf("worker %d: status = %d, want %d", id, recorder.Code, http.StatusOK)
+					return
+				}
+				if !bytes.Equal(recorder.Body.Bytes(), payloads[id]) {
+					t.Errorf("worker %d: body differs from its upstream payload", id)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 type discardResponseWriter struct{ header http.Header }
 
 func (w *discardResponseWriter) Header() http.Header {

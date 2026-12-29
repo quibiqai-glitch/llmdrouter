@@ -504,6 +504,12 @@ func (s *Server) Clone() *Server {
 // slices, matching the copy buffer httputil.ReverseProxy allocates per
 // request when BufferPool is nil. One pool is shared by every sidecar
 // reverse proxy; buffers are returned after each response copy.
+//
+// Put trusts the httputil.BufferPool contract: the caller returns the
+// exact slice Get handed out, exactly once. ReverseProxy does this (Get,
+// then a deferred Put of the same slice), so an offset slice into a larger
+// array or a double Put cannot occur through the proxies; direct callers
+// must uphold the same contract. Buffers are not zeroed on Put.
 type proxyBufferPool struct {
 	pool sync.Pool
 }
