@@ -40,6 +40,7 @@ const (
 // compile-time type assertion
 var (
 	_ fwksched.Scorer          = &EndpointAttributeScorer{}
+	_ fwksched.IndexedScorer   = &EndpointAttributeScorer{}
 	_ fwkplugin.ConsumerPlugin = &EndpointAttributeScorer{}
 )
 
@@ -182,12 +183,7 @@ func (s *EndpointAttributeScorer) scoreFixedRange(endpoints []fwksched.Endpoint)
 			scores[endpoint] = 0.0
 			continue
 		}
-		normalized := (float64(value) - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
-		normalized = math.Max(0.0, math.Min(1.0, normalized))
-		if s.lowerIsBetter {
-			normalized = 1.0 - normalized
-		}
-		scores[endpoint] = normalized
+		scores[endpoint] = s.normalizeFixed(float64(value))
 	}
 	return scores
 }
@@ -223,16 +219,80 @@ func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoi
 			scores[endpoint] = 0.0
 			continue
 		}
-		if maxValue == minValue {
-			// All endpoints with the attribute have the same value, return a neutral score.
-			scores[endpoint] = 1.0
-			continue
-		}
-		normalized := (value - minValue) / (maxValue - minValue)
-		if s.lowerIsBetter {
-			normalized = 1.0 - normalized
-		}
-		scores[endpoint] = normalized
+		scores[endpoint] = s.normalizeAdaptive(value, minValue, maxValue)
 	}
 	return scores
+}
+
+// normalizeFixed clamps value into [0, 1] over the configured range,
+// inverted when lower is better. NaN stays NaN (math.Max/Min propagate it).
+func (s *EndpointAttributeScorer) normalizeFixed(value float64) float64 {
+	normalized := (value - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
+	normalized = math.Max(0.0, math.Min(1.0, normalized))
+	if s.lowerIsBetter {
+		normalized = 1.0 - normalized
+	}
+	return normalized
+}
+
+// normalizeAdaptive scales value against the observed [min, max] range,
+// inverted when lower is better. Equal values (incl. present NaN among them)
+// score 1.0; NaN against a non-degenerate range stays NaN.
+func (s *EndpointAttributeScorer) normalizeAdaptive(value, minValue, maxValue float64) float64 {
+	if maxValue == minValue {
+		return 1.0
+	}
+	normalized := (value - minValue) / (maxValue - minValue)
+	if s.lowerIsBetter {
+		normalized = 1.0 - normalized
+	}
+	return normalized
+}
+
+// ScoreInto implements fwksched.IndexedScorer with the same normalization as
+// Score, writing one score per input position, including for missing and
+// non-finite attribute values.
+func (s *EndpointAttributeScorer) ScoreInto(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, out []float64) {
+	if s.fixedRange != nil {
+		for i, endpoint := range endpoints {
+			value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+			if !ok {
+				out[i] = 0.0
+				continue
+			}
+			out[i] = s.normalizeFixed(float64(value))
+		}
+		return
+	}
+	// Snapshot presence in a bitset (fixed-size to 512 endpoints, heap only
+	// beyond): NaN is a real value, not a missing sentinel, and a second
+	// read could observe a flipped attribute.
+	var presentStack [8]uint64
+	present := presentStack[:]
+	if len(endpoints) > len(presentStack)*64 {
+		present = make([]uint64, (len(endpoints)+63)/64)
+	}
+	minValue := math.Inf(1)
+	maxValue := math.Inf(-1)
+	for i, endpoint := range endpoints {
+		value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+		if !ok {
+			continue
+		}
+		present[i/64] |= 1 << (i % 64)
+		out[i] = float64(value)
+		if out[i] < minValue {
+			minValue = out[i]
+		}
+		if out[i] > maxValue {
+			maxValue = out[i]
+		}
+	}
+	for i := range endpoints {
+		if present[i/64]&(1<<(i%64)) == 0 {
+			out[i] = 0.0
+			continue
+		}
+		out[i] = s.normalizeAdaptive(out[i], minValue, maxValue)
+	}
 }

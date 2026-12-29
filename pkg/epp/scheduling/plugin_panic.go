@@ -67,6 +67,12 @@ func callScorer(ctx context.Context, logger logr.Logger, scorer *WeightedScorer,
 	return scorer.Score(ctx, request, endpoints)
 }
 
+func callIndexedScorer(ctx context.Context, logger logr.Logger, scorer fwksched.IndexedScorer, name fwkplugin.TypedName,
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, scratch []float64) {
+	defer guardPlugin(logger, scorerExtensionPoint, name)
+	scorer.ScoreInto(ctx, request, endpoints, scratch)
+}
+
 func callPicker(ctx context.Context, logger logr.Logger, picker fwksched.Picker, name fwkplugin.TypedName,
 	scored []*fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
 	defer guardPlugin(logger, pickerExtensionPoint, name)

@@ -76,6 +76,19 @@ type Scorer interface {
 	Score(ctx context.Context, request *InferenceRequest, pods []Endpoint) map[Endpoint]float64
 }
 
+// IndexedScorer is an optional Scorer extension writing scores into a
+// caller-owned slice instead of allocating a map. ScoreInto must overwrite
+// every index of out (len(out) == len(pods); missing data scores 0), must not
+// mutate, reorder, retain, or write after returning, and must return the same
+// raw score per position as Score (duplicates scored per position on both
+// paths). Unlike Score it cannot score endpoints outside pods. Raw scores
+// may be non-finite; the caller clamps before weighting. A panic may leave
+// partial results; the caller discards the slice.
+type IndexedScorer interface {
+	Scorer
+	ScoreInto(ctx context.Context, request *InferenceRequest, pods []Endpoint, out []float64)
+}
+
 // Picker picks the final pod(s) to send the request to.
 // Do not retain the scoredPods slice or its Endpoint elements after Pick
 // returns, except in the returned ProfileRunResult. The framework may reuse

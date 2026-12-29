@@ -315,15 +315,33 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 	var indexByEndpoint map[fwksched.Endpoint]int
 
 	collector := decisionhistory.CollectorFromContext(ctx)
+	// IndexedScorers write into shared scratch instead of allocating a map,
+	// but only when nothing downstream needs the map (collector rekeying,
+	// tracing aggregates, debug entries). Nil scratch disables the path.
+	var scratch []float64
+	if collector == nil && !tracingActive && !debugEnabled {
+		for _, scorer := range p.scorers {
+			if _, ok := scorer.Scorer.(fwksched.IndexedScorer); ok {
+				scratch = make([]float64, len(endpoints))
+				break
+			}
+		}
+	}
 	// Iterate through each scorer in the chain and accumulate the weighted scores.
 	for _, scorer := range p.scorers {
 		typedName := scorer.TypedName()
 		if verboseEnabled {
 			verbose.Info("Running scorer plugin", "plugin", typedName)
 		}
-		scores := runScorer(ctx, logger, tracer, tracingActive, scopeBuf, scorer, request, endpoints)
+		scores, indexed := runScorer(ctx, logger, tracer, tracingActive, scopeBuf, scorer, request, endpoints, scratch)
 		if collector != nil {
 			collector.ScorerRan(typedName, scorer.Weight(), endpointScoresByID(scores))
+		}
+		if indexed {
+			for i := range endpoints {
+				storage[i].Score += enforceScoreRange(scratch[i]) * scorer.Weight()
+			}
+			continue
 		}
 		for endpoint, score := range scores { // weight is relative to the sum of weights
 			if debugEnabled {
@@ -364,14 +382,15 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 }
 
 // runScorer invokes a single weighted scorer and records its latency metric.
-// The returned map is the scorer's own, keyed by scoped endpoints; the caller
-// unwraps each key with datalayer.UnscopeEndpoint.
+// With non-nil scratch and an IndexedScorer plugin, scores go into scratch
+// by position and the second return is true; otherwise the returned map is
+// keyed by scoped endpoints (caller unwraps with datalayer.UnscopeEndpoint).
 // When tracing is active it wraps the call in a scorer.<type> span
 // annotated with the scorer's identity, weight, candidate count, and aggregate
 // score signals; aggregates are derived from the returned score map only, with
 // no per-endpoint attribute keys, to keep span cardinality bounded. When
 // tracing is inactive no span or attribute work is performed.
-func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tracingActive bool, scopeBuf *datalayer.ScopeBuffer, scorer *WeightedScorer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tracingActive bool, scopeBuf *datalayer.ScopeBuffer, scorer *WeightedScorer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, scratch []float64) (map[fwksched.Endpoint]float64, bool) {
 	typedName := scorer.TypedName()
 
 	// Scope against the wrapped plugin, not the WeightedScorer: the wrapper
@@ -382,9 +401,18 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 
 	if !tracingActive {
 		before := time.Now()
+		if scratch != nil {
+			// Assert on the wrapped plugin: WeightedScorer embeds only
+			// fwksched.Scorer, so asserting on it would always fail.
+			if indexed, ok := scorer.Scorer.(fwksched.IndexedScorer); ok {
+				callIndexedScorer(ctx, logger, indexed, typedName, scopedRequest, scoped, scratch)
+				metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+				return nil, true
+			}
+		}
 		scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped)
 		metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
-		return scores
+		return scores, false
 	}
 
 	ctx, span := tracer.Start(ctx, "scorer."+typedName.Type, internalSpanOpts...)
@@ -417,7 +445,7 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 		)
 	}
 
-	return scores
+	return scores, false
 }
 
 func requestSpanAttributes(request *fwksched.InferenceRequest) []attribute.KeyValue {
