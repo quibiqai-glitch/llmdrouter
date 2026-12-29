@@ -81,7 +81,8 @@ func NewDefaultHTTPModelsDataSource(name string) (*http.HTTPDataSource[*extmodel
 	return http.NewHTTPDataSource(defaultModelsScheme, reqcommon.PathModels,
 		http.TLSOptions{SkipVerify: defaultModelsInsecureSkipVerify},
 		ModelsDataSourceType, name, parseModels,
-		http.WithUseInferenceEndpoint(), http.WithAutoSharedScrape())
+		http.WithUseInferenceEndpoint(), http.WithAutoSharedScrape(),
+		http.WithAuthorization(reqcommon.VLLMAPIKeyAuthorization()))
 }
 
 // ModelDataSourceFactory is a factory function used to instantiate data layer's
