@@ -1,6 +1,7 @@
 name: PR54 Mutant Execution (proof branch only)
 on:
-  workflow_dispatch:
+  push:
+    branches: [agent/pr54-r5-mutants]
 permissions:
   contents: read
 jobs:
