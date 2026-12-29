@@ -77,6 +77,10 @@ func (d *stubRequestDatastore) PodList(_ func(fwkdl.Endpoint) bool) []fwkdl.Endp
 	return d.endpoints
 }
 
+func (d *stubRequestDatastore) PodListAll() []fwkdl.Endpoint {
+	return d.endpoints
+}
+
 type stubResponder struct {
 	response *fwkrh.LocalResponse
 	err      error

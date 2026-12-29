@@ -97,6 +97,11 @@ type Datastore interface {
 
 	// PodList lists pods matching the given predicate.
 	PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint
+	// PodListAll returns all tracked endpoints without copying the cached
+	// snapshot. The returned slice is shared with concurrent callers and
+	// must not be modified; use PodList when a private or filtered copy is
+	// needed.
+	PodListAll() []fwkdl.Endpoint
 	// PodUpdateOrAddIfNotExist stores or updates the endpoints for the given pod. It returns an
 	// error when an endpoint registration was dropped (see upsertEndpoint); the pod is then not
 	// tracked by the datastore and the caller must retry (e.g. by requeuing the reconcile).
@@ -332,6 +337,12 @@ func (ds *datastore) ModelRewriteGetAll() []*v1alpha2.InferenceModelRewrite {
 // /// Pods/endpoints APIs ///
 // TODO: add a flag for callers to specify the staleness threshold for metrics.
 // ref: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/1046#discussion_r2246351694
+// PodListAll returns the cached endpoint snapshot directly. The returned
+// slice is shared with concurrent callers and must not be modified.
+func (ds *datastore) PodListAll() []fwkdl.Endpoint {
+	return ds.podsSnapshotCurrent()
+}
+
 func (ds *datastore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
 	snapshot := ds.podsSnapshotCurrent()
 	res := make([]fwkdl.Endpoint, 0, len(snapshot))
