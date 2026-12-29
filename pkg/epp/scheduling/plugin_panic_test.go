@@ -51,7 +51,7 @@ func TestSchedulePluginPanicFailsTheCycle(t *testing.T) {
 			req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "any-model"}
 
 			plugin.armed = true
-			result, err := scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1"))
+			result, err := scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1", "pod2"))
 			assert.Nil(t, result)
 			var e errcommon.Error
 			require.ErrorAs(t, err, &e)
@@ -60,11 +60,17 @@ func TestSchedulePluginPanicFailsTheCycle(t *testing.T) {
 			assert.Equal(t, map[string]float64{"extension_point=" + extensionPoint + ",plugin_name=boom,plugin_type=panic": 1},
 				counterSeries(t, "llm_d_epp_plugin_panics_total"))
 			assert.Equal(t, map[string]float64{"reason=plugin_panic": 1}, counterSeries(t, failuresMetric))
+			if extensionPoint == scorerExtensionPoint {
+				assert.Equal(t, 1, plugin.scoreIntoCalls, "scorer panic must come from ScoreInto, not Score")
+			}
 
 			plugin.armed = false
-			result, err = scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1"))
+			result, err = scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1", "pod2"))
 			require.NoError(t, err, "the scheduler keeps serving after a recovered panic")
 			assert.Equal(t, "pod1", result.ProfileResults["default"].TargetEndpoints[0].GetMetadata().ID.Name)
+			if extensionPoint == scorerExtensionPoint {
+				assert.Equal(t, 2, plugin.scoreIntoCalls, "recovery cycle runs ScoreInto again")
+			}
 		})
 	}
 }
@@ -72,8 +78,9 @@ func TestSchedulePluginPanicFailsTheCycle(t *testing.T) {
 // panicPlugin keeps, scores and picks every endpoint, and panics in the hook
 // named by panicIn while armed.
 type panicPlugin struct {
-	panicIn string
-	armed   bool
+	panicIn        string
+	armed          bool
+	scoreIntoCalls int
 }
 
 func (p *panicPlugin) TypedName() fwkplugin.TypedName {
@@ -100,6 +107,22 @@ func (p *panicPlugin) Score(_ context.Context, _ *fwksched.InferenceRequest, end
 		scores[endpoint] = 1
 	}
 	return scores
+}
+
+// ScoreInto makes panicPlugin an IndexedScorer, so the scorer subtest
+// panics on the indexed path (no collector, tracing, or debug logging in
+// Schedule) and must fail the cycle, count the panic, and recover exactly
+// as the map path does. It writes the first position before panicking, so
+// the partial write must not leak into a result or the recovery cycle.
+func (p *panicPlugin) ScoreInto(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, out []float64) {
+	p.scoreIntoCalls++
+	if len(out) > 0 {
+		out[0] = 1
+	}
+	p.hook(scorerExtensionPoint)
+	for i := range endpoints {
+		out[i] = 1
+	}
 }
 
 func (p *panicPlugin) Pick(_ context.Context, scored []*fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
