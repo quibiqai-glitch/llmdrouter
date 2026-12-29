@@ -1577,9 +1577,6 @@ func TestCheckedTokenSumAndMergeUsageProperty(t *testing.T) {
 			}
 			if dst.PromptTokenDetails != nil {
 				assert.GreaterOrEqual(t, dst.PromptTokenDetails.CachedTokens, 0)
-				if dst.PromptTokens > 0 {
-					assert.LessOrEqual(t, dst.PromptTokenDetails.CachedTokens, dst.PromptTokens)
-				}
 			}
 		}
 	}
@@ -1610,17 +1607,19 @@ func TestMergeUsageInvariantKills(t *testing.T) {
 	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 99})
 	assert.Equal(t, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}, dst)
 
-	// Cached above the prompt is clamped, from src and from dst alike,
-	// without mutating the source details.
-	src := fwkrequest.Usage{PromptTokens: 1, PromptTokenDetails: details(42)}
+	// Cached above the prompt is preserved, not clamped: disjoint-bucket
+	// routes report uncached input beside cache reads. Details are copied,
+	// so later source mutation cannot rewrite the recorded usage.
+	src := fwkrequest.Usage{PromptTokens: 30, PromptTokenDetails: details(2000)}
 	dst = fwkrequest.Usage{}
 	mergeUsage(&dst, src)
-	assert.Equal(t, 1, dst.PromptTokenDetails.CachedTokens)
-	assert.Equal(t, 42, src.PromptTokenDetails.CachedTokens)
+	assert.Equal(t, 2000, dst.PromptTokenDetails.CachedTokens)
+	src.PromptTokenDetails.CachedTokens = 7
+	assert.Equal(t, 2000, dst.PromptTokenDetails.CachedTokens)
 	dst = fwkrequest.Usage{PromptTokens: 100, PromptTokenDetails: details(42)}
 	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 1})
 	assert.Equal(t, 1, dst.PromptTokens)
-	assert.Equal(t, 1, dst.PromptTokenDetails.CachedTokens)
+	assert.Equal(t, 42, dst.PromptTokenDetails.CachedTokens)
 
 	// A placeholder zero cached count fills only an unknown cache count.
 	dst = fwkrequest.Usage{PromptTokens: 10, PromptTokenDetails: details(5)}
@@ -1637,7 +1636,7 @@ func TestMergeUsageInvariantKills(t *testing.T) {
 		PromptTokenDetails: details(42)})
 	mergeUsage(&dst, fwkrequest.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 1})
 	assert.Equal(t, fwkrequest.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2,
-		PromptTokenDetails: details(1)}, dst)
+		PromptTokenDetails: details(42)}, dst)
 
 	// Negative accumulated counts are dropped on the disjoint route.
 	dst = fwkrequest.Usage{CompletionTokens: -5}
