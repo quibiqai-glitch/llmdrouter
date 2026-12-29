@@ -19,6 +19,7 @@ package request
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -240,7 +241,7 @@ func StripTransferParams(body map[string]any) []string {
 
 // errNotTokenArray stops a raw token-array classification walk at the first
 // element that settles the verdict; the caller reports false.
-var errNotTokenArray = fmt.Errorf("not a token array")
+var errNotTokenArray = errors.New("not a token array")
 
 // isTokenArrayCompletionsPrompt reports whether a /v1/completions prompt
 // value is a token-ID array ([int, ...]) or batch of token-ID arrays

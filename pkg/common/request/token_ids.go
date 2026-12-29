@@ -213,15 +213,21 @@ func RawJSONTypeName(data []byte) string {
 	}
 }
 
-// IsJSONNull reports whether a body field value is absent-like: nil, or the
-// raw bytes "null" an uninspected null field holds. Treating raw "null" as
-// present flips required-field and route decisions.
+// IsJSONNull reports whether a body field value is absent-like: nil, an
+// empty json.RawMessage (a typed nil held in an any), or the raw bytes
+// "null" an uninspected null field holds. Treating raw "null" as present
+// flips required-field and route decisions. Only json.RawMessage is
+// inspected: a plain []byte("null") is a present value, not absent-like.
 func IsJSONNull(v any) bool {
 	if v == nil {
 		return true
 	}
 	raw, ok := v.(json.RawMessage)
-	return ok && string(bytes.TrimSpace(raw)) == "null"
+	if !ok {
+		return false
+	}
+	raw = bytes.TrimSpace(raw)
+	return len(raw) == 0 || bytes.Equal(raw, []byte("null"))
 }
 
 // rawNonNegativeInt reports whether the raw JSON value is a number

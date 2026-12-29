@@ -376,6 +376,71 @@ func TestRawTokenFieldsLastWinsAndEscapedKeys(t *testing.T) {
 	if !IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
 		t.Fatal("null prompt: want external text route")
 	}
+
+	// Plain+escaped duplicates of the same key: the escaped spelling is
+	// the same field, so last occurrence wins across spellings.
+	parsed, err = DecodeRequestBody([]byte(`{"prompt":[1,2],"prom\u0070t":"hello","token_ids":[3],"token\u005fids":[4]}`), inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
+		t.Fatal("escaped prompt last is a string: want external text route")
+	}
+	ids, err = ParseTokenIDList(parsed["token_ids"].(json.RawMessage))
+	if err != nil || len(ids) != 1 || ids[0] != 4 {
+		t.Fatalf("escaped token_ids last wins: ids=%v err=%v", ids, err)
+	}
+	parsed, err = DecodeRequestBody([]byte(`{"prom\u0070t":"hello","prompt":[1,2]}`), inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
+		t.Fatal("plain prompt last is a token array: want token route")
+	}
+
+	// Null-last is absent-like (required-field error, not a parse error);
+	// null-first is overwritten by the real value.
+	parsed, err = DecodeRequestBody([]byte(`{"prompt":[1,2],"prompt":null,"token_ids":[3],"token_ids":null}`), inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsJSONNull(parsed[FieldPrompt]) || !IsJSONNull(parsed["token_ids"]) {
+		t.Fatal("null-last must be absent-like for both fields")
+	}
+	if !IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
+		t.Fatal("null-last prompt: want external text route")
+	}
+	parsed, err = DecodeRequestBody([]byte(`{"prompt":null,"prompt":[1,2],"token_ids":null,"token_ids":[3]}`), inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsJSONNull(parsed[FieldPrompt]) || IsJSONNull(parsed["token_ids"]) {
+		t.Fatal("null-first must be overwritten by the real value")
+	}
+	if IsExternalTextRoute(APITypeCompletions, parsed[FieldPrompt]) {
+		t.Fatal("prompt after null is a token array: want token route")
+	}
+	ids, err = ParseTokenIDList(parsed["token_ids"].(json.RawMessage))
+	if err != nil || len(ids) != 1 || ids[0] != 3 {
+		t.Fatalf("token_ids after null: ids=%v err=%v", ids, err)
+	}
+
+	// IsJSONNull contract: typed-nil/empty RawMessage is absent-like, a
+	// plain []byte("null") is present, and the check does not allocate.
+	var typedNil json.RawMessage
+	if !IsJSONNull(typedNil) || !IsJSONNull(json.RawMessage{}) || !IsJSONNull(json.RawMessage(" null ")) {
+		t.Fatal("empty or null RawMessage must be absent-like")
+	}
+	if IsJSONNull([]byte("null")) || IsJSONNull(json.RawMessage("[1]")) || IsJSONNull("null") {
+		t.Fatal("non-RawMessage or non-null value must be present")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !IsJSONNull(json.RawMessage("null")) {
+			t.Fatal("raw null must be absent-like")
+		}
+	}); allocs != 0 {
+		t.Fatalf("IsJSONNull allocs/run = %v, want 0", allocs)
+	}
 }
 
 // TestParseTokenIDListAllocationsAndAliasing pins the mechanism: parsing a
@@ -409,6 +474,36 @@ func TestParseTokenIDListAllocationsAndAliasing(t *testing.T) {
 	}
 	if ids[0] != 12345 || ids[32767] != 12345 {
 		t.Fatal("result aliases the input buffer")
+	}
+	// B/op ceilings, not just alloc counts: the size hint (len/6, capped)
+	// over-reserves float-form input and under-reserves single-digit
+	// input, where append doubling makes transient bytes several times
+	// the result. Pin each shape so a hint change cannot silently
+	// regress bytes while keeping the alloc count. Ceilings carry
+	// headroom for size-class rounding across architectures; the result
+	// itself is 4 bytes per token.
+	for _, shape := range []struct {
+		name string
+		elem string
+		// maxBytesPerToken bounds allocated bytes per parsed token.
+		maxBytesPerToken uint64
+	}{
+		{"dense", "12345", 6},
+		{"single-digit", "7", 12},
+		{"float-form", "12345.0", 8},
+		{"mixed", "", 8},
+	} {
+		shapeData := tokenShapeFixture(shape.elem, 32768)
+		if got := allocBytesPerRun(t, func() {
+			ids, err := ParseTokenIDList(shapeData)
+			if err != nil || len(ids) != 32768 {
+				t.Fatalf("%s: ids=%d err=%v", shape.name, len(ids), err)
+			}
+			tokenIDListSink = ids
+		}); got > shape.maxBytesPerToken*32768 {
+			t.Fatalf("ParseTokenIDList %s B/op = %d, want <= %d (%d B/token)",
+				shape.name, got, shape.maxBytesPerToken*32768, shape.maxBytesPerToken)
+		}
 	}
 	// Float-form elements allocate per element on neither path: a
 	// 32K float-form array classifies and parses at the plain-int
@@ -456,6 +551,43 @@ func tokenArrayFixture(n int) []byte {
 	return []byte(sb.String())
 }
 
+// tokenShapeFixture builds an n-element token array repeating elem, or
+// alternating plain and float forms when elem is empty (mixed traffic).
+func tokenShapeFixture(elem string, n int) []byte {
+	var sb strings.Builder
+	sb.WriteByte('[')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		if elem != "" {
+			sb.WriteString(elem)
+		} else if i%2 == 0 {
+			sb.WriteString("12345")
+		} else {
+			sb.WriteString("12345.0")
+		}
+	}
+	sb.WriteByte(']')
+	return []byte(sb.String())
+}
+
+// allocBytesPerRun measures allocated bytes per run of fn via TotalAlloc,
+// the B/op counterpart of testing.AllocsPerRun.
+func allocBytesPerRun(t *testing.T, fn func()) uint64 {
+	t.Helper()
+	fn() // warm up lazy initialization outside the measurement
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const runs = 20
+	for range runs {
+		fn()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / runs
+}
+
 var tokenIDListSink []uint32
 
 // BenchmarkParseTokenIDList compares the raw parse with the boxed decode it
@@ -492,6 +624,79 @@ func BenchmarkParseTokenIDList(b *testing.B) {
 			}
 		})
 	}
+	// Shape rows at 32K: mixed plain/float forms (the float path has no
+	// exact-integer accelerator), single-digit elements (size hint
+	// under-reserves, append doubling), the combined count+parse path
+	// callers actually run for the limit pre-check, and classification
+	// early exit on a first-element string.
+	for _, shape := range []struct {
+		name string
+		elem string
+	}{
+		{"mixed", ""},
+		{"single_digit", "7"},
+		{"float_form", "12345.0"},
+	} {
+		data := tokenShapeFixture(shape.elem, 32768)
+		b.Run("raw_"+shape.name+"_32768", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				ids, err := ParseTokenIDList(data)
+				if err != nil {
+					b.Fatal(err)
+				}
+				tokenIDListSink = ids
+			}
+		})
+		b.Run("boxed_"+shape.name+"_32768", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				var decoded []any
+				if err := json.Unmarshal(data, &decoded); err != nil {
+					b.Fatal(err)
+				}
+				ids, err := ParseTokenIDs(decoded)
+				if err != nil {
+					b.Fatal(err)
+				}
+				tokenIDListSink = ids
+			}
+		})
+	}
+	data := tokenArrayFixture(32768)
+	b.Run("count_parse_32768", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(data)))
+		for b.Loop() {
+			if n, ok := JSONArrayLen(data); !ok || n != 32768 {
+				b.Fatalf("n=%d ok=%v", n, ok)
+			}
+			ids, err := ParseTokenIDList(data)
+			if err != nil {
+				b.Fatal(err)
+			}
+			tokenIDListSink = ids
+		}
+	})
+	earlyExit := []byte(`["hello",` + string(data[1:]))
+	b.Run("classify_early_exit_32768", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if isRawTokenArrayCompletionsPrompt(json.RawMessage(earlyExit)) {
+				b.Fatal("string-first array classified as token array")
+			}
+		}
+	})
+	b.Run("classify_32768", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if !isRawTokenArrayCompletionsPrompt(json.RawMessage(data)) {
+				b.Fatal("dense array not classified as token array")
+			}
+		}
+	})
 }
 
 // TestParseTokenIDListMutantRegressions pins shapes a first-element-only,
