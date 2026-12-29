@@ -743,7 +743,8 @@ func TestBodyAsJSONIgnoresFalseContentLength(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ContentLength %d: %v", contentLength, err)
 		}
-		if string(raw) != `{"model":"m"}` || parsed["model"] != "m" {
+		model, _ := parsed["model"].(json.RawMessage)
+		if string(raw) != `{"model":"m"}` || string(model) != `"m"` {
 			t.Errorf("ContentLength %d: raw %q parsed %v", contentLength, raw, parsed)
 		}
 	}
@@ -792,7 +793,8 @@ func TestReadBodyPresizeBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("bodyAsJSON: %v", err)
 			}
-			if len(raw) != len(tt.body) || raw[len(raw)-1] != '}' || parsed["model"] != "m" {
+			model, _ := parsed["model"].(json.RawMessage)
+			if len(raw) != len(tt.body) || raw[len(raw)-1] != '}' || string(model) != `"m"` {
 				t.Errorf("bodyAsJSON = %d bytes, model %v, want %d bytes", len(raw), parsed["model"], len(tt.body))
 			}
 			if tt.wantCap != 0 && cap(raw) != tt.wantCap {
