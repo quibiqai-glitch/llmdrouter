@@ -81,7 +81,7 @@ EXTRA_SELECTION=${EXTRA_SELECTION:-}
 SELECTION=(
   "pkg/kvcache/kvblock|BenchmarkInMemoryIndexLookup/keys=3750/pods=8/filtered=false|BenchmarkTokensToKVBlockKeysXXH64"
   "pkg/epp/flowcontrol/queue|BenchmarkQueues/PriorityQueue/AddPeekRemove|BenchmarkQueues/PriorityQueue/AddRemove|BenchmarkQueues/PriorityQueue/BulkAddThenBulkRemove"
-  "pkg/common/request|BenchmarkDecodeRequestBody/Chat64KiB|BenchmarkMarshalRequestBody/Chat64KiB_PrefillDecode/MarshalRequestBody"
+  "pkg/common/request|BenchmarkDecodeRequestBody/Chat64KiB|BenchmarkMarshalRequestBody/Chat64KiB_PrefillDecode/MarshalRequestBody|BenchmarkTrustedCallerAuthReference/Body1KiB/VerifyInnerPin|BenchmarkTrustedCallerAuthReference/Body1KiB/VerifyInnerReference|BenchmarkTrustedCallerAuthReference/Body1KiB/SignPin|BenchmarkTrustedCallerAuthReference/Body1KiB/SignReference|BenchmarkTrustedCallerAuthReference/Body64KiB/VerifyInnerPin|BenchmarkTrustedCallerAuthReference/Body64KiB/VerifyInnerReference"
   "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix|BenchmarkHashLRUContainsHit|BenchmarkProduce/disjoint/pods=96|BenchmarkProduce/hotspot/pods=96"
   "pkg/epp/framework/plugins/datalayer/cross_plugin/p2p|BenchmarkApplyUnchangedRefresh|BenchmarkSetBatchUnchanged/endpoints=32|BenchmarkSendHeartbeat|BenchmarkExpireNoop/peers=8|BenchmarkRefreshAggregate/peers=8"
   "pkg/epp/framework/plugins/datalayer/discovery/endpointslice|BenchmarkSliceChurn/unchanged_refresh/endpoints=1000|BenchmarkSliceChurn/one_endpoint_flip/endpoints=1000"
