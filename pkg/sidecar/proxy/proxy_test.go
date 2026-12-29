@@ -656,7 +656,7 @@ func TestProxyBufferPoolConcurrentUse(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			handler := decoder
+			var handler http.Handler = decoder
 			if id%2 == 1 {
 				handler = prefiller
 			}
