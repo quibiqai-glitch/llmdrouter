@@ -8,3 +8,8 @@
 {{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.epp") }}
 {{- /* A router.proxy map is checked after validations.epp, so priorityRouting migration errors come first. */}}
 {{ include "llm-d-router.validations.gateway.proxy" $ }}
+{{- $anyPorts := list (include "llm-d-router.epp.extProcPort" . | int) (.Values.router.epp.grpcHealthPort | default 9003 | int) (include "llm-d-router.epp.metricsPort" . | int) }}
+{{- if eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "false" }}
+{{- $anyPorts = list }}
+{{- end }}
+{{ include "llm-d-router.crossReplica.networkPolicy" (dict "root" . "anySourcePorts" $anyPorts) }}

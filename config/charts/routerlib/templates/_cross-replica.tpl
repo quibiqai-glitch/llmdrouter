@@ -52,7 +52,61 @@ The cross-replica type, empty when router.epp.crossReplica.enabled is false.
 {{- $type := include "llm-d-router.crossReplica.type" . -}}
 {{- if eq $type "p2p" }}
 NOTE: Peer-to-peer cross-replica sync listens on unauthenticated plaintext gRPC port {{ include "llm-d-router.crossReplica.p2pPort" . }}.
-Isolate this port to EPP pods with a Kubernetes NetworkPolicy.
+{{- $np := dig "p2p" "networkPolicy" dict (.Values.router.epp.crossReplica | default dict) }}
+{{- if not (kindIs "map" $np) }}{{ $np = dict }}{{ end }}
+{{- $legacy := dict }}
+{{- if eq (include "llm-d-router.isLinkedChart" .) "true" }}
+{{- $legacy = dig "linked" "networkPolicy" dict .Values.router }}
+{{- if not (kindIs "map" $legacy) }}{{ $legacy = dict }}{{ end }}
+{{- end }}
+{{- $npEnabled := true }}
+{{- if hasKey $legacy "enabled" }}{{ $npEnabled = $legacy.enabled }}{{ end }}
+{{- if hasKey $np "enabled" }}{{ $npEnabled = $np.enabled }}{{ end }}
+{{- if $npEnabled }}
+The chart renders a NetworkPolicy that allows this port from EPP pods in this
+namespace only. It restricts traffic only where the CNI enforces
+NetworkPolicy, and the port stays plaintext and unauthenticated within that
+set. An any-source rule in the policy unions with stricter policies; set
+router.epp.crossReplica.p2p.networkPolicy.appPortsFromAnySource=false and
+name the allowed sources in extraIngress to tighten it.
+{{- $appPorts := include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" . }}
+{{- if eq (include "llm-d-router.isLinkedChart" .) "true" }}
+{{- if ne $appPorts "false" }}
+Reachable from any source through this policy: the linked port and metrics.
+{{- else }}
+Reachable from any source through this policy: no application port.
+{{- end }}
+{{- else if ne (include "llm-d-router.isStandaloneChart" .) "true" }}
+{{- if ne $appPorts "false" }}
+Reachable from any source through this policy: ext_proc, gRPC health and metrics.
+{{- else }}
+Reachable from any source through this policy: no application port.
+{{- end }}
+{{- else if eq $appPorts "true" }}
+Reachable from any source through this policy: ext_proc, gRPC health and metrics.
+{{- else if and (eq (include "llm-d-router.coordinator.enabled" .) "true") (eq (include "llm-d-router.coordinator.eppTopology" .) "perRole") }}
+Reachable from any source through this policy: metrics only; ext_proc and gRPC health are reachable only from the release-level proxy pods.
+{{- else if not (dig "enabled" false (include "llm-d-router.proxy" . | fromYaml)) }}
+Reachable from any source through this policy: ext_proc, gRPC health and metrics.
+{{- else if eq (include "llm-d-router.proxyMode" .) "service" }}
+Reachable from any source through this policy: metrics only; ext_proc and gRPC health are reachable only from the proxy pods.
+{{- else }}
+Reachable from any source through this policy: the proxy ports and metrics; ext_proc and gRPC health are reachable only from the proxy pods.
+{{- end }}
+Ports not allowed by this policy are blocked where the CNI enforces NetworkPolicy; allow additional sources through router.epp.crossReplica.p2p.networkPolicy.extraIngress.
+{{- if and (eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "false") (ne (include "llm-d-router.isStandaloneChart" .) "true") (not (dig "extraIngress" list $np)) (not (dig "extraIngress" list $legacy)) }}
+WARNING: appPortsFromAnySource=false with no extraIngress leaves the
+application ports reachable from no source; only the p2p port is allowed.
+{{- end }}
+{{- else }}
+WARNING: the NetworkPolicy is disabled by value
+(router.epp.crossReplica.p2p.networkPolicy.enabled=false), so the p2p port
+is reachable from any source that can route to the EPP pods.
+{{- end }}
+{{- if $legacy }}
+NOTE: router.linked.networkPolicy is deprecated; use
+router.epp.crossReplica.p2p.networkPolicy instead.
+{{- end }}
 The unmodified default and optimized-baseline profiles share capped recent
 approximate prefix-cache windows across replicas, but do not consume shared
 in-flight load. In active-active mode, select payload-agnostic.yaml or add a

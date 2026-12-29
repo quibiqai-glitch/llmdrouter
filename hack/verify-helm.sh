@@ -3919,3 +3919,118 @@ epp.endpoint_target_ports epp.endpoint_target_ports[0]=1
 EOF_LINKED_OWNED
 expect_reject "${linked_chart}" "EPP_REDIS_PASSWORD is reserved" "${linked_args[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis --set router.epp.crossReplica.redis.address=redis:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set 'router.linked.env[0].name=EPP_REDIS_PASSWORD' --set 'router.linked.env[0].value=x'
 expect_reject "${linked_chart}" "EPP_STARTUP_CONFIG_REVISION is reserved" "${linked_args[@]}" --set router.epp.watchConfigFile=true --set 'router.linked.env[0].name=EPP_STARTUP_CONFIG_REVISION' --set 'router.linked.env[0].value=x'
+
+echo "Verifying the p2p NetworkPolicy render matrix..."
+# count|any-source ports|proxy-scoped ports|peer rule selects the policy pods|policyTypes|namespace|protocols
+np_case() {
+  local name="$1" chart="$2" want="$3"
+  shift 3
+  local out got
+  # crossReplica requires an explicit haMode in the gateway and standalone
+  # charts; the linked chart rejects haMode (its replicas are all active).
+  local -a ha_args=()
+  if [ "${chart}" != linked ]; then
+    case " $* " in *"crossReplica.enabled=true"*) ha_args=(--set router.epp.haMode=all-active) ;; esac
+  fi
+  out=$("${HELM}" template rel "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" --namespace np-ns \
+    --set router.modelServers.matchLabels.app=x "${ha_args[@]}" "$@") || { echo "np ${name}: render failed"; exit 1; }
+  local np='select(.kind == "NetworkPolicy")'
+  got=$("${YQ}" ea -N "[${np}] | length" <<<"${out}")
+  got+="|$("${YQ}" ea -N "[${np} | .spec.ingress[] | select(has(\"from\") | not) | .ports[].port] | sort | join(\",\")" <<<"${out}")"
+  got+="|$("${YQ}" ea -N "[${np} | .spec.ingress[] | select(.from[0].podSelector.matchLabels | has(\"llm-d-router-proxy\")) | .ports[].port] | sort | join(\",\")" <<<"${out}")"
+  local sel peer
+  sel=$("${YQ}" ea -N "[${np} | .spec.podSelector.matchLabels | to_entries | sort_by(.key) | map(.key + \"=\" + .value) | join(\",\")] | join(\";\")" <<<"${out}")
+  peer=$("${YQ}" ea -N "[${np} | .spec.ingress[] | select(.ports[0].port == 9005) | .from[0].podSelector.matchLabels | to_entries | sort_by(.key) | map(.key + \"=\" + .value) | join(\",\")] | join(\";\")" <<<"${out}")
+  if [ -n "${sel}" ]; then [ "${sel}" = "${peer}" ] && got+="|true" || got+="|false"; else got+="|"; fi
+  got+="|$("${YQ}" ea -N "[${np} | .spec.policyTypes[]] | join(\",\")" <<<"${out}")"
+  got+="|$("${YQ}" ea -N "[${np} | .metadata.namespace] | join(\",\")" <<<"${out}")"
+  got+="|$("${YQ}" ea -N "[${np} | .spec.ingress[]? | .ports[]?] | select(length > 0) | map(.protocol // \"MISSING\") | unique | sort | join(\",\")" <<<"${out}")"
+  [ "${got}" = "${want}" ] || { echo "np ${name}: got ${got}, want ${want}"; exit 1; }
+  echo "np ${name} ok"
+}
+np_p2p=(--set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p)
+np_key=router.epp.crossReplica.p2p.networkPolicy
+for np_chart in linked gateway standalone; do
+  np_case "${np_chart}-off" "${np_chart}" "0||||||"
+  np_case "${np_chart}-optout" "${np_chart}" "0||||||" "${np_p2p[@]}" --set "${np_key}.enabled=false"
+done
+np_case linked-p2p linked "1|8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case gateway-p2p gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case standalone-p2p standalone "1|8081,9090,19001|9002,9003|true|Ingress|np-ns|TCP" "${np_p2p[@]}"
+np_case linked-legacy-off linked "0||||||" "${np_p2p[@]}" --set router.linked.networkPolicy.enabled=false
+np_case gateway-legacy-ignored gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set router.linked.networkPolicy.enabled=false
+np_case standalone-legacy-ignored standalone "1|8081,9090,19001|9002,9003|true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"port":1}]}]'
+np_case linked-empty-extra-clears-legacy linked "1|8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"port":1}]}]' \
+  --set-json "${np_key}.extraIngress=[]"
+np_case gateway-app-ports-false gateway "1|||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set "${np_key}.appPortsFromAnySource=false"
+np_case standalone-app-ports-true standalone "1|8081,9002,9003,9090,19001||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set "${np_key}.appPortsFromAnySource=true"
+np_case standalone-proxy-disabled standalone "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set router.proxy.enabled=false
+np_case gateway-null-policy gateway "1|9002,9003,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" --set-json "${np_key}=null"
+np_case gateway-extra-ingress gateway "1|6060,9002,9003,9090||true|Ingress|np-ns|TCP,UDP" "${np_p2p[@]}" \
+  --set-json "${np_key}.extraIngress=[{\"ports\":[{\"protocol\":\"UDP\",\"port\":6060}]}]"
+np_case linked-legacy-extra-ingress linked "1|6061,8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"protocol":"TCP","port":6061}]}]'
+np_case linked-extra-overrides-legacy linked "1|6062,8080,9090||true|Ingress|np-ns|TCP" "${np_p2p[@]}" \
+  --set-json 'router.linked.networkPolicy.extraIngress=[{"ports":[{"protocol":"TCP","port":6061}]}]' \
+  --set-json "${np_key}.extraIngress=[{\"ports\":[{\"protocol\":\"TCP\",\"port\":6062}]}]"
+np_case standalone-redis standalone "0||||||" --set router.epp.crossReplica.enabled=true \
+  --set router.epp.crossReplica.redis.address=r:6379
+expect_reject llm-d-router-gateway "networkPolicy.enabled must be a bool" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active "${np_p2p[@]}" --set-string "${np_key}.enabled=false"
+expect_reject llm-d-router-gateway "networkPolicy.appPortsFromAnySource must be a bool" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active "${np_p2p[@]}" --set-string "${np_key}.appPortsFromAnySource=false"
+expect_reject llm-d-router-gateway "networkPolicy.extraIngress must be a list of ingress rules" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active "${np_p2p[@]}" --set "${np_key}.extraIngress=oops"
+# Per-role EPPs scope ext_proc/health to the release-level proxy; only metrics
+# is any-source. Three enabled roles render three policies.
+np_per_role=(${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth
+  --set router.coordinator.eppTopology=perRole --set router.coordinator.roles.encode.enabled=true)
+np_case standalone-per-role-p2p standalone "3|9090,9090,9090|9002,9002,9002,9003,9003,9003|true|Ingress|np-ns|TCP" \
+  "${np_per_role[@]}" "${np_p2p[@]}"
+np_case standalone-per-role-app-ports-true standalone "3|9002,9002,9002,9003,9003,9003,9090,9090,9090||true|Ingress|np-ns|TCP" \
+  "${np_per_role[@]}" "${np_p2p[@]}" --set "${np_key}.appPortsFromAnySource=true"
+np_case standalone-service-p2p standalone "1|9090|9002,9003|true|Ingress|np-ns|TCP" \
+  "${np_p2p[@]}" --set router.proxy.mode=service
+np_case standalone-garbage-policy-sync-off standalone "0||||||" --set "${np_key}=oops"
+expect_reject llm-d-router-standalone "requires the Envoy proxy in service mode" \
+  "${np_per_role[@]}" --set router.proxy.mode=sidecar
+expect_reject llm-d-router-standalone "requires the Envoy proxy in service mode" \
+  "${np_per_role[@]}" --set router.proxy.enabled=false
+expect_reject llm-d-router-standalone "requires the release proxy name" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+  --set router.coordinator.eppRole=decode "${np_p2p[@]}"
+expect_reject llm-d-router-standalone "requires the release proxy name" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+  --set router.coordinator.eppRole=decode --set router.releaseProxyName=rel-proxy \
+  --set router.releaseProxyMode=service --set router.releaseProxyEnabled=false "${np_p2p[@]}"
+expect_reject llm-d-router-standalone "networkPolicy must be a map" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+  "${np_p2p[@]}" --set "${np_key}=oops"
+expect_reject llm-d-router-standalone "conflicts with an application port allowed by the NetworkPolicy" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+  "${np_p2p[@]}" --set 'router.proxy.presets.envoy.ports[0].containerPort=9005'
+np_case standalone-collision-policy-disabled standalone "0||||||" \
+  "${np_p2p[@]}" --set 'router.proxy.presets.envoy.ports[0].containerPort=9005' \
+  --set "${np_key}.enabled=false"
+# NOTES reachable sentence follows the rendered policy per topology/mode.
+np_notes() {
+  local want="$1"; shift
+  "${HELM}" template "${TEMP_DIR}/notes-standalone" --show-only templates/notes.yaml \
+    --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+    "${np_p2p[@]}" "$@" > "${TEMP_DIR}/np-notes.out" || exit 1
+  grep -Fq -- "${want}" "${TEMP_DIR}/np-notes.out" || {
+    echo "np notes: missing '${want}' for $*"; cat "${TEMP_DIR}/np-notes.out"; exit 1; }
+  [ "$(grep -c 'Reachable from any source through this policy' "${TEMP_DIR}/np-notes.out")" = 1 ] || {
+    echo "np notes: reachable sentence count != 1 for $*"; exit 1; }
+}
+np_notes "metrics only; ext_proc and gRPC health are reachable only from the release-level proxy pods" \
+  "${np_per_role[@]}"
+np_notes "metrics only; ext_proc and gRPC health are reachable only from the proxy pods" \
+  --set router.proxy.mode=service --set "${np_key}.appPortsFromAnySource=false"
+np_notes "ext_proc, gRPC health and metrics" \
+  --set router.proxy.enabled=false --set "${np_key}.appPortsFromAnySource=false"
+np_notes "the proxy ports and metrics; ext_proc and gRPC health are reachable only from the proxy pods"
+echo "p2p NetworkPolicy per-role and notes cases passed."

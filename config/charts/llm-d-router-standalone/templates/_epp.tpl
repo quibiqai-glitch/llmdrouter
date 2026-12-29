@@ -18,4 +18,30 @@ or one time for each role of a coordinator in the perRole topology.
 {{ include "llm-d-epp.service-monitor" . }}
 {{ include "llm-d-router.rbac" . }}
 {{ include "llm-d-router.inferencepool-resource" . }}
+{{- $proxy := include "llm-d-router.proxy" . | fromYaml -}}
+{{- $anyPorts := list -}}
+{{- $scopedPorts := list (include "llm-d-router.epp.extProcPort" . | int) (.Values.router.epp.grpcHealthPort | default 9003 | int) -}}
+{{- $scopedFrom := include "llm-d-router.proxySelectorLabels" . | fromYaml -}}
+{{- if (.Values.router.coordinator | default dict).eppRole -}}
+{{- /* Per-role EPP: the proxy is one release-level Deployment and is forced
+       off in this context, so scope ext_proc/health to the release proxy
+       identity threaded by coordinator.roleRouter, never to any source. */ -}}
+{{- if not (and (hasKey .Values.router "releaseProxyName") (hasKey .Values.router "releaseProxyMode") (hasKey .Values.router "releaseProxyEnabled") .Values.router.releaseProxyName (eq .Values.router.releaseProxyEnabled true) (eq .Values.router.releaseProxyMode "service")) -}}
+{{- fail "router.coordinator.eppRole is set by the chart for a per-role EPP and requires the release proxy name the chart sets with it; remove router.coordinator.eppRole" -}}
+{{- end -}}
+{{- $scopedFrom = dict "llm-d-router-proxy" .Values.router.releaseProxyName -}}
+{{- $anyPorts = append $anyPorts (include "llm-d-router.epp.metricsPort" . | int) -}}
+{{- if eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "true" -}}
+{{- $anyPorts = concat $anyPorts $scopedPorts }}{{ $scopedPorts = list -}}
+{{- end -}}
+{{- else -}}
+{{- if and $proxy.enabled (eq (include "llm-d-router.proxyMode" .) "sidecar") -}}
+{{- range $proxy.ports }}{{ $anyPorts = append $anyPorts (int .containerPort) }}{{ end -}}
+{{- end -}}
+{{- $anyPorts = append $anyPorts (include "llm-d-router.epp.metricsPort" . | int) -}}
+{{- if or (not $proxy.enabled) (eq (include "llm-d-router.crossReplica.networkPolicy.appPortsFromAnySource" .) "true") -}}
+{{- $anyPorts = concat $anyPorts $scopedPorts }}{{ $scopedPorts = list -}}
+{{- end -}}
+{{- end -}}
+{{ include "llm-d-router.crossReplica.networkPolicy" (dict "root" . "anySourcePorts" $anyPorts "scopedPorts" $scopedPorts "scopedFromLabels" $scopedFrom) -}}
 {{- end -}}
