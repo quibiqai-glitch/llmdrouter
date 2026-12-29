@@ -61,7 +61,7 @@ func (s *Step) tenantValidationError(tenant string) string {
 		return fmt.Sprintf("%s must be at most %d bytes", s.cfg.TenantHeader, maxTenantLen)
 	}
 	if strings.TrimSpace(tenant) != tenant {
-		return fmt.Sprintf("%s must not have leading or trailing whitespace", s.cfg.TenantHeader)
+		return s.cfg.TenantHeader + " must not have leading or trailing whitespace"
 	}
 	if strings.Contains(tenant, ":") {
 		return fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":")
