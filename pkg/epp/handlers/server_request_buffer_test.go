@@ -198,11 +198,13 @@ func TestProcessToolCallingSnapshotSurvivesBufferReuse(t *testing.T) {
 			return bytes.NewBuffer(make([]byte, 0, max(len(first), len(second))))
 		}
 
-		srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, len(first)))
+		// Two chunks each: a body in one end-of-stream chunk never touches
+		// the pool, so buffer reuse only happens on the multi-chunk path.
+		srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, len(first)-1))
 		srv.start(t, server)
 		firstCtx := director.ctx
 		// The second request runs while the first stream is open.
-		next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, len(second)))
+		next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, len(second)-1))
 		next.start(t, server)
 		require.NoError(t, next.finish())
 		if created != 1 {
@@ -219,6 +221,38 @@ func TestProcessToolCallingSnapshotSurvivesBufferReuse(t *testing.T) {
 		return
 	}
 	t.Fatal("no try reused the first request's buffer: the request buffer is not pooled")
+}
+
+func TestProcessToolCallingSnapshotSingleChunkBody(t *testing.T) {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	first := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"first"}]}`)
+	second := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"other"}]}`)
+
+	director := &snapshotReaderDirector{}
+	server := newTestStreamingServer(engine.Dependencies{
+		Config:         engine.Config{EnableToolCallingTelemetry: true},
+		Director:       director,
+		ParserRegistry: registry,
+	})
+	created := 0
+	server.bufferPool.New = func() any {
+		created++
+		return bytes.NewBuffer(make([]byte, 0, max(len(first), len(second))))
+	}
+
+	srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, len(first)))
+	srv.start(t, server)
+	firstCtx := director.ctx
+	next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, len(second)))
+	next.start(t, server)
+	require.NoError(t, next.finish())
+
+	require.Zero(t, created, "a single end-of-stream chunk should not take a pooled buffer")
+	_, ok := toolcalling.RequestSnapshotForBody(firstCtx, reqcommon.APITypeChatCompletions, first)
+	require.True(t, ok, "the first request's snapshot no longer matches its body")
+	_, ok = toolcalling.RequestSnapshotForBody(firstCtx, reqcommon.APITypeChatCompletions, second)
+	require.False(t, ok, "the first request's snapshot matches the second request's body")
+	require.NoError(t, srv.finish())
 }
 
 // streamingResponse returns the response headers and a first response body chunk
