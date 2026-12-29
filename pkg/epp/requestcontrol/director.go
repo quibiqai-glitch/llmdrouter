@@ -1461,12 +1461,7 @@ func (d *Director) SetSpanKind(kind trace.SpanKind) {
 }
 
 func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.Endpoint {
-	result := make([]fwksched.Endpoint, len(endpoints))
-	for i, endpoint := range endpoints {
-		result[i] = fwksched.NewEndpointFromSnapshot(endpoint.GetMetadata(), endpoint.GetMetrics(), endpoint.GetAttributes())
-	}
-
-	return result
+	return fwksched.NewEndpointsFromSnapshots(endpoints)
 }
 
 // HandleResponseHeader is called when the response headers are received.

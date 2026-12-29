@@ -42,11 +42,11 @@ const (
 	// maxAllocsPerResponse caps allocations per response; a failure is a
 	// regression to investigate, not a number to raise.
 	maxAllocsPerResponse = 65
-	// maxAllocsToSchedulerEndpoints100 caps allocations per toSchedulerEndpoints
-	// call for 100 endpoints regardless of attribute count (201 = 1 slice +
-	// 100 endpoints + 100 copy-on-write attribute overlays); a failure is a
-	// regression to investigate, not a number to raise.
-	maxAllocsToSchedulerEndpoints100 = 205
+	// allocsToSchedulerEndpoints is the exact allocation count per
+	// toSchedulerEndpoints call at any endpoint count: one batch backing
+	// array plus the result slice. A different count is a regression to
+	// investigate, not a number to raise.
+	allocsToSchedulerEndpoints = 2
 	// maxAllocsPrepareRequestNoScores caps allocations per prepareRequest call
 	// when EmitEndpointScores is false, regardless of scored candidate count.
 	// Investigate a failure as a regression instead of raising the ceiling.
@@ -130,19 +130,25 @@ func BenchmarkHandleResponseBody(b *testing.B) {
 	}
 }
 
+// toSchedulerEndpointsSink keeps batch results live so allocation counts
+// measure the heap cost production pays, not a stack-elided result.
+var toSchedulerEndpointsSink []fwksched.Endpoint
+
 func TestToSchedulerEndpointsAllocs(t *testing.T) {
 	director := &Director{}
-	for _, attrs := range []int{0, 8, 16} {
-		endpoints := makeBenchmarkDatastoreEndpoints(100, attrs)
-		t.Run(fmt.Sprintf("endpoints=100/attrs=%d", attrs), func(t *testing.T) {
-			avg := testing.AllocsPerRun(100, func() {
-				_ = director.toSchedulerEndpoints(endpoints)
+	for _, n := range []int{1, 5, 25, 100, 500} {
+		for _, attrs := range []int{0, 8, 16} {
+			endpoints := makeBenchmarkDatastoreEndpoints(n, attrs)
+			t.Run(fmt.Sprintf("endpoints=%d/attrs=%d", n, attrs), func(t *testing.T) {
+				avg := testing.AllocsPerRun(100, func() {
+					toSchedulerEndpointsSink = director.toSchedulerEndpoints(endpoints)
+				})
+				if avg != allocsToSchedulerEndpoints {
+					t.Errorf("toSchedulerEndpoints allocations: got %.0f, want exactly %d",
+						avg, allocsToSchedulerEndpoints)
+				}
 			})
-			if avg > maxAllocsToSchedulerEndpoints100 {
-				t.Errorf("toSchedulerEndpoints allocations regressed: got %.0f, ceiling %d",
-					avg, maxAllocsToSchedulerEndpoints100)
-			}
-		})
+		}
 	}
 }
 
@@ -157,7 +163,7 @@ func TestToSchedulerEndpointsAllocs(t *testing.T) {
 //	    ./pkg/epp/requestcontrol/ | tee bench.out
 //	benchstat bench.out
 func BenchmarkToSchedulerEndpoints(b *testing.B) {
-	for _, n := range []int{5, 25, 100} {
+	for _, n := range []int{1, 5, 25, 100, 500} {
 		for _, attrs := range []int{0, 8, 16} {
 			endpoints := makeBenchmarkDatastoreEndpoints(n, attrs)
 			director := &Director{}
