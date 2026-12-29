@@ -24,8 +24,19 @@ tolerance is max(0.5 allocs/op, 3x pooled MAD, 0.25% of the base
 median): the absolute floor catches a new allocation on a zero-alloc
 benchmark, the MAD term absorbs measured run-to-run spread, and the
 relative term absorbs small movement on large benchmarks. B/op
-increases warn only, and only beyond max(64 B, 1% of base), since byte
-counts can move with map growth and size-class effects.
+increases beyond max(64 B, 1% of base) warn, and fail on claim runs
+(--fail-bop) and in A/A mode (--mode aa), since byte counts can move
+with map growth and size-class effects. A/A is a head-vs-itself
+control: median allocs/op and B/op must not move in either direction
+(allocs tolerance 0.02/op for amortised fractional allocs, disclosed
+in the failure text); ns/op is report-only and the A/A ns verdict is
+printed explicitly, never implied by a green allocs gate. When every
+bench is CV-suppressed the verdict is NO DATA, never a flat 0.0%.
+
+Requested extra benches (--require-selection pkg|regex, repeatable)
+must each match at least one benchmark that actually ran on both
+sides; a typo, a regex matching nothing, or an entry dropped by the
+selection cap fails loudly instead of printing a core-only green.
 
 Each side needs at least --min-samples samples per benchmark (default
 8) and every benchmark must appear on both sides; a short or
@@ -84,7 +95,157 @@ def _pooled_mad(base_vals, base_med, pr_vals, pr_med):
     return statistics.median(deviations)
 
 
-def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES, allow_missing=()):
+def _go_regex(pattern):
+    """Translate Go-only regex syntax Python re rejects.
+
+    Go supports \\Q...\\E literal quoting; Python re does not.
+    Rewrite each quoted span as re.escape of its literal text.
+    """
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("\\Q", i):
+            end = pattern.find("\\E", i + 2)
+            if end == -1:
+                out.append(re.escape(pattern[i + 2:]))
+                break
+            out.append(re.escape(pattern[i + 2:end]))
+            i = end + 2
+        else:
+            out.append(pattern[i])
+            i += 1
+    return "".join(out)
+
+
+def _split_unbracketed(pattern, sep="/"):
+    """Split on sep only at regex top level.
+
+    A sep inside a character class ([ab/c], [^/], []/]), a group
+    (Benchmark(Foo|Bar)), escaped (\\/, \\|), a POSIX class
+    ([[:alpha:]/]), or \\Q...\\E quoting is regex syntax, not a
+    separator. An unterminated class/group stays one part and
+    fails at compile, preserving the bad-regex path.
+    """
+    parts, cur, i, in_class, depth = [], [], 0, False, 0
+    while i < len(pattern):
+        if not in_class and pattern.startswith("\\Q", i):
+            end = pattern.find("\\E", i + 2)
+            end = len(pattern) if end == -1 else end + 2
+            cur.append(pattern[i:end]); i = end; continue
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            cur.append(pattern[i:i+2]); i += 2; continue
+        if in_class and pattern.startswith("[:", i):
+            end = pattern.find(":]", i + 2)
+            if end != -1:
+                cur.append(pattern[i:end+2]); i = end + 2; continue
+        if ch == "[" and not in_class:
+            in_class = True; cur.append(ch); i += 1
+            if i < len(pattern) and pattern[i] == "^":
+                cur.append("^"); i += 1
+            if i < len(pattern) and pattern[i] == "]":
+                cur.append("]"); i += 1
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+        if not in_class:
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth:
+                depth -= 1
+            elif ch == sep and depth == 0:
+                parts.append("".join(cur)); cur = []; i += 1; continue
+        cur.append(ch); i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def split_selection_entry(entry):
+    """(pkg, [regex...]) for pkg|regex|regex; pipes inside groups,
+    classes, escapes or \\Q..\\E belong to the regex."""
+    pkg, _, rest = entry.partition("|")
+    return pkg, [r for r in _split_unbracketed(rest, "|") if r]
+
+
+def _bench_name_matches(pattern, name):
+    """True when a Go -test.bench pattern selects benchmark name.
+
+    bench-gate.sh anchors each pattern (^pattern$); Go matches it
+    element-wise across "/" sub-benchmark levels, so a pattern naming
+    the parent selects its sub-benchmarks too.
+    """
+    pattern_parts = _split_unbracketed(pattern)
+    name_parts = name.split("/")
+    if len(pattern_parts) > len(name_parts):
+        return False
+    return all(re.fullmatch(_go_regex(pat), part)
+               for pat, part in zip(pattern_parts, name_parts))
+
+
+def selection_matches(entry, results):
+    """Return [(regex, [matched (pkg, name) keys])] for a pkg|regex entry.
+
+    The entry format mirrors bench-gate.sh SELECTION: pkg|regex, with
+    further |-separated regexes each run as its own anchored pattern.
+    pkg is a repo-relative path; output pkg lines carry the module
+    prefix, so a path-suffix match counts.
+    """
+    pkg, regexes = split_selection_entry(entry)
+    matched = []
+    for regex in regexes:
+        # Compile before filtering: a malformed regex is a bad
+        # regex even when the package has no parsed rows.
+        for part in _split_unbracketed(regex):
+            re.compile(_go_regex(part))
+        keys = sorted(
+            (out_pkg, name) for (out_pkg, name) in results
+            if (out_pkg == pkg or out_pkg.endswith("/" + pkg))
+            and _bench_name_matches(regex, name)
+        )
+        matched.append((regex, keys))
+    return pkg, matched
+
+
+def selection_report(base_text, pr_text, entries):
+    """Human lines naming what each required selection matched."""
+    base = parse_bench(base_text)
+    pr = parse_bench(pr_text)
+    lines = []
+    for entry in entries:
+        pkg, regexes = split_selection_entry(entry)
+        if not regexes:
+            lines.append(
+                f"extra selection matched (base|pr): {entry} "
+                f"-> 0 bench(es): NONE (no regex given)"
+            )
+            continue
+        for side, results in (("base", base), ("pr", pr)):
+            for regex in regexes:
+                try:
+                    _, matched = selection_matches(
+                        f"{pkg}|{regex}", results)
+                except re.error as exc:
+                    # compare() already records the FAIL; the report
+                    # must not crash main() before it is printed.
+                    lines.append(
+                        f"extra selection matched ({side}): "
+                        f"{pkg}|{regex} -> 0 bench(es): NONE "
+                        f"(bad regex: {exc})"
+                    )
+                    continue
+                for _, keys in matched:
+                    names = [name for _, name in keys]
+                    shown = ", ".join(names) if names else "NONE"
+                    lines.append(
+                        f"extra selection matched ({side}): "
+                        f"{pkg}|{regex} -> {len(names)} bench(es): "
+                        f"{shown}"
+                    )
+    return lines
+
+
+def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES,
+            allow_missing=(), mode="ab", fail_bop=False,
+            require_selection=(), require_any_selection=()):
     """Return (failures, warnings, rows, missing) comparing allocs/op and B/op.
 
     rows entries: (pkg, name, metric, base_med, pr_med, base_n, pr_n,
@@ -92,6 +253,8 @@ def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES, allow_missing=(
     missing lists one-sided benchmarks that were allowlisted; one-sided
     benchmarks without an allowlist match are failures.
     """
+    if mode not in ("ab", "aa"):
+        raise ValueError(f"bad mode: {mode!r} (want ab or aa)")
     base = parse_bench(base_text)
     pr = parse_bench(pr_text)
     allow_res = [re.compile(pat) for pat in allow_missing]
@@ -99,6 +262,75 @@ def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES, allow_missing=(
 
     def allowlisted(key):
         return any(r.search(f"{key[0]} {key[1]}") for r in allow_res)
+
+    # A requested bench that matched nothing did not run: the run is
+    # core-only and must not print green. Both sides are required, so
+    # a bench new in the PR needs a harness-first landing on base.
+    for entry in require_selection:
+        per_side = {}
+        for side, results in (("base", base), ("pr", pr)):
+            try:
+                pkg, matched = selection_matches(entry, results)
+            except re.error as exc:
+                failures.append(
+                    f"extra selection {entry!r}: bad regex ({exc})")
+                per_side = None
+                break
+            if not matched:
+                failures.append(
+                    f"extra selection {entry!r}: no regex given")
+                per_side = None
+                break
+            per_side[side] = matched
+            for regex, keys in matched:
+                if not keys:
+                    failures.append(
+                        f"extra selection matched no bench on {side} "
+                        f"side: {pkg}|{regex} (requested bench did "
+                        f"not run; typo, empty match, or dropped by "
+                        f"the selection cap)"
+                    )
+        if per_side is None:
+            continue
+        # Per-side matches are not enough: different benches on each
+        # side can satisfy one regex while --allow-missing downgrades
+        # both one-sided rows to warnings, passing without measuring
+        # any requested bench on both sides. Require a common
+        # (pkg, name) key per regex.
+        for (regex, base_keys), (_, pr_keys) in zip(
+                per_side["base"], per_side["pr"]):
+            if base_keys and pr_keys and not set(base_keys) & set(pr_keys):
+                failures.append(
+                    f"extra selection matched no common bench on both "
+                    f"sides: {pkg}|{regex} (base: "
+                    f"{', '.join(name for _, name in base_keys)}; pr: "
+                    f"{', '.join(name for _, name in pr_keys)}; a "
+                    f"requested bench must run on both sides)"
+                )
+
+    # Core selections: each regex must produce rows on at least one
+    # side. A core bench renamed away on both sides otherwise
+    # vanishes silently and the gate greens on the remaining rows
+    # (zero-row PASS). One-sided core loss stays governed by
+    # --allow-missing above/below, not by this check.
+    for entry in require_any_selection:
+        try:
+            pkg, regexes = split_selection_entry(entry)
+            if not regexes:
+                failures.append(f"core selection {entry!r}: no regex given")
+                continue
+            for regex in regexes:
+                hits = 0
+                for results in (base, pr):
+                    _, matched = selection_matches(f"{pkg}|{regex}", results)
+                    hits += sum(len(keys) for _, keys in matched)
+                if not hits:
+                    failures.append(
+                        f"core selection matched no bench on either "
+                        f"side: {pkg}|{regex} (zero rows; renamed or "
+                        f"removed benchmark must not pass silently)")
+        except re.error as exc:
+            failures.append(f"core selection {entry!r}: bad regex ({exc})")
 
     for key in sorted(set(base) ^ set(pr)):
         side = "base" if key in base else "pr"
@@ -146,11 +378,44 @@ def compare(base_text, pr_text, min_samples=DEFAULT_MIN_SAMPLES, allow_missing=(
             )
             if metric == "allocs/op":
                 pooled = _pooled_mad(base_vals, base_med, pr_vals, pr_med)
-                threshold = max(0.5, 3 * pooled, 0.0025 * base_med)
-                if increase > threshold:
-                    failures.append(f"{detail} increase {increase:g} > threshold {threshold:g}")
+                if mode == "aa":
+                    # Exact for integer allocs; 0.02/op absorbs
+                    # amortised fractional allocs (once per ~100 ops
+                    # reports 0.01 vs 0.02 by iteration count alone).
+                    if abs(increase) > max(0.02, 3 * pooled):
+                        failures.append(
+                            f"{detail} A/A control moved: delta "
+                            f"{increase:g} beyond max(0.02, 3xMAD)"
+                        )
+                    elif pooled > 0:
+                        warnings.append(
+                            f"{detail} A/A allocs spread: pooled "
+                            f"MAD {pooled:g}"
+                        )
+                else:
+                    threshold = max(0.5, 3 * pooled, 0.0025 * base_med)
+                    if increase > threshold:
+                        failures.append(
+                            f"{detail} increase {increase:g} "
+                            f"> threshold {threshold:g}"
+                        )
+            elif mode == "aa" and abs(increase) > max(64, 0.01 * base_med):
+                failures.append(
+                    f"{detail} A/A control moved: B/op delta "
+                    f"{increase:g} beyond max(64, 1% of base)"
+                )
             elif increase > max(64, 0.01 * base_med):
-                warnings.append(detail)
+                if fail_bop:
+                    failures.append(
+                        f"{detail} B/op increase {increase:g} beyond "
+                        f"claim threshold max(64, 1% of base)"
+                    )
+                else:
+                    warnings.append(detail)
+    if not any(row[2] == "allocs/op" for row in rows):
+        failures.append(
+            "no comparable allocs/op rows on both sides "
+            "(zero-row run is a broken measurement, not a PASS)")
     return failures, warnings, rows, missing
 
 
@@ -233,6 +498,35 @@ def verdict_table(rows):
     return "\n".join(lines)
 
 
+def aa_ns_verdict(rows):
+    """A/A ns/op verdict line; NO DATA when nothing was measured.
+
+    A suppressed delta is not a measured flat control, so the
+    all-suppressed case never prints a numeric worst delta.
+    """
+    measured = [r for r in rows if r["ns_delta_pct"] is not None]
+    suppressed = [r for r in rows if r["ns_delta_pct"] is None]
+    missing_ns = [r for r in suppressed if 0 in r["n"]]
+    missing_ids = {id(r) for r in missing_ns}
+    cv_suppressed = [
+        r for r in suppressed
+        if id(r) not in missing_ids
+        and max(r["base_cv_pct"], r["pr_cv_pct"]) > CV_LIMIT_PCT
+    ]
+    other = len(suppressed) - len(missing_ns) - len(cv_suppressed)
+    counts = (f"suppressed: {len(cv_suppressed)} CV, "
+              f"{len(missing_ns)} missing ns/op, {other} other")
+    if not measured:
+        return (f"A/A ns verdict: NO DATA (0/{len(rows)} benches "
+                f"measured; {counts}); ns/op flatness NOT established")
+    worst = max(abs(r["ns_delta_pct"]) for r in measured)
+    max_cv = max(max(r["base_cv_pct"], r["pr_cv_pct"]) for r in measured)
+    return (f"A/A ns verdict: {len(measured)}/{len(rows)} benches "
+            f"measured, worst |median delta| {worst:.1f}%, max CV "
+            f"{max_cv:.1f}% (limit {CV_LIMIT_PCT:g}%); {counts}; "
+            f"ns/op report-only, never gated")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="base benchmark output file")
@@ -248,6 +542,26 @@ def main():
         metavar="REGEX",
         help="allow one-sided benchmarks matching REGEX (repeatable)",
     )
+    parser.add_argument(
+        "--mode", choices=("ab", "aa"), default="ab",
+        help="aa: head vs itself; allocs/op and B/op movement fails",
+    )
+    parser.add_argument(
+        "--fail-bop", action="store_true",
+        help="fail (not warn) on B/op increase beyond max(64 B, 1%%)",
+    )
+    parser.add_argument(
+        "--require-any-selection", action="append", default=[],
+        metavar="PKG|REGEX",
+        help="core selection; each regex must match a bench on at "
+             "least one side or the run is zero-row (repeatable)",
+    )
+    parser.add_argument(
+        "--require-selection", action="append", default=[],
+        metavar="PKG|REGEX",
+        help="requested extra bench selection; each regex must match "
+             "a bench that ran on both sides (repeatable)",
+    )
     args = parser.parse_args()
     env_allow = os.environ.get("BENCH_GATE_ALLOW_MISSING", "")
     allow_missing = args.allow_missing + [p for p in env_allow.split(",") if p]
@@ -258,10 +572,17 @@ def main():
         pr_text = f.read()
 
     failures, warnings, rows, _ = compare(
-        base_text, pr_text, min_samples=args.min_samples, allow_missing=allow_missing
+        base_text, pr_text, min_samples=args.min_samples,
+        allow_missing=allow_missing, mode=args.mode,
+        fail_bop=args.fail_bop,
+        require_selection=args.require_selection,
+        require_any_selection=args.require_any_selection,
     )
-    if not rows and not failures:
-        print("bench-gate: no comparable benchmarks found", file=sys.stderr)
+    if not rows:
+        print("bench-gate: no comparable benchmarks found "
+              "(zero rows; never a PASS)", file=sys.stderr)
+        for failure in failures:
+            print(f"FAIL: {failure}", file=sys.stderr)
         return 2
     for (pkg, name, metric, base_med, pr_med, base_n, pr_n,
          base_mad, pr_mad, base_min, base_max, pr_min, pr_max) in rows:
@@ -276,12 +597,25 @@ def main():
     print(f"Verdicts (ns/op delta suppressed when CV > {CV_LIMIT_PCT:g}% "
           "on either side; ns/op never fails the gate):")
     print()
-    print(verdict_table(verdicts(base_text, pr_text)))
+    verdict_rows = verdicts(base_text, pr_text)
+    print(verdict_table(verdict_rows))
+    for line in selection_report(base_text, pr_text,
+                                 args.require_selection):
+        print(line)
+    if args.mode == "aa":
+        # Printed on the failure path too: a failing A/A still owes
+        # its ns verdict, and NO DATA must not read as flat.
+        print(aa_ns_verdict(verdict_rows))
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}", file=sys.stderr)
         return 1
-    print("bench-gate: no allocs/op regression")
+    if args.mode == "aa":
+        print("A/A verdict: allocs/op and B/op within tolerance "
+              "(allocs max(0.02, 3xMAD), B/op max(64 B, 1% of base))")
+    else:
+        bop = "gated" if args.fail_bop else "warn-only"
+        print(f"bench-gate: PASS (allocs/op gate, B/op {bop})")
     return 0
 
 
