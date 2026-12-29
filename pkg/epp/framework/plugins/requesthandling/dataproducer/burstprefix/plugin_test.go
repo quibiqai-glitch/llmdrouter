@@ -18,6 +18,7 @@ package burstprefix
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -34,6 +35,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
 
 func tokenizedRequest(tokens []uint32) *fwksched.InferenceRequest {
@@ -428,4 +430,207 @@ func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
 			assert.NotEmpty(t, p.assignedReplica(t, raw2))
 		})
 	})
+}
+
+// produceAsync enqueues one request and waits until it is in the batch.
+func produceAsync(ctx context.Context, p *dataProducer) chan error {
+	done := make(chan error, 1)
+	pods := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
+	synctest.Wait()
+	return done
+}
+
+func cancelChurn(t *testing.T, p *dataProducer, n int) {
+	t.Helper()
+	for range n {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := produceAsync(ctx, p)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	}
+}
+
+func churnProducer(t *testing.T, maxBatch int) *dataProducer {
+	t.Helper()
+	cfg := defaultConfig
+	cfg.MaxBatchSize, cfg.BlockSizeTokens, cfg.MaxPerReplica = maxBatch, 4, unlimitedPerReplica
+	p, err := newDataProducer(t.Context(), "burst", cfg)
+	require.NoError(t, err)
+	return p
+}
+
+// Cancel churn must not retain one entry per cancelled request; exact
+// counts pin the boundary: len == 2*live keeps, 2*live+1 compacts.
+func TestProduce_CancelChurnBoundsRetained(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := churnProducer(t, 4)
+		peers := []chan error{produceAsync(t.Context(), p),
+			produceAsync(t.Context(), p)}
+		for i, want := range []int{3, 4, 2} { // live stays 2 throughout
+			cancelChurn(t, p, 1)
+			p.mu.Lock()
+			assert.Equal(t, want, len(p.batch.entries), "after churn %d", i)
+			assert.Equal(t, 2, p.batch.live)
+			p.mu.Unlock()
+		}
+		cancelChurn(t, p, 100) // retained length and capacity stay bounded
+		p.mu.Lock()
+		assert.LessOrEqual(t, len(p.batch.entries), 2*p.batch.live)
+		assert.LessOrEqual(t, cap(p.batch.entries), 8)
+		p.mu.Unlock()
+		for _, done := range peers {
+			require.NoError(t, <-done)
+		}
+		p = churnProducer(t, 1) // live == 0: compaction empties the slice
+		cancelChurn(t, p, 100)
+		p.mu.Lock()
+		assert.Empty(t, p.batch.entries)
+		assert.Zero(t, p.batch.live)
+		assert.LessOrEqual(t, cap(p.batch.entries), 2)
+		p.mu.Unlock()
+		require.NoError(t, p.Produce(t.Context(), tokenizedRequest([]uint32{1, 2, 3, 4}),
+			[]fwksched.Endpoint{testEndpoint("pod1")})) // admission not wedged
+	})
+}
+
+// A cancel after seal closes the batch must mark only: no live decrement,
+// no compaction of the slice seal prunes outside the lock.
+func TestProduce_CancelRacingSealMarksOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := churnProducer(t, unlimitedBatchSize)
+		cancels, done := make([]context.CancelFunc, 2), make([]chan error, 3)
+		for i := range done {
+			ctx := t.Context()
+			if i < 2 {
+				ctx, cancels[i] = context.WithCancel(ctx)
+			}
+			done[i] = produceAsync(ctx, p)
+		}
+		p.mu.Lock() // model seal's detach: closed set, prune not yet run
+		b := p.batch
+		b.closed, p.batch = true, nil
+		p.mu.Unlock()
+		for _, cancel := range cancels {
+			cancel()
+		}
+		for _, d := range done[:2] {
+			require.ErrorIs(t, <-d, context.Canceled)
+		}
+		assert.Len(t, b.entries, 3, "cancel after close must not compact")
+		assert.Equal(t, 3, b.live, "cancel after close must not decrement live")
+		entries := slices.DeleteFunc(b.entries, func(e *entry) bool { return e.cancelled.Load() })
+		assign(entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, false)
+		close(b.sealed)
+		require.NoError(t, <-done[2])
+	})
+	for range 20 { // real cancels racing the seal timer, for -race
+		cfg := defaultConfig
+		cfg.WindowDurationMs, cfg.BlockSizeTokens, cfg.MaxPerReplica = 2, 4, unlimitedPerReplica
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+		const n = 16
+		done := make(chan error, n)
+		for i := range n {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			pods := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+			go func() { done <- p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods) }()
+			if i%2 == 0 {
+				go cancel()
+			}
+		}
+		for range n {
+			err := <-done
+			assert.True(t, err == nil || err == context.Canceled, "unexpected error: %v", err)
+		}
+	}
+}
+
+// Seal prunes cancelled entries (head, middle, tail) before assign.
+func TestSeal_PrunesCancelledEntries(t *testing.T) {
+	for _, cancelledAt := range []int{0, 1, 2} {
+		p, err := newDataProducer(context.Background(), "burst", defaultConfig)
+		require.NoError(t, err)
+		replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+		entries := group(3, []prefixhash.BlockHash{1, 2, 3}, replicas)
+		entries[cancelledAt].cancelled.Store(true)
+		all := slices.Clone(entries) // seal's prune zeroes the tail slot of entries
+		b := &batch{entries: entries, live: 2, sealed: make(chan struct{})}
+		p.batch = b
+		p.seal(b)
+		for i, e := range all {
+			assert.Equal(t, i != cancelledAt, e.assigned != nil, "entry %d assignment", i)
+		}
+	}
+}
+
+// BenchmarkCancelMarkAndPrune drives the production cancel critical
+// section plus seal's prune (no ctx/select). n100 is the realistic
+// shape (100ms window at 1000 rps into one producer); n1000 is the
+// burst bound. k=half never compacts; k=90% crosses compaction.
+func BenchmarkCancelMarkAndPrune(b *testing.B) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	for _, tc := range []struct {
+		name string
+		n, k int
+	}{{"n100_k50", 100, 50}, {"n1000_k500", 1000, 500}, {"n1000_k900", 1000, 900}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				batch := &batch{entries: group(tc.n, []prefixhash.BlockHash{1, 2, 3}, replicas), live: tc.n}
+				var mu sync.Mutex
+				b.StartTimer()
+				for i := range tc.k {
+					mu.Lock()
+					cancelEntryLocked(batch, batch.entries[tc.n-1-i])
+					mu.Unlock()
+				}
+				_ = pruneCancelled(batch.entries)
+			}
+		})
+	}
+}
+
+// Double-cancel must decrement live once (Swap guard), and seeded
+// append/cancel churn keeps live == uncancelled retained, len <= 2*live.
+func TestCancelEntryLocked_DoubleCancelAndInvariant(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	entries := group(4, []prefixhash.BlockHash{1, 2, 3}, replicas)
+	b := &batch{entries: entries, live: 4, sealed: make(chan struct{})}
+	cancelEntryLocked(b, entries[1])
+	cancelEntryLocked(b, entries[1])
+	assert.Equal(t, 3, b.live)
+	assert.Len(t, b.entries, 4)
+	for _, e := range slices.Clone(entries) {
+		cancelEntryLocked(b, e)
+		cancelEntryLocked(b, e)
+	}
+	assert.Zero(t, b.live)
+	assert.Empty(t, b.entries)
+
+	state := uint32(45)
+	next := func(n int) int { state = state*1664525 + 1013904223; return int(state>>16) % n }
+	b = &batch{sealed: make(chan struct{})}
+	for range 500 {
+		var live []*entry
+		for _, e := range b.entries {
+			if !e.cancelled.Load() {
+				live = append(live, e)
+			}
+		}
+		assert.Equal(t, len(live), b.live)
+		if b.live == 0 {
+			assert.Empty(t, b.entries)
+		} else {
+			assert.LessOrEqual(t, len(b.entries), 2*b.live)
+		}
+		if len(live) == 0 || next(2) == 0 {
+			b.entries = append(b.entries, &entry{})
+			b.live++
+		} else {
+			cancelEntryLocked(b, live[next(len(live))])
+		}
+	}
 }

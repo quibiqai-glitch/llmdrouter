@@ -17,6 +17,7 @@ limitations under the License.
 package burstprefix
 
 import (
+	"sync/atomic"
 	"time"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -125,12 +126,18 @@ type entry struct {
 	// is sealed. nil means no affinity (singleton group or empty prompt): the
 	// request is scored 0 on every endpoint so other scorers decide.
 	assigned *fwkdl.ID
+	// cancelled marks a request whose context ended while waiting; seal prunes it.
+	cancelled atomic.Bool
 }
 
 // batch accumulates requests arriving within one window and releases them
 // together once sealed.
 type batch struct {
 	entries []*entry
-	sealed  chan struct{}
-	closed  bool
+	// live counts uncancelled entries while open; admission checks it so a
+	// cancel frees its slot, and retained length stays <= 2*live. After
+	// close, cancels mark only and live is not read.
+	live   int
+	sealed chan struct{}
+	closed bool
 }
