@@ -877,6 +877,48 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 	}
 }
 
+func TestSGLangHTTPParser_ParseResponse_ContentTypeBoundaries(t *testing.T) {
+	jsonBody := []byte(`{"text":"hello","meta_info":{"prompt_tokens":10,"completion_tokens":5}}`)
+	wantJSON := &fwkrh.ParsedResponse{
+		Usage: &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+	}
+
+	t.Run("event_stream_parameter_in_a_json_media_type", func(t *testing.T) {
+		got, err := NewSGLangHTTPParser().ParseResponse(t.Context(), jsonBody,
+			map[string]string{"Content-Type": "application/json; note=text/event-stream"}, true)
+		if err != nil {
+			t.Fatalf("ParseResponse() error = %v", err)
+		}
+		if diff := cmp.Diff(wantJSON, got); diff != "" {
+			t.Errorf("ParseResponse() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("media_type_with_event_stream_prefix", func(t *testing.T) {
+		got, err := NewSGLangHTTPParser().ParseResponse(t.Context(), jsonBody,
+			map[string]string{"Content-Type": "text/event-streamx"}, true)
+		if err != nil {
+			t.Fatalf("ParseResponse() error = %v", err)
+		}
+		if diff := cmp.Diff(wantJSON, got); diff != "" {
+			t.Errorf("ParseResponse() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("mixed_case_header_and_media_type_with_parameters", func(t *testing.T) {
+		body := []byte("data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n")
+		got, err := NewSGLangHTTPParser().ParseResponse(t.Context(), body,
+			map[string]string{"content-type": "Text/Event-Stream; charset=utf-8"}, true)
+		if err != nil {
+			t.Fatalf("ParseResponse() error = %v", err)
+		}
+		want := &fwkrh.ParsedResponse{Usage: wantJSON.Usage, StreamedEvents: 1}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("ParseResponse() mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
 func TestSGLangHTTPParser_ParseResponse_SampleCompletionTokens(t *testing.T) {
 	parser := NewSGLangHTTPParser()
 	headers := map[string]string{"Content-Type": "text/event-stream"}
