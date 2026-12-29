@@ -822,3 +822,28 @@ func BenchmarkProcessMultiChunkBody(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkProcessSingleChunkBody(b *testing.B) {
+	body := chatCompletionsBody(32 << 10)
+	reqs := requestMessages(reqcommon.PathChatCompletions, body, len(body))
+	server := newBudgetTestServerWith(&mockDirector{}, 256<<20, 32<<20, 60*time.Second)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		cloned := make([]*extProcPb.ProcessingRequest, len(reqs))
+		cloned[0] = reqs[0]
+		for i := 1; i < len(reqs); i++ {
+			rb := reqs[i].GetRequestBody()
+			cloned[i] = &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: rb.Body, EndOfStream: rb.EndOfStream},
+				},
+			}
+		}
+		stream := &replayProcessServer{ctx: context.Background(), reqs: cloned}
+		if err := server.Process(stream); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
