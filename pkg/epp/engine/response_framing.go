@@ -354,17 +354,32 @@ func sanitizeUsage(dst *fwkrequest.Usage) {
 
 func mergeUsage(dst *fwkrequest.Usage, src fwkrequest.Usage) {
 	sanitizeUsage(dst)
-	sanitizeUsage(&src)
+	// Negative counts are malformed, not measurements: read them as
+	// unreported so they never overwrite an accumulated count.
+	if src.PromptTokens < 0 {
+		src.PromptTokens = 0
+	}
+	if src.CompletionTokens < 0 {
+		src.CompletionTokens = 0
+	}
+	if src.TotalTokens < 0 {
+		src.TotalTokens = 0
+	}
+	if src.PromptTokenDetails != nil && src.PromptTokenDetails.CachedTokens < 0 {
+		src.PromptTokenDetails = nil
+	}
 	merged := usageTokens(*dst)
 	usage.MergeTokens(&merged, usageTokens(src))
 	dst.PromptTokens = merged.PromptTokens
 	dst.CompletionTokens = merged.CompletionTokens
 	// MergeTokens takes src's cache count unless it is a zero and dst already
 	// has one, so a merged count equal to src's can use src's details. Copy
-	// them so later source mutation cannot rewrite the recorded usage.
+	// them so later mutation of src cannot rewrite the accumulated usage.
 	// Cached tokens are not clamped to the prompt: on disjoint-bucket
 	// routes the prompt count excludes cache reads.
-	if src.PromptTokenDetails != nil && merged.CachedTokens == src.PromptTokenDetails.CachedTokens {
+	if src.PromptTokenDetails != nil && merged.HasCachedTokens &&
+		merged.CachedTokens == src.PromptTokenDetails.CachedTokens &&
+		(src.PromptTokenDetails.CachedTokens != 0 || dst.PromptTokenDetails == nil) {
 		details := *src.PromptTokenDetails
 		dst.PromptTokenDetails = &details
 	}
@@ -401,9 +416,9 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	merged := usage.MessagesInput(*acc)
 	merged.Merge(usage.MessagesInput(src))
 	*acc = fwkrh.DisjointInputTokens(merged)
-	prompt, ok := checkedTokenSum(acc.Uncached, acc.CacheRead)
+	prompt, ok := checkedTokenSum(merged.Uncached, merged.CacheRead)
 	if ok {
-		prompt, ok = checkedTokenSum(prompt, acc.CacheCreation)
+		prompt, ok = checkedTokenSum(prompt, merged.CacheCreation)
 	}
 	if !ok {
 		// The prompt count is unrepresentable, so no total can be derived
