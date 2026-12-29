@@ -181,6 +181,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(LlmdCrossReplicaPublishCycleDuration)
 		metrics.Registry.MustRegister(llmdToolCallingFieldStatusTotal)
 		metrics.Registry.MustRegister(configReloadTotal)
+		metrics.Registry.MustRegister(extProcFailOpenCauseTotal)
 		metrics.Registry.MustRegister(configActiveGeneration)
 		metrics.Registry.MustRegister(configLastReloadSuccess)
 		for _, collector := range customCollectors {
@@ -199,6 +200,7 @@ func Reset() {
 	flowSeries.Unlock()
 	// Reset other metrics
 	configReloadTotal.Reset()
+	extProcFailOpenCauseTotal.Reset()
 	configActiveGeneration.Set(0)
 	configLastReloadSuccess.Set(0)
 	llmdRequestCounter.Reset()

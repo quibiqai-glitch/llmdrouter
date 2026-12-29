@@ -17,14 +17,13 @@ limitations under the License.
 package handlers
 
 import (
+	"errors"
 	"testing"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
@@ -51,8 +50,13 @@ func TestProcessMissingMessage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{tt.req}}
 			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
-			require.Equal(t, codes.InvalidArgument, status.Code(server.Process(srv)))
-			require.Empty(t, srv.sentResponses)
+			// A protocol violation is answered, not returned as a stream
+			// error: failure_mode_allow would fail it open.
+			require.NoError(t, server.Process(srv))
+			require.Len(t, srv.sentResponses, 1)
+			imm := srv.sentResponses[0].GetImmediateResponse()
+			require.NotNil(t, imm)
+			require.Equal(t, int32(400), int32(imm.GetStatus().GetCode()))
 			require.Zero(t, requestErrorCount(t, errcommon.Unknown))
 		})
 	}
@@ -91,4 +95,24 @@ func TestHandleNilHeaders(t *testing.T) {
 	meta := respIn.populate(nil, logr.Discard())
 	require.Empty(t, respIn.headers)
 	require.Empty(t, meta.grpcStatus)
+}
+
+// The fail-open cause counter counts delivered answers only: a protocol
+// answer that fails to send must not increment it.
+func TestProcessMissingMessageCountsOnlyAfterSend(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+	protocolCount := func() float64 {
+		return counterSum(t, "llm_d_epp_extproc_failopen_cause_total", map[string]string{"cause": eppmetrics.ExtProcFailOpenCauseProtocol})
+	}
+	server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
+
+	srv := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{{}}}
+	require.NoError(t, server.Process(srv))
+	require.Equal(t, 1.0, protocolCount())
+
+	failing := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{{}}, sendErr: errors.New("send failed")}
+	require.Error(t, server.Process(failing))
+	require.Equal(t, 1.0, protocolCount(), "failed send must not count as a delivered protocol answer")
 }

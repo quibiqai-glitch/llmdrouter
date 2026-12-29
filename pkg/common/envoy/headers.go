@@ -17,6 +17,8 @@ limitations under the License.
 package envoy
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -49,7 +51,8 @@ func ExtractHeaderValue(req *extProcPb.ProcessingRequest_RequestHeaders, headerK
 
 func GenerateHeadersMutation(headers map[string]string) []*corev3.HeaderValueOption {
 	headersMutation := make([]*corev3.HeaderValueOption, 0, len(headers))
-	for key, value := range headers {
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		value := headers[key]
 		headersMutation = append(headersMutation, &corev3.HeaderValueOption{
 			Header: &corev3.HeaderValue{
 				Key:      key,

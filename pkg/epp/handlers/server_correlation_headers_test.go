@@ -83,7 +83,9 @@ func TestProcessRejectedRequestCarriesCorrelationHeaders(t *testing.T) {
 		},
 	}
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-	director := &rejectingDirector{err: errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "no endpoints available"}}
+	director := &rejectingDirector{err: errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "no endpoints available", Headers: map[string]string{
+		"X-Request-Id": "req-from-error", "Traceparent": "00-spoofed",
+	}}}
 
 	require.NoError(t, newTestStreamingServer(engine.Dependencies{
 		Config: correlationConfig(), Director: director, ParserRegistry: registry,
