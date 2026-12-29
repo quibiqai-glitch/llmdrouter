@@ -50,7 +50,7 @@ jobs:
     # official repository.
     if: github.repository == 'quibiqai-glitch/llmdrouter'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -142,7 +142,8 @@ jobs:
     # Origin-only, same-repository PRs only (fork tokens cannot comment).
     # Posts summary.md as one comment updated in place, found by marker.
     if: >-
-      ${{ !cancelled() && github.event_name == 'pull_request'
+      ${{ !cancelled() && needs.interleaved-bench.result == 'success'
+      && github.event_name == 'pull_request'
       && github.repository == 'quibiqai-glitch/llmdrouter'
       && github.event.pull_request.head.repo.full_name == github.repository }}
     needs: interleaved-bench
