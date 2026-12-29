@@ -29,17 +29,18 @@ import (
 // caller has the matching profile rates set.
 func PprofHandlers() map[string]http.Handler {
 	return map[string]http.Handler{
-		"/debug/pprof/":             http.HandlerFunc(pprof.Index),
-		"/debug/pprof/cmdline":      http.HandlerFunc(pprof.Cmdline),
-		"/debug/pprof/profile":      http.HandlerFunc(pprof.Profile),
-		"/debug/pprof/symbol":       http.HandlerFunc(pprof.Symbol),
-		"/debug/pprof/trace":        http.HandlerFunc(pprof.Trace),
-		"/debug/pprof/heap":         pprof.Handler("heap"),
-		"/debug/pprof/goroutine":    pprof.Handler("goroutine"),
-		"/debug/pprof/allocs":       pprof.Handler("allocs"),
-		"/debug/pprof/threadcreate": pprof.Handler("threadcreate"),
-		"/debug/pprof/block":        pprof.Handler("block"),
-		"/debug/pprof/mutex":        pprof.Handler("mutex"),
+		"/debug/pprof/":              http.HandlerFunc(pprof.Index),
+		"/debug/pprof/cmdline":       http.HandlerFunc(pprof.Cmdline),
+		"/debug/pprof/profile":       http.HandlerFunc(pprof.Profile),
+		"/debug/pprof/symbol":        http.HandlerFunc(pprof.Symbol),
+		"/debug/pprof/trace":         http.HandlerFunc(pprof.Trace),
+		"/debug/pprof/heap":          pprof.Handler("heap"),
+		"/debug/pprof/goroutine":     pprof.Handler("goroutine"),
+		"/debug/pprof/goroutineleak": pprof.Handler("goroutineleak"),
+		"/debug/pprof/allocs":        pprof.Handler("allocs"),
+		"/debug/pprof/threadcreate":  pprof.Handler("threadcreate"),
+		"/debug/pprof/block":         pprof.Handler("block"),
+		"/debug/pprof/mutex":         pprof.Handler("mutex"),
 	}
 }
 
