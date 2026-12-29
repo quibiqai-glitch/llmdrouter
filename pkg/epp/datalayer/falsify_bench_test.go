@@ -191,6 +191,9 @@ func BenchmarkFalsifyIdleDue(b *testing.B) {
 		d.peer.host = "10.0.0.17:8000"
 		d.host = func() string { return "10.0.0.17:8000" }
 		d.seen = d.grid.at(now).Index
+		d.ticks = 20
+		d.unshared = now.Add(time.Hour)
+		d.group = &peerGroup{endpoints: 1, ticks: d.grid}
 		b.ReportAllocs()
 		fires := 0
 		for range b.N {
@@ -202,15 +205,20 @@ func BenchmarkFalsifyIdleDue(b *testing.B) {
 	})
 	// One idle base tick across S=4 aligned sharing dispatchers.
 	b.Run("aligned_share_idle_s4", func(b *testing.B) {
+		peers := &scrapePeers{}
+		group := &peerGroup{endpoints: 4, ticks: tickGrid{zero: now, base: 50 * time.Millisecond}}
 		ds := make([]*alignedDispatcher, 4)
 		for i := range ds {
-			d := &alignedDispatcher{next: now.Add(time.Hour), peers: &scrapePeers{}}
+			d := &alignedDispatcher{next: now.Add(time.Hour), peers: peers}
 			d.period, d.remaining = 20, 20
-			d.grid = tickGrid{zero: now, base: 50 * time.Millisecond}
+			d.grid = group.ticks
 			d.clock = d
 			d.peer.host = "10.0.0.17:8000"
 			d.host = func() string { return "10.0.0.17:8000" }
 			d.seen = d.grid.at(now).Index
+			d.ticks = 20
+			d.unshared = now.Add(time.Hour)
+			d.group = group
 			ds[i] = d
 		}
 		b.ReportAllocs()
