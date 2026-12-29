@@ -390,6 +390,10 @@ func TestExtractUsageStreaming_Corpus(t *testing.T) {
 		{"overflow_digit_run_exponent_scales_back", `data: {"usage":{"prompt_tokens":10000000000000000000e-10,"completion_tokens":10000000000000000000e-1,"total_tokens":"10000000000000000000e-10"}}`, u(1000000000, 1000000000000000000, 1000000000, -1)},
 		{"exponent_overflow_reads_zero", `data: {"usage":{"prompt_tokens":1e19,"completion_tokens":3}}`, u(0, 3, 0, -1)},
 		{"malformed_scaled_exponent_reads_zero", `data: {"usage":{"prompt_tokens":10000000000000000000e-100,"completion_tokens":"10000000000000000000e-10x"}}`, u(0, 0, 0, -1)},
+		{"duplicate_usage_null_last", `data: {"usage":{"prompt_tokens":1},"usage":null}`, nil},
+		{"duplicate_usage_wrong_type_last", `data: {"usage":{"prompt_tokens":1},"usage":"oops"}`, nil},
+		{"escaped_duplicate_count_last_wins", `data: {"usage":{"prompt_tokens":1,"prompt\u005ftokens":2}}`, u(2, 0, 0, -1)},
+		{"fold_alias_precedence", `data: {"usage":{"Prompt_Tokens":1,"input_tokens":2}}`, u(1, 0, 0, -1)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -482,7 +486,8 @@ func FuzzExtractUsageStreamingMatchesBaseline(f *testing.F) {
 var extractUsageStreamingSink *request.Usage
 
 // BenchmarkExtractUsageStreaming: with_usage/responses_completed are per
-// usage frame (one per default stream, per chunk with continuous stats);
+// usage frame (none on a default stream, one per opted-in stream,
+// per chunk with continuous stats);
 // usage_null/without_usage delta frames must not move.
 func BenchmarkExtractUsageStreaming(b *testing.B) {
 	for _, tc := range []struct{ name, body string }{
