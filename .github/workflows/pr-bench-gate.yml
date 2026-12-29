@@ -77,13 +77,13 @@ jobs:
       # one-sided vs base, so they warn via BENCH_GATE_ALLOW_MISSING
       # while existing benchmarks in those packages still gate allocs.
       - name: Benchmark package selection
-        if: github.event_name == 'pull_request'
+        if: ${{ always() }}
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ba9d00f45ed05d7ac1b33d679d85a306e5567ac6
         run: |
           pkgs=$(git -C pr diff --name-only "$BASE_SHA...HEAD" -- '*.go' \
             | python3 pr/hack/select_bench_packages.py --root pr --cap 3 || true)
-          extra=""
+          extra="pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer|BenchmarkRenderOnlyBudget"
           allow=""
           for raw in $pkgs; do
             pkg=${raw#./}; pkg=${pkg%/}
@@ -183,7 +183,7 @@ jobs:
 
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         id: filter
-        if: github.event_name == 'pull_request'
+        if: ${{ always() }}
         with:
           filters: |
             gate:
