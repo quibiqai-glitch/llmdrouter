@@ -99,7 +99,9 @@ jobs:
           ROUNDS: ${{ inputs.rounds || '11' }}
           BENCHTIME: ${{ inputs.benchtime || '100ms' }}
           TRACE: ${{ inputs.trace && '1' || '0' }}
-          PROFILE: '0' # demoted: rent budget exceeded in CI, dispatch only
+          PROFILE: '0'
+          EXTRA_SELECTION: 'pkg/coordinator/steps/asyncbroker|BenchmarkMirror.*'
+          BENCH_GATE_ALLOW_MISSING: 'pkg/coordinator/steps/asyncbroker'
         run: |
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"
