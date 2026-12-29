@@ -187,6 +187,7 @@ jobs:
         with:
           filters: |
             gate:
+              - 'pkg/coordinator/steps/asyncbroker/**'
               - 'pkg/kvcache/kvblock/**'
               - 'pkg/epp/flowcontrol/queue/**'
               - 'pkg/common/request/**'
