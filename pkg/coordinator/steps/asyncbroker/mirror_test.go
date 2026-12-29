@@ -1823,7 +1823,7 @@ func TestMirroringEnqueueByteFullSkipsPrimaryPendingWrite(t *testing.T) {
 	}
 	assert.Equal(t, int64(mirrorSubmitQueueBytes), step.mirrors.submitQueuedBytes.Load())
 	assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_requests_total", map[string]string{
-		"model_name": "test-model", "mode": "enqueue", "status": "enqueue_error",
+		"model_name": "test-model", "mode": "enqueue", "status": "dropped_queue_bytes",
 	}), 1e-9)
 }
 
@@ -1882,4 +1882,48 @@ func TestMirroringSubmitByteBudgetReleasedAfterExecute(t *testing.T) {
 
 	m.executeSubmitJob(t.Context(), <-submitCh)
 	assert.Equal(t, int64(0), m.submitQueuedBytes.Load())
+}
+
+func TestSubmitReservationRollbackOnceAndEnqueued(t *testing.T) {
+	m := &mirrorManager{}
+	require.True(t, m.tryReserveSubmitBytes(1024))
+	r := &submitReservation{m: m, n: 1024, inflight: 2}
+	r.rollback()
+	assert.Equal(t, int64(0), m.submitQueuedBytes.Load())
+	// Second rollback via defer after a manual path must not double-release:
+	// enqueued flag is the single guard, so simulate enqueued then rollback.
+	require.True(t, m.tryReserveSubmitBytes(2048))
+	r2 := &submitReservation{m: m, n: 2048, enqueued: true}
+	r2.rollback()
+	assert.Equal(t, int64(2048), m.submitQueuedBytes.Load())
+}
+
+func TestReserveSubmitBytesContentionInvariant(t *testing.T) {
+	m := &mirrorManager{}
+	const workers = 64
+	var admitted atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if m.tryReserveSubmitBytes(1 << 20) {
+				admitted.Add(1 << 20)
+			}
+		}()
+	}
+	wg.Wait()
+	assert.LessOrEqual(t, admitted.Load(), int64(mirrorSubmitQueueBytes))
+	assert.Equal(t, admitted.Load(), m.submitQueuedBytes.Load())
+	m.submitQueuedBytes.Add(-admitted.Load())
+	assert.Equal(t, int64(0), m.submitQueuedBytes.Load())
+}
+
+func TestShouldLogDropRateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		count int64
+		want  bool
+	}{{1, true}, {2, false}, {99, false}, {100, true}, {101, false}, {200, true}} {
+		assert.Equal(t, tc.want, shouldLogDrop(tc.count), "count %d", tc.count)
+	}
 }

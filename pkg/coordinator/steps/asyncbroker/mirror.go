@@ -255,6 +255,7 @@ type mirrorManager struct {
 	evalWriteCh chan evalWriteJob
 
 	submitQueuedBytes atomic.Int64
+	dropLogCount      atomic.Int64
 
 	stopOnce      sync.Once
 	bgCancel      context.CancelFunc
@@ -844,13 +845,55 @@ func cloneRawPayload(reqCtx *pipeline.RequestContext) (json.RawMessage, error) {
 }
 
 // tryReserveSubmitBytes charges n bytes; oversize is admitted only if empty.
+// Add/rollback is wait-free; a bounded-retry CAS variant is benchmarked in
+// mirror_bench_test.go and kept only if measurably better under contention.
 func (m *mirrorManager) tryReserveSubmitBytes(n int64) bool {
+	if n == 0 {
+		return m.submitQueuedBytes.Load() <= mirrorSubmitQueueBytes
+	}
 	queued := m.submitQueuedBytes.Add(n)
 	if queued <= mirrorSubmitQueueBytes || queued == n {
 		return true
 	}
 	m.submitQueuedBytes.Add(-n)
 	return false
+}
+
+// submitReservation rolls back the byte charge (and inflight increments)
+// exactly once unless the job was enqueued, in which case executeSubmitJob
+// releases both. Installed immediately after reserve; every early return
+// relies on it, so a panic recovered upstream cannot leak or double-release.
+type submitReservation struct {
+	m        *mirrorManager
+	n        int64
+	inflight int
+	enqueued bool
+}
+
+func (r *submitReservation) rollback() {
+	if r.enqueued {
+		return
+	}
+	r.m.submitQueuedBytes.Add(-r.n)
+	for range r.inflight {
+		coordmetrics.DecMirrorInflight()
+	}
+}
+
+func shouldLogDrop(count int64) bool { return count == 1 || count%100 == 0 }
+
+// logDrop rate-limits drop logging across all drop reasons: first drop and
+// every 100th, with the exact per-target metric unchanged.
+func (m *mirrorManager) logDrop(err error, msg string, keysAndValues ...any) {
+	count := m.dropLogCount.Add(1)
+	if !shouldLogDrop(count) {
+		return
+	}
+	sinceLast := int64(100)
+	if count == 1 {
+		sinceLast = 1
+	}
+	m.logger.Error(err, msg, append(keysAndValues, "dropped_since_last", sinceLast)...)
 }
 
 // mirrorRequest samples configured shadow targets and enqueues an asynchronous
@@ -894,6 +937,33 @@ func (s *Step) mirrorRequest(
 		return "", false
 	}
 
+	// Reserve before clone when the payload length is known up front, so a
+	// byte-full drop never pays the clone. The marshal fallback (no
+	// pre-encoded payload and no original body) must marshal first to learn
+	// the length and is exempt from reserve-before-clone.
+	knownLen := int64(-1)
+	if len(preEncodedPayload) > 0 {
+		knownLen = int64(len(preEncodedPayload))
+	} else if len(reqCtx.OriginalBody) > 0 {
+		knownLen = int64(len(reqCtx.OriginalBody))
+	}
+	reservation := &submitReservation{m: s.mirrors}
+	reserve := func(n int64) bool {
+		if !s.mirrors.tryReserveSubmitBytes(n) {
+			for range sampled {
+				coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusDroppedQueueBytes)
+			}
+			s.mirrors.logDrop(errors.New("mirror submit queue byte budget exceeded"), "dropped mirrored shadow request", "id", reqCtx.RequestID, "payload_bytes", n)
+			return false
+		}
+		reservation.n = n
+		return true
+	}
+	if knownLen >= 0 && !reserve(knownLen) {
+		return "", false
+	}
+	defer reservation.rollback()
+
 	var payload json.RawMessage
 	if len(preEncodedPayload) > 0 {
 		payload = json.RawMessage(preEncodedPayload)
@@ -908,12 +978,7 @@ func (s *Step) mirrorRequest(
 			return "", false
 		}
 	}
-
-	if !s.mirrors.tryReserveSubmitBytes(int64(len(payload))) {
-		for range sampled {
-			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
-		}
-		s.mirrors.logger.Error(errors.New("mirror submit queue byte budget exceeded"), "dropped mirrored shadow request", "id", reqCtx.RequestID, "payload_bytes", len(payload))
+	if knownLen < 0 && !reserve(int64(len(payload))) {
 		return "", false
 	}
 	now := time.Now()
@@ -935,11 +1000,10 @@ func (s *Step) mirrorRequest(
 	metaWritten := false
 	if mode == asyncModeEnqueue {
 		if len(s.mirrors.submitCh) >= cap(s.mirrors.submitCh) {
-			s.mirrors.submitQueuedBytes.Add(-int64(len(payload)))
 			for range sampled {
 				coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
 			}
-			s.mirrors.logger.Error(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
+			s.mirrors.logDrop(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
 			return "", false
 		}
 		maxDeadline := s.mirrors.maxMetaDeadline(timeout, sampled)
@@ -969,7 +1033,6 @@ func (s *Step) mirrorRequest(
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
-				s.mirrors.submitQueuedBytes.Add(-int64(len(payload)))
 				return "", false
 			}
 			s.mirrors.logger.Error(err, "failed to register pending primary mirror state", "id", reqCtx.RequestID)
@@ -997,8 +1060,10 @@ func (s *Step) mirrorRequest(
 	for range sampled {
 		coordmetrics.IncMirrorInflight()
 	}
+	reservation.inflight = len(sampled)
 	select {
 	case s.mirrors.submitCh <- job:
+		reservation.enqueued = true
 		if mode == asyncModeEnqueue {
 			return "", true
 		}
@@ -1009,15 +1074,13 @@ func (s *Step) mirrorRequest(
 		}
 		return string(payload), true
 	default:
-		s.mirrors.submitQueuedBytes.Add(-int64(len(payload)))
 		if metaWritten {
 			s.mirrors.removePendingPrimary(ctx, entryKey)
 		}
 		for range sampled {
-			coordmetrics.DecMirrorInflight()
 			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
 		}
-		s.mirrors.logger.Error(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
+		s.mirrors.logDrop(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
 		return "", false
 	}
 }

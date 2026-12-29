@@ -112,3 +112,61 @@ func BenchmarkMirrorSubmitQueueRetainedBytes(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkMirrorSubmitByteFullDrop measures the byte-full drop path; B/op
+// must stay below 512 and independent of payload size (reserve-before-clone
+// means no payload-sized allocation on drop).
+func BenchmarkMirrorSubmitByteFullDrop(b *testing.B) {
+	for _, size := range []int{64 << 10, 1 << 20} {
+		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
+			payload := make([]byte, size)
+			reqCtx := benchMirrorReqCtx()
+			ctx := context.Background()
+			step := benchMirrorStep(mirrorSubmitQueueSize)
+			step.mirrors.submitQueuedBytes.Store(mirrorSubmitQueueBytes)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, ok := step.mirrorRequest(ctx, reqCtx, asyncModePassthrough, "team-a", 0, payload); ok {
+					b.Fatal("byte-full queue admitted")
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkReserveSubmitBytesContention compares the shipped Add/rollback
+// reserve against a bounded-retry CAS variant under parallel contention.
+// The loser is published in the PR body; CAS is adopted only if measurably
+// better.
+func BenchmarkReserveSubmitBytesContention(b *testing.B) {
+	b.Run("add_rollback", func(b *testing.B) {
+		m := &mirrorManager{}
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if m.tryReserveSubmitBytes(4096) {
+					m.submitQueuedBytes.Add(-4096)
+				}
+			}
+		})
+	})
+	b.Run("cas_bounded8", func(b *testing.B) {
+		m := &mirrorManager{}
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				for range 8 {
+					cur := m.submitQueuedBytes.Load()
+					if cur+4096 > mirrorSubmitQueueBytes && cur != 0 {
+						break
+					}
+					if m.submitQueuedBytes.CompareAndSwap(cur, cur+4096) {
+						m.submitQueuedBytes.Add(-4096)
+						break
+					}
+				}
+			}
+		})
+	})
+}
