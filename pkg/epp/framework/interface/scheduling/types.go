@@ -166,27 +166,82 @@ func NewEndpointFromSnapshot(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metric
 	}
 }
 
-func EndpointComparer(a, b Endpoint) bool {
-	aEp := a.(*endpoint)
-	bEp := b.(*endpoint)
+// snapshotEndpoint is one element of a NewEndpointsFromSnapshots batch. The
+// overlay is held by value so the whole batch shares one backing array.
+type snapshotEndpoint struct {
+	meta    *fwkdl.EndpointMetadata
+	metrics *fwkdl.Metrics
+	overlay fwkdl.OverlayAttributes
+}
 
-	if !reflect.DeepEqual(aEp.EndpointMetadata, bEp.EndpointMetadata) {
+func (ep *snapshotEndpoint) GetMetadata() *fwkdl.EndpointMetadata { return ep.meta }
+func (ep *snapshotEndpoint) GetMetrics() *fwkdl.Metrics           { return ep.metrics }
+
+func (ep *snapshotEndpoint) String() string {
+	if ep == nil {
+		return nilString
+	}
+	return fmt.Sprintf("{%+v %+v %v}", ep.meta, ep.metrics, ep.overlay.Keys())
+}
+
+func (ep *snapshotEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	return ep.overlay.Get(key)
+}
+
+func (ep *snapshotEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
+	ep.overlay.Put(key, value)
+}
+
+func (ep *snapshotEndpoint) Keys() []fwkplugin.DataKey { return ep.overlay.Keys() }
+func (ep *snapshotEndpoint) Clone() fwkdl.AttributeMap { return ep.overlay.Clone() }
+
+// Peek returns an uncloned attribute view. Callers must not mutate the result.
+func (ep *snapshotEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	return ep.overlay.Peek(key)
+}
+
+// NewEndpointsFromSnapshots is the batch form of NewEndpointFromSnapshot for
+// the per-request candidate list: one backing array of endpoints plus the
+// result slice, two allocations for any non-empty candidate count, instead of an
+// endpoint and an overlay allocation per candidate. Semantics match
+// NewEndpointFromSnapshot per element: meta and metrics are shared read-only
+// snapshots, attribute reads fall through to the snapshot's map, and Put
+// writes stay local to that element, including for duplicate snapshots.
+//
+// Retaining one returned endpoint pins the batch array for its lifetime, so
+// callers must treat the batch as request-scoped, as the scheduling result
+// already is; extract metadata instead of retaining an endpoint past the
+// request.
+func NewEndpointsFromSnapshots(snapshots []fwkdl.Endpoint) []Endpoint {
+	batch := make([]snapshotEndpoint, len(snapshots))
+	result := make([]Endpoint, len(snapshots))
+	for i, snapshot := range snapshots {
+		batch[i].meta = snapshot.GetMetadata()
+		batch[i].metrics = snapshot.GetMetrics()
+		batch[i].overlay.Init(snapshot.GetAttributes())
+		result[i] = &batch[i]
+	}
+	return result
+}
+
+func EndpointComparer(a, b Endpoint) bool {
+	if !reflect.DeepEqual(a.GetMetadata(), b.GetMetadata()) {
 		return false
 	}
-	if !reflect.DeepEqual(aEp.Metrics, bEp.Metrics) {
+	if !reflect.DeepEqual(a.GetMetrics(), b.GetMetrics()) {
 		return false
 	}
 
 	// Compare keys and values in AttributeMap for both endpoints. DeepEqual is not used here because the order of keys may differ.
-	aKeys := aEp.Keys()
-	bKeys := bEp.Keys()
+	aKeys := a.Keys()
+	bKeys := b.Keys()
 	if len(aKeys) != len(bKeys) {
 		return false
 	}
 
 	for _, k := range aKeys {
-		v1, ok1 := aEp.Get(k)
-		v2, ok2 := bEp.Get(k)
+		v1, ok1 := a.Get(k)
+		v2, ok2 := b.Get(k)
 		if !ok1 || !ok2 || !reflect.DeepEqual(v1, v2) {
 			return false
 		}

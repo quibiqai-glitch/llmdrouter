@@ -162,13 +162,26 @@ type overlayState struct {
 	overlay map[fwkplugin.DataKey]Cloneable
 }
 
-// overlayAttributes is a goroutine-safe, copy-on-write AttributeMap backed by
+// OverlayAttributes is a goroutine-safe, copy-on-write AttributeMap backed by
 // a read-only base map. Reads check the local overlay first and fall through
 // to base without cloning the map. The overlay state is allocated lazily on
 // the first Put, so untouched endpoints pay no map or lock allocation.
-type overlayAttributes struct {
+//
+// The zero value is usable after Init. An OverlayAttributes must not be
+// copied after Init: embed it by value in a heap-allocated struct or array
+// element and take its address, as the scheduling snapshot batch does, so a
+// batch of overlays costs no per-overlay allocation.
+type OverlayAttributes struct {
 	base  AttributeMap
 	state atomic.Pointer[overlayState]
+}
+
+type overlayAttributes = OverlayAttributes
+
+// Init sets the read-only base map. Call once on a zero OverlayAttributes
+// before any other method; base may be nil.
+func (a *OverlayAttributes) Init(base AttributeMap) {
+	a.base = base
 }
 
 // NewOverlayAttributes returns a goroutine-safe, copy-on-write AttributeMap
