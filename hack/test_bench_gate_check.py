@@ -138,6 +138,35 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(warnings, [])
 
+    def test_required_selection_matching_nothing_fails(self):
+        # Anchored ^Benchmark$ selects no benchmark; a requested
+        # selection that ran zero benches must not pass on core rows.
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=["pkg/kvcache/kvblock|Benchmark"])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("matched no bench", failures[0])
+
+    def test_required_selection_benchmark_star_matches(self):
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=["pkg/kvcache/kvblock|Benchmark.*"])
+        self.assertEqual(failures, [])
+
+    def test_required_selection_new_bench_pr_only_matches(self):
+        pr = BASE + bench("BenchmarkNew", 5).split("\n", 1)[1]
+        failures, _, _, _ = compare(
+            BASE, pr, allow_missing=["pkg/kvcache/kvblock"],
+            require_selection=["pkg/kvcache/kvblock|BenchmarkNew"])
+        self.assertEqual(failures, [])
+
+    def test_required_selection_wrong_package_fails(self):
+        failures, _, _, _ = compare(
+            BASE, BASE,
+            require_selection=["pkg/other|Benchmark.*"])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("matched no bench", failures[0])
+
 
 def bench_text(ns_values, allocs=0):
     lines = ["pkg: example.com/p"]
