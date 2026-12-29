@@ -694,3 +694,57 @@ func TestCloneRequestWithBodyReplaysBody(t *testing.T) {
 		}
 	}
 }
+
+// bodyAsJSON reads the whole inference request body on every
+// prefill/decode connector path. The content string pads the body to
+// the named size; a long prompt is the representative large case.
+func BenchmarkBodyAsJSON(b *testing.B) {
+	for _, size := range []int{1 << 10, 64 << 10, 1 << 20} {
+		b.Run(sizeName(size), func(b *testing.B) {
+			body := []byte(`{"model":"m","messages":[{"role":"user","content":"` +
+				strings.Repeat("a", size) + `"}]}`)
+			rc := &resetReadCloser{Reader: bytes.NewReader(body)}
+			req := &http.Request{Body: rc, ContentLength: int64(len(body))}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				rc.Reset(body)
+				raw, _, err := bodyAsJSON(req)
+				if err != nil || len(raw) != len(body) {
+					b.Fatalf("bodyAsJSON = %d bytes, err %v", len(raw), err)
+				}
+			}
+		})
+	}
+}
+
+func sizeName(size int) string {
+	switch size {
+	case 1 << 10:
+		return "1KiB"
+	case 64 << 10:
+		return "64KiB"
+	default:
+		return "1MiB"
+	}
+}
+
+type resetReadCloser struct{ *bytes.Reader }
+
+func (resetReadCloser) Close() error { return nil }
+
+// A false or absent Content-Length must not size the body buffer:
+// readBody bounds the presize, so bodyAsJSON still reads the body.
+func TestBodyAsJSONIgnoresFalseContentLength(t *testing.T) {
+	for _, contentLength := range []int64{math.MaxInt64, -1, 1} {
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"model":"m"}`))
+		r.ContentLength = contentLength
+		raw, parsed, err := bodyAsJSON(r)
+		if err != nil {
+			t.Fatalf("ContentLength %d: %v", contentLength, err)
+		}
+		if string(raw) != `{"model":"m"}` || parsed["model"] != "m" {
+			t.Errorf("ContentLength %d: raw %q parsed %v", contentLength, raw, parsed)
+		}
+	}
+}
