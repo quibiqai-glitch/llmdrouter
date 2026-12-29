@@ -40,39 +40,23 @@ func opaqueEncoder(t reflect.Type) bool {
 }
 
 // mapKeyDeterministic reports whether DeepEqual predicts the gob encoding
-// of map keys of type t. Keys are never walked value by value, so a key
-// type that can carry a float or complex sign bit, an opaque encoding, or
-// a dynamic type is rejected outright.
-func mapKeyDeterministic(t reflect.Type, seen map[reflect.Type]bool) bool {
+// of map keys of type t. Keys are never walked value by value, so only
+// plain bool, string and integer key kinds qualify: float and complex
+// keys can carry a sign bit DeepEqual equates, struct, array and pointer
+// keys can hide one (or an opaque encoding) in a field or element, and
+// uintptr is not a portable gob integer. Named types with a qualifying
+// underlying kind are allowed unless they encode opaquely.
+func mapKeyDeterministic(t reflect.Type) bool {
 	if opaqueEncoder(t) {
 		return false
 	}
 	switch t.Kind() {
-	case reflect.Struct, reflect.Array, reflect.Pointer:
-		if seen[t] {
-			return true
-		}
-		if seen == nil {
-			seen = map[reflect.Type]bool{}
-		}
-		seen[t] = true
-		if t.Kind() != reflect.Struct {
-			return mapKeyDeterministic(t.Elem(), seen)
-		}
-		for i := range t.NumField() {
-			if field := t.Field(i); field.PkgPath != "" && !field.Anonymous {
-				continue // gob ignores unexported fields
-			}
-			if !mapKeyDeterministic(t.Field(i).Type, seen) {
-				return false
-			}
-		}
-	case reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128,
-		reflect.Interface, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice,
-		reflect.UnsafePointer:
-		return false
+	case reflect.Bool, reflect.String,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
 	}
-	return true
+	return false
 }
 
 // opaqueValueType reports whether values of type t encode through an
@@ -133,7 +117,14 @@ func gobDeterministic(a, b reflect.Value, depth, budget int) (bool, int) {
 		return false, budget
 	}
 	switch a.Kind() {
-	case reflect.Pointer, reflect.Interface:
+	case reflect.Interface:
+		// An interface field hides its dynamic type from any static
+		// shape check: it can hold a sign-of-zero float DeepEqual
+		// equates, or an opaque or self-encoded value whose state
+		// DeepEqual cannot see. Never skip; the encode path and byte
+		// comparison remain correct for every dynamic type.
+		return false, budget
+	case reflect.Pointer:
 		if a.IsNil() || b.IsNil() {
 			return a.IsNil() && b.IsNil(), budget
 		}
@@ -172,7 +163,7 @@ func gobDeterministic(a, b reflect.Value, depth, budget int) (bool, int) {
 			}
 		}
 	case reflect.Map:
-		if a.Len() != b.Len() || !mapKeyDeterministic(a.Type().Key(), nil) {
+		if a.Len() != b.Len() || !mapKeyDeterministic(a.Type().Key()) {
 			return false, budget
 		}
 		iter := a.MapRange()
@@ -192,8 +183,34 @@ func gobDeterministic(a, b reflect.Value, depth, budget int) (bool, int) {
 		ac, bc := a.Complex(), b.Complex()
 		return math.Signbit(real(ac)) == math.Signbit(real(bc)) &&
 			math.Signbit(imag(ac)) == math.Signbit(imag(bc)), budget
+	case reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return false, budget
 	}
 	return true, budget
+}
+
+// retainedClone returns the clone to retain for a sent value, or nil
+// when no clone may be retained. A value whose shape can never take the
+// unchanged skip (opaque or self-encoded, an interface field, a
+// non-plain map key, or a shape past the walk budget) is not cloned at
+// all: retaining it would pay the clone on every republication, and for
+// a self-encoded value that clones to itself it would also retain the
+// live value. A Clone that returns nil, or a typed nil pointer, likewise
+// disables retention; callers fall back to comparing encoded bytes,
+// which is always correct.
+func retainedClone(value fwkdl.Cloneable) fwkdl.Cloneable {
+	v := reflect.ValueOf(value)
+	if !v.IsValid() {
+		return nil
+	}
+	if ok, _ := gobDeterministic(v, v, 0, walkBudget); !ok {
+		return nil
+	}
+	clone := value.Clone()
+	if clone == nil || nilPointerValue(clone) {
+		return nil
+	}
+	return clone
 }
 
 // sentClones drops the clones of values that failed to encode or fit.

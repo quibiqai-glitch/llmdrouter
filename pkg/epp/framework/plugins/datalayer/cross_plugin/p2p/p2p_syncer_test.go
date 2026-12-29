@@ -969,10 +969,10 @@ func TestUnchangedSinceSentIgnoresUnexportedFields(t *testing.T) {
 		&hiddenSignValue{Requests: 5, rate: negZero},
 		&hiddenSignValue{Requests: 5}),
 		"unexported field sign must not force re-encode: gob ignores it")
-	assert.True(t, unchangedSinceSent(
+	assert.False(t, unchangedSinceSent(
 		&hiddenKeyValue{M: map[hiddenKey]int64{{Name: "a", rate: negZero}: 1}},
 		&hiddenKeyValue{M: map[hiddenKey]int64{{Name: "a"}: 1}}),
-		"unexported map-key field sign must not force re-encode")
+		"struct map keys are never walked, so they must take the encode path")
 	assert.False(t, unchangedSinceSent(
 		&promotedSignValue{embeddedSign: embeddedSign{Rate: negZero}},
 		&promotedSignValue{}),
@@ -1023,31 +1023,82 @@ type signKey struct {
 	Rate float64
 }
 
+// box carries one concrete field shape for direct unchanged checks.
+// Clone is shallow: these tests construct both sides themselves.
+type box[T any] struct{ V T }
+
+func (v *box[T]) Clone() fwkdl.Cloneable { return &box[T]{V: v.V} }
+
 func TestUnchangedSinceSentSignPositions(t *testing.T) {
 	negZero := math.Copysign(0, -1)
 	negPtr, posPtr := negZero, 0.0
-	for name, tc := range map[string]struct {
-		value, prev any
-		want        bool
-	}{
-		"slice element":   {[]float64{negZero}, []float64{0}, false},
-		"slice same sign": {[]float64{negZero}, []float64{negZero}, true},
-		"map value":       {map[string]float64{"a": negZero}, map[string]float64{"a": 0}, false},
-		"pointer":         {&negPtr, &posPtr, false},
-		"interface":       {negZero, 0.0, false},
-		"float32":         {float32(negZero), float32(0), false},
-		"complex imag":    {complex(1, negZero), complex(1, 0), false},
-		"complex64 imag":  {complex64(complex(1, negZero)), complex64(complex(1, 0)), false},
-		"struct map key":  {map[signKey]int64{{Name: "a", Rate: negZero}: 1}, map[signKey]int64{{Name: "a"}: 1}, false},
-		"array map key":   {map[[1]float64]int64{{negZero}: 1}, map[[1]float64]int64{{0}: 1}, false},
-		"plain slice":     {[]int64{1, 2}, []int64{1, 2}, true},
-		"plain map":       {map[string]int64{"a": 1}, map[string]int64{"a": 1}, true},
+	encodes := 0
+	// A value carried in an interface field is never skipped, whatever
+	// the dynamic type: the static shape cannot prove the dynamic
+	// value has no sign bit or opaque state DeepEqual cannot see.
+	for name, tc := range map[string]struct{ value, prev any }{
+		"interface float sign": {negZero, 0.0},
+		"interface plain":      {int64(1), int64(1)},
+		"interface slice":      {[]int64{1, 2}, []int64{1, 2}},
+		"interface encoded":    {&countedEncodedValue{Requests: 5, encodes: &encodes}, &countedEncodedValue{Requests: 5, encodes: &encodes}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, unchangedSinceSent(
-				&shapeValue{V: tc.value}, &shapeValue{V: tc.prev}))
+			assert.False(t, unchangedSinceSent(
+				&shapeValue{V: tc.value}, &shapeValue{V: tc.prev}),
+				"interface-carried values must take the encode path")
 		})
 	}
+	assert.False(t, unchangedSinceSent(
+		&box[[]any]{V: []any{negZero}}, &box[[]any]{V: []any{0.0}}),
+		"sign of zero inside []any must take the encode path")
+	assert.False(t, unchangedSinceSent(
+		&box[map[string]any]{V: map[string]any{"a": negZero}},
+		&box[map[string]any]{V: map[string]any{"a": 0.0}}),
+		"sign of zero inside map[string]any must take the encode path")
+
+	assert.False(t, unchangedSinceSent(
+		&box[[]float64]{V: []float64{negZero}}, &box[[]float64]{V: []float64{0}}))
+	assert.True(t, unchangedSinceSent(
+		&box[[]float64]{V: []float64{negZero}}, &box[[]float64]{V: []float64{negZero}}))
+	assert.False(t, unchangedSinceSent(
+		&box[map[string]float64]{V: map[string]float64{"a": negZero}},
+		&box[map[string]float64]{V: map[string]float64{"a": 0}}))
+	assert.False(t, unchangedSinceSent(
+		&box[*float64]{V: &negPtr}, &box[*float64]{V: &posPtr}))
+	assert.False(t, unchangedSinceSent(
+		&box[float32]{V: float32(negZero)}, &box[float32]{V: 0}))
+	assert.False(t, unchangedSinceSent(
+		&box[complex128]{V: complex(1, negZero)}, &box[complex128]{V: complex(1, 0)}))
+	assert.False(t, unchangedSinceSent(
+		&box[complex64]{V: complex64(complex(1, negZero))},
+		&box[complex64]{V: complex64(complex(1, 0))}))
+	assert.True(t, unchangedSinceSent(
+		&box[[]int64]{V: []int64{1, 2}}, &box[[]int64]{V: []int64{1, 2}}))
+	assert.True(t, unchangedSinceSent(
+		&box[map[string]int64]{V: map[string]int64{"a": 1}},
+		&box[map[string]int64]{V: map[string]int64{"a": 1}}))
+	assert.True(t, unchangedSinceSent(
+		&box[map[uint64]int64]{V: map[uint64]int64{7: 1}},
+		&box[map[uint64]int64]{V: map[uint64]int64{7: 1}}),
+		"plain integer map keys keep the skip")
+
+	// Map keys are never walked value by value, so only plain bool,
+	// string and integer key kinds may skip. Struct, array, float and
+	// uintptr keys take the encode path even when DeepEqual.
+	assert.False(t, unchangedSinceSent(
+		&box[map[signKey]int64]{V: map[signKey]int64{{Name: "a", Rate: negZero}: 1}},
+		&box[map[signKey]int64]{V: map[signKey]int64{{Name: "a"}: 1}}))
+	assert.False(t, unchangedSinceSent(
+		&box[map[[1]float64]int64]{V: map[[1]float64]int64{{negZero}: 1}},
+		&box[map[[1]float64]int64]{V: map[[1]float64]int64{{0}: 1}}))
+	assert.False(t, unchangedSinceSent(
+		&box[map[[2]string]int64]{V: map[[2]string]int64{{"a", "b"}: 1}},
+		&box[map[[2]string]int64]{V: map[[2]string]int64{{"a", "b"}: 1}}),
+		"array map keys must take the encode path")
+	assert.False(t, unchangedSinceSent(
+		&box[map[uintptr]int64]{V: map[uintptr]int64{7: 1}},
+		&box[map[uintptr]int64]{V: map[uintptr]int64{7: 1}}),
+		"uintptr map keys must take the encode path")
 }
 
 // nestValue is a pointer chain for depth-bound checks.
@@ -1126,6 +1177,109 @@ func TestSentClonesDropsFailedClones(t *testing.T) {
 	same := sentClones(clones, map[string]error{"c": errors.New("unrelated")})
 	same["c"] = &plainValue{Requests: 3}
 	assert.Contains(t, clones, "c", "no intersecting failure must not copy the map")
+}
+
+// mutualA and mutualB recurse through each other; the float field sits
+// after the cycle edge, so a shape check that stops at the revisited
+// type must still see it from the frame that expanded the type first.
+type mutualA struct {
+	B    *mutualB
+	Rate float64
+}
+
+func (v *mutualA) Clone() fwkdl.Cloneable { return &mutualA{B: v.B, Rate: v.Rate} }
+
+type mutualB struct {
+	A *mutualA
+	N int64
+}
+
+// mapCycleValue recurses through a map value.
+type mapCycleValue struct {
+	M    map[string]*mapCycleValue
+	Rate float64
+}
+
+func (v *mapCycleValue) Clone() fwkdl.Cloneable {
+	return &mapCycleValue{M: maps.Clone(v.M), Rate: v.Rate}
+}
+
+func TestUnchangedSinceSentCyclicTypes(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	assert.True(t, unchangedSinceSent(
+		&mutualA{B: &mutualB{N: 1}, Rate: negZero},
+		&mutualA{B: &mutualB{N: 1}, Rate: negZero}))
+	assert.False(t, unchangedSinceSent(
+		&mutualA{B: &mutualB{N: 1}, Rate: negZero},
+		&mutualA{B: &mutualB{N: 1}}),
+		"float sign after a mutual-recursion edge must force re-encode")
+	assert.True(t, unchangedSinceSent(
+		&mapCycleValue{M: map[string]*mapCycleValue{"x": {Rate: negZero}}},
+		&mapCycleValue{M: map[string]*mapCycleValue{"x": {Rate: negZero}}}))
+	assert.False(t, unchangedSinceSent(
+		&mapCycleValue{M: map[string]*mapCycleValue{"x": {Rate: negZero}}},
+		&mapCycleValue{M: map[string]*mapCycleValue{"x": {}}}),
+		"float sign below a map-value cycle edge must force re-encode")
+}
+
+// nilCloneValue returns a nil clone; typedNilCloneValue returns a typed
+// nil pointer clone. Neither may be retained.
+type nilCloneValue struct{ Requests int64 }
+
+func (v *nilCloneValue) Clone() fwkdl.Cloneable { return nil }
+
+type typedNilCloneValue struct{ Requests int64 }
+
+func (v *typedNilCloneValue) Clone() fwkdl.Cloneable {
+	return (*typedNilCloneValue)(nil)
+}
+
+func TestSetBatchNeverRetainsUnskippableOrNilClone(t *testing.T) {
+	for name, live := range map[string]fwkdl.Cloneable{
+		"gob encoder":     &countedValue{Requests: 5, encodes: new(int)},
+		"encoded value":   &countedEncodedValue{Requests: 5, encodes: new(int)},
+		"interface field": &shapeValue{},
+		"nil clone":       &nilCloneValue{Requests: 5},
+		"typed nil clone": &typedNilCloneValue{Requests: 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+			spec := newLoads().spec()
+			spec.Read = func(string) fwkdl.Cloneable { return live }
+			for range 2 {
+				require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+				sent := s.sent[spec.StateKey][testEndpointID]
+				require.NotNil(t, sent)
+				assert.Nil(t, sent.value,
+					"a value that can never skip encoding must not retain a clone")
+			}
+		})
+	}
+}
+
+// A v2 value that does not fit its frame was never sent, so its clone
+// must not be retained: retaining it would suppress the first send once
+// the value fits again.
+func TestSetBatchV2FramingFailureRetainsNoClone(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	s.protocolVersion = protocolVersionV2
+	size := maxMessageBytes
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey:  "blob",
+		Read:      func(string) fwkdl.Cloneable { return &blob{Data: make([]byte, size)} },
+		Aggregate: func(values []any) any { return values[0] },
+	}
+	for range 2 {
+		failures := s.SetBatch(t.Context(), spec, []string{"x/a"}, time.Second)
+		require.ErrorContains(t, failures["x/a"], "exceeds")
+		assert.Nil(t, s.sent[spec.StateKey]["x/a"],
+			"framing failure must not record the value as sent")
+	}
+	size = 1
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{"x/a"}, time.Second))
+	sent := s.sent[spec.StateKey]["x/a"]
+	require.NotNil(t, sent)
+	assert.NotNil(t, sent.value, "a sent value that can skip encoding retains its clone")
 }
 
 func TestApplyDoesNotWaitForSendLock(t *testing.T) {
