@@ -53,6 +53,11 @@ matching peer discovery.
 {{- if has $p2pPort (concat .anySourcePorts (.scopedPorts | default list)) -}}
 {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an application port allowed by the NetworkPolicy; move one port" $p2pPort) -}}
 {{- end -}}
+{{- range .anySourcePorts -}}
+{{- if has . ($.scopedPorts | default list) -}}
+{{- fail (printf "application port %d is allowed from any source and scoped to specific pods by the NetworkPolicy; move one port" .) -}}
+{{- end -}}
+{{- end -}}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

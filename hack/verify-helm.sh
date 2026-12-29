@@ -3993,6 +3993,26 @@ np_case standalone-per-role-app-ports-true standalone "3|9002,9002,9002,9003,900
   "${np_per_role[@]}" "${np_p2p[@]}" --set "${np_key}.appPortsFromAnySource=true"
 np_case standalone-service-p2p standalone "1|9090|9002,9003|true|Ingress|np-ns|TCP" \
   "${np_p2p[@]}" --set router.proxy.mode=service
+# The scoped-from label value must equal the proxy Deployment pod label
+# value, not just carry the key: a wrong value scopes ext_proc/health to
+# pods that do not exist.
+np_label_case() {
+  local name="$1" release="$2"
+  shift 2
+  local out scoped_from proxy_pod
+  out=$("${HELM}" template "${release}" "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace np-ns \
+    --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active "$@") || { echo "np ${name}: render failed"; exit 1; }
+  scoped_from=$("${YQ}" ea -N '[select(.kind == "NetworkPolicy") | .spec.ingress[] | select(.from[0].podSelector.matchLabels | has("llm-d-router-proxy")) | .from[0].podSelector.matchLabels."llm-d-router-proxy"] | unique | sort | join(",")' <<<"${out}")
+  proxy_pod=$("${YQ}" ea -N '[select(.kind == "Deployment") | .spec.template.metadata.labels."llm-d-router-proxy" // empty] | unique | sort | join(",")' <<<"${out}")
+  [ -n "${scoped_from}" ] && [ "${scoped_from}" = "${proxy_pod}" ] || {
+    echo "np ${name}: scoped-from '${scoped_from}' != proxy pod label '${proxy_pod}'"; exit 1; }
+  echo "np ${name} ok (${scoped_from})"
+}
+np_label_case standalone-per-role-label rel "${np_per_role[@]}" "${np_p2p[@]}"
+np_label_case standalone-service-label rel "${np_p2p[@]}" --set router.proxy.mode=service
+np_label_case standalone-per-role-long-release-label averyverylongreleasenamefortesting123456789 "${np_per_role[@]}" "${np_p2p[@]}"
+np_label_case standalone-per-role-fullname-override-label rel "${np_per_role[@]}" "${np_p2p[@]}" \
+  --set router.fullnameOverride=some-long-override-name-for-proxy-check
 np_case standalone-garbage-policy-sync-off standalone "0||||||" --set "${np_key}=oops"
 expect_reject llm-d-router-standalone "requires the Envoy proxy in service mode" \
   "${np_per_role[@]}" --set router.proxy.mode=sidecar
@@ -4014,22 +4034,67 @@ expect_reject llm-d-router-standalone "conflicts with an application port allowe
 np_case standalone-collision-policy-disabled standalone "0||||||" \
   "${np_p2p[@]}" --set 'router.proxy.presets.envoy.ports[0].containerPort=9005' \
   --set "${np_key}.enabled=false"
-# NOTES reachable sentence follows the rendered policy per topology/mode.
-np_notes() {
-  local want="$1"; shift
-  "${HELM}" template "${TEMP_DIR}/notes-standalone" --show-only templates/notes.yaml \
+# Scoped/metrics ports colliding with the p2p port fail the render, string
+# port values included; the p2p port must differ from every built-in port.
+for np_collision in "router.epp.extProcPort" "router.epp.grpcHealthPort"; do
+  expect_reject llm-d-router-standalone "conflicts with an EPP built-in port" \
     --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+    "${np_p2p[@]}" --set router.proxy.mode=service --set-string "${np_collision}=9005"
+done
+expect_reject llm-d-router-standalone "conflicts with an EPP built-in port" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+  "${np_p2p[@]}" --set router.proxy.mode=service --set router.metricsPort=9005
+# A port in both the any-source and scoped sets would union to any-source.
+expect_reject llm-d-router-standalone "allowed from any source and scoped to specific pods" \
+  --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+  "${np_p2p[@]}" --set router.proxy.mode=service --set router.metricsPort=9002
+# Forged per-role identity: wrong mode, empty and non-string names reject.
+for np_identity in "--set router.releaseProxyMode=sidecar --set router.releaseProxyName=rel-proxy" \
+  "--set router.releaseProxyMode=service --set-string router.releaseProxyName=" \
+  "--set router.releaseProxyMode=service --set router.releaseProxyName=123"; do
+  read -r -a np_identity_args <<<"${np_identity}"
+  expect_reject llm-d-router-standalone "requires the release proxy name" \
+    --set router.modelServers.matchLabels.app=x --set router.epp.haMode=all-active \
+    --set router.coordinator.eppRole=decode "${np_identity_args[@]}" \
+    --set router.releaseProxyEnabled=true "${np_p2p[@]}"
+done
+# NOTES reachable sentence follows the rendered policy per topology/mode.
+np_notes_chart() {
+  local count="$1" chart="$2" want="$3"
+  shift 3
+  local -a ha_args=()
+  if [ "${chart}" != linked ]; then ha_args=(--set router.epp.haMode=all-active); fi
+  "${HELM}" template "${TEMP_DIR}/notes-${chart}" --show-only templates/notes.yaml \
+    --set router.modelServers.matchLabels.app=x "${ha_args[@]}" \
     "${np_p2p[@]}" "$@" > "${TEMP_DIR}/np-notes.out" || exit 1
   grep -Fq -- "${want}" "${TEMP_DIR}/np-notes.out" || {
-    echo "np notes: missing '${want}' for $*"; cat "${TEMP_DIR}/np-notes.out"; exit 1; }
-  [ "$(grep -c 'Reachable from any source through this policy' "${TEMP_DIR}/np-notes.out")" = 1 ] || {
-    echo "np notes: reachable sentence count != 1 for $*"; exit 1; }
+    echo "np notes ${chart}: missing '${want}' for $*"; cat "${TEMP_DIR}/np-notes.out"; exit 1; }
+  [ "$(grep -c 'Reachable from any source through this policy' "${TEMP_DIR}/np-notes.out")" = "${count}" ] || {
+    echo "np notes ${chart}: reachable sentence count != ${count} for $*"; exit 1; }
 }
+np_notes() {
+  local want="$1"; shift
+  np_notes_chart 1 standalone "${want}" "$@"
+}
+if [ ! -d "${TEMP_DIR}/notes-linked" ]; then
+  cp -r "${SCRIPT_ROOT}/config/charts/llm-d-router-linked" "${TEMP_DIR}/notes-linked" \
+    && cp "${TEMP_DIR}/notes-linked/templates/NOTES.txt" "${TEMP_DIR}/notes-linked/notes.txt" || exit 1
+  echo 'notes: {{ tpl (.Files.Get "notes.txt") . | toJson }}' > "${TEMP_DIR}/notes-linked/templates/notes.yaml"
+fi
 np_notes "metrics only; ext_proc and gRPC health are reachable only from the release-level proxy pods" \
   "${np_per_role[@]}"
+np_notes "ext_proc, gRPC health and metrics" \
+  "${np_per_role[@]}" --set "${np_key}.appPortsFromAnySource=true"
 np_notes "metrics only; ext_proc and gRPC health are reachable only from the proxy pods" \
   --set router.proxy.mode=service --set "${np_key}.appPortsFromAnySource=false"
+np_notes "metrics only; ext_proc and gRPC health are reachable only from the proxy pods" \
+  --set router.proxy.mode=service
 np_notes "ext_proc, gRPC health and metrics" \
   --set router.proxy.enabled=false --set "${np_key}.appPortsFromAnySource=false"
 np_notes "the proxy ports and metrics; ext_proc and gRPC health are reachable only from the proxy pods"
+np_notes "the proxy ports and metrics; ext_proc and gRPC health are reachable only from the proxy pods" \
+  --set "${np_key}.appPortsFromAnySource=false"
+np_notes_chart 1 linked "the linked port and metrics"
+np_notes_chart 1 gateway "ext_proc, gRPC health and metrics"
+np_notes_chart 0 standalone "the NetworkPolicy is disabled by value" --set "${np_key}.enabled=false"
 echo "p2p NetworkPolicy per-role and notes cases passed."

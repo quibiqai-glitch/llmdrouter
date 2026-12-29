@@ -26,7 +26,7 @@ or one time for each role of a coordinator in the perRole topology.
 {{- /* Per-role EPP: the proxy is one release-level Deployment and is forced
        off in this context, so scope ext_proc/health to the release proxy
        identity threaded by coordinator.roleRouter, never to any source. */ -}}
-{{- if not (and (hasKey .Values.router "releaseProxyName") (hasKey .Values.router "releaseProxyMode") (hasKey .Values.router "releaseProxyEnabled") .Values.router.releaseProxyName (eq .Values.router.releaseProxyEnabled true) (eq .Values.router.releaseProxyMode "service")) -}}
+{{- if not (and (hasKey .Values.router "releaseProxyName") (hasKey .Values.router "releaseProxyMode") (hasKey .Values.router "releaseProxyEnabled") (kindIs "string" .Values.router.releaseProxyName) .Values.router.releaseProxyName (eq .Values.router.releaseProxyEnabled true) (eq .Values.router.releaseProxyMode "service")) -}}
 {{- fail "router.coordinator.eppRole is set by the chart for a per-role EPP and requires the release proxy name the chart sets with it; remove router.coordinator.eppRole" -}}
 {{- end -}}
 {{- $scopedFrom = dict "llm-d-router-proxy" .Values.router.releaseProxyName -}}
