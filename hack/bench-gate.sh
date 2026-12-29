@@ -107,6 +107,10 @@ if [ -n "$EXTRA_SELECTION" ]; then
     for core in "${SELECTION[@]}"; do
       [ "${core%%|*}" = "${entry%%|*}" ] && dup=1
     done
+    # The selector emits "<pkg>|Benchmark" meaning every benchmark in the
+    # package; expand the bare prefix or the anchored -test.bench below
+    # (^Benchmark$) matches nothing and the package gates vacuously.
+    [ "${entry#*|}" = "Benchmark" ] && entry="${entry%|*}|Benchmark.*"
     if [ "$extra_count" -le 3 ] && [ "$dup" = 0 ]; then SELECTION+=("$entry"); fi
   done
   echo "extra selection: $extra_count changed-package entries (cap 3)"
@@ -114,6 +118,18 @@ fi
 
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
+# Placeholder so summary/artifact steps never cascade-fail when a later
+# phase dies; the real summary overwrites this before the gate verdict.
+printf '## Interleaved benchmark gate\n\nGate did not complete; see the interleaved-bench job log.\n' >"$OUT_DIR/summary.md"
+# Packages named here may be absent on one side (a package the PR adds
+# has no base tree). Such packages run one-sided: the present side is
+# compiled and measured, the absent side is skipped, and
+# bench_gate_check.py allowlists the one-sided benchmarks as warnings.
+BENCH_GATE_ALLOW_MISSING=${BENCH_GATE_ALLOW_MISSING:-}
+allow_missing() {
+  case ",$BENCH_GATE_ALLOW_MISSING," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+}
+ONE_SIDED=()
 BASE_DIR=$(cd "$BASE_DIR" && pwd)
 PR_DIR=$(cd "$PR_DIR" && pwd)
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -136,6 +152,11 @@ for entry in "${SELECTION[@]}"; do
   for side in base pr; do
     dir=$BASE_DIR
     [ "$side" = pr ] && dir=$PR_DIR
+    if [ ! -d "$dir/$pkg" ] && allow_missing "$pkg"; then
+      echo "one-sided: $pkg absent on $side side (allow-missing); skipping $side compile"
+      ONE_SIDED+=("$pkg absent on $side")
+      continue
+    fi
     echo "compiling $side $pkg"
     (cd "$dir" && go test -c -o "$OUT_DIR/$side-$(slug "$pkg").test" "./$pkg/")
   done
@@ -149,6 +170,8 @@ run_side() {
   local -a benches
   for entry in "${SELECTION[@]}"; do
     pkg=${entry%%|*}
+    # One-sided package (absent on this side): no binary, nothing to run.
+    [ -x "$OUT_DIR/$side-$(slug "$pkg").test" ] || continue
     IFS='|' read -ra benches <<<"${entry#*|}"
     for bench in "${benches[@]}"; do
       {
@@ -177,6 +200,20 @@ for round in $(seq 1 "$ROUNDS"); do
   echo "round $round/$ROUNDS done"
 done
 KEPT_ROUNDS=$((ROUNDS - WARMUP_ROUNDS))
+
+# A selected package that produced no benchmark lines on the PR side
+# measured nothing (bad regex, skipped benchmark): fail, never pass
+# vacuously. Base may legitimately be one-sided; PR may not.
+ZERO_BENCH=()
+for entry in "${SELECTION[@]}"; do
+  pkg=${entry%%|*}
+  n=$(awk -v want="pkg: github.com/llm-d/llm-d-router/$pkg" '
+    $0 == want { in_pkg = 1; next }
+    /^pkg: / { in_pkg = 0 }
+    in_pkg && /^Benchmark/ { count++ }
+    END { print count + 0 }' "$OUT_DIR/pr.txt")
+  [ "$n" -gt 0 ] || ZERO_BENCH+=("$pkg")
+done
 
 CPU_MODEL=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)
 [ -n "$CPU_MODEL" ] || CPU_MODEL=$(uname -m)
@@ -227,6 +264,14 @@ fi
   echo
   echo "Runner: CPU \`$CPU_MODEL\` ($(nproc 2>/dev/null || echo '?') cores, $(uname -m)), \`$GO_VERSION\`, GOMAXPROCS=$EFFECTIVE_GOMAXPROCS"
   echo
+  if [ "${#ZERO_BENCH[@]}" -gt 0 ]; then
+    echo "ERROR: selected packages with zero PR benchmark lines (vacuous gate): ${ZERO_BENCH[*]}"
+    echo
+  fi
+  if [ "${#ONE_SIDED[@]}" -gt 0 ]; then
+    echo "One-sided packages (allow-missing, present side only, no base delta): ${ONE_SIDED[*]}"
+    echo
+  fi
   if command -v benchstat >/dev/null 2>&1; then
     echo '```text'
     benchstat "$OUT_DIR/base.txt" "$OUT_DIR/pr.txt" || true
@@ -243,14 +288,17 @@ python3 "$SCRIPT_DIR/bench_gate_check.py" --min-samples "$MIN_SAMPLES" \
   | tee -a "$OUT_DIR/summary.md"
 gate_status=${PIPESTATUS[0]}
 set -e
+[ "${#ZERO_BENCH[@]}" -eq 0 ] || gate_status=1
 phase gate
 
 if [ "$ESCAPE" = 1 ]; then
-  pkgs=()
-  for entry in "${SELECTION[@]}"; do pkgs+=("./${entry%%|*}/"); done
   for side in base pr; do
     dir=$BASE_DIR
     [ "$side" = pr ] && dir=$PR_DIR
+    pkgs=()
+    for entry in "${SELECTION[@]}"; do
+      [ -d "$dir/${entry%%|*}" ] && pkgs+=("./${entry%%|*}/")
+    done
     # Strip line:col so unrelated line shifts do not churn the diff;
     # keep occurrence counts so a new escape site still shows.
     (cd "$dir" && go build -gcflags='-m' "${pkgs[@]}" 2>&1 \
@@ -360,6 +408,7 @@ cpu_mem_profile_pass() {
     regex=${entry#*|}
     for side in base pr; do
       bin="$OUT_DIR/$side-$(slug "$pkg").test"
+      [ -x "$bin" ] || continue
       prof_base="$prof_dir/$side-$(slug "$pkg")"
       "${PIN[@]}" "$bin" -test.run='^$' -test.bench="$regex" -test.benchmem \
         -test.benchtime="$PROFILE_BENCHTIME" -test.cpu=1 \

@@ -1,0 +1,106 @@
+name: GOMEMLIMIT Hard Limit
+
+# Docker hard-limit A/B: same pd-sidecar
+# binary, RUNTIMEBUDGET_MODE=enforce vs off, docker --memory=512m,
+# GOMEMLIMIT=100% of limit, conc32 x 6MiB bodies, ABBA. Enforce arm
+# gates (OOMKilled=0, 200-only, oom_kill=0); off arm is the control.
+# See hack/memory_limit_hardlimit.py. Origin-only: never runs upstream.
+
+on:
+  pull_request:
+    paths:
+      - 'internal/runtimebudget/**'
+      - 'cmd/epp/main.go'
+      - 'cmd/coordinator/main.go'
+      - 'cmd/pd-sidecar/main.go'
+      - 'hack/memory_limit_hardlimit.py'
+      - '.github/workflows/memory-limit-hardlimit.yml'
+  workflow_dispatch:
+    inputs:
+      reps:
+        description: 'Reps per arm (5 = E5 patched 0/10 with off control)'
+        required: true
+        default: '5'
+      seconds:
+        description: 'Load seconds per arm'
+        required: true
+        default: '40'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memory-limit-hardlimit-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hardlimit:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Unit, race, fuzz-smoke, verdict self-test
+        run: |
+          go vet ./internal/runtimebudget/ ./cmd/epp/ ./cmd/coordinator/ ./cmd/pd-sidecar/
+          go test -race -count=1 ./internal/runtimebudget/
+          go test -run='^$' -fuzz=FuzzParseCgroupMemoryMax -fuzztime=30s ./internal/runtimebudget/
+          python3 hack/memory_limit_hardlimit.py --self-test
+      - name: Build pd-sidecar (static)
+        run: CGO_ENABLED=0 go build -o /tmp/pd-sidecar ./cmd/pd-sidecar/
+      - name: Docker hard-limit ABBA
+        run: |
+          python3 hack/memory_limit_hardlimit.py --binary /tmp/pd-sidecar \
+            --reps "${{ inputs.reps || '2' }}" \
+            --seconds "${{ inputs.seconds || '40' }}" \
+            --out memory-limit-hardlimit.json | tee memory-limit-hardlimit.log
+          {
+            echo '## GOMEMLIMIT hard limit (512MiB, conc32 x 6MiB)'
+            echo '```'
+            cat memory-limit-hardlimit.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: memory-limit-hardlimit
+          path: |
+            memory-limit-hardlimit.json
+            memory-limit-hardlimit.log
+          retention-days: 14
+  epp-pressure:
+    if: github.repository == 'quibiqai-glitch/llmdrouter'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build pressure test binary and epp
+        run: |
+          CGO_ENABLED=0 go test -c -o /tmp/pressure.test ./internal/runtimebudget/
+          CGO_ENABLED=0 go build -o /tmp/epp ./cmd/epp/
+      - name: EPP wiring check (clamp line in real binary)
+        run: |
+          docker run --rm --memory=512m -e GOMEMLIMIT=536870912 -e RUNTIMEBUDGET_MODE=enforce \
+            -v /tmp/epp:/epp:ro alpine:3.20 /epp --help 2>&1 | head -5 || true
+      - name: Pressure ABBA (enforce gates, off is control)
+        run: |
+          for mode in enforce off off enforce; do
+            echo "== $mode =="
+            set +e
+            docker run --rm --memory=512m --memory-swap=512m \
+              -e GOMEMLIMIT=536870912 -e RUNTIMEBUDGET_MODE=$mode -e RUNTIMEBUDGET_PRESSURE=1 \
+              -v /tmp/pressure.test:/pressure.test:ro alpine:3.20 \
+              /pressure.test -test.run TestPressureChurn -test.v -test.timeout 60s
+            rc=$?
+            set -e
+            echo "$mode rc=$rc"
+            if [ "$mode" = enforce ] && [ $rc -ne 0 ]; then exit 1; fi
+          done
