@@ -56,7 +56,11 @@ class TestSeededMutations(unittest.TestCase):
 
     def test_renamed_benchmark_red(self):
         rc, out = run_checker(bench(), bench(name="BenchmarkBar"))
-        self.assertEqual(rc, 1, out)
+        # Renamed bench is one-sided on both sides with zero common
+        # rows: a broken measurement (rc2), not a gate verdict (rc1).
+        self.assertEqual(rc, 2, out)
+        self.assertIn("one-sided", out)
+        self.assertIn("zero rows", out)
 
     def test_bop_growth_warns_not_red(self):
         rc, out = run_checker(bench(b=64), bench(b=4096))
