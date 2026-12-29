@@ -114,10 +114,11 @@ func ParseTokenIDList(data []byte) ([]uint32, error) {
 const maxFastTokenID = min(math.MaxInt, math.MaxUint32)
 
 // parseRawTokenID reads the element at data[i] as a token ID, returning the
-// offset just past it. Plain decimal integers are scanned digit by digit;
-// every other element is read by parseRawNumber and nonNegativeIntFloat, which
-// keeps values and error text identical to ParseTokenIDs without decoding
-// the element into a boxed value.
+// offset just past it. Plain decimal integers are scanned digit by digit and
+// float forms with a provably exact integral value by
+// parseExactFloatTokenID; every other element is read by parseRawNumber and
+// nonNegativeIntFloat, which keeps values and error text identical to
+// ParseTokenIDs without decoding the element into a boxed value.
 func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 	if i < len(data) && data[i] >= '0' && data[i] <= '9' {
 		value := uint64(0)
@@ -129,12 +130,20 @@ func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 			}
 			j++
 		}
-		// A delimiter must end the digits; float forms and overflow fall
-		// through to the decoded read and its float64 semantics. The fast
-		// bound is MaxInt on 32-bit platforms, where the decoded read
-		// rejects values above it even though they fit uint32.
+		// A delimiter must end the digits. The fast bound is MaxInt on
+		// 32-bit platforms, where the decoded read rejects values above
+		// it even though they fit uint32.
 		if value <= maxFastTokenID && j < len(data) && isJSONNumberDelimiter(data[j]) && (data[i] != '0' || j-i <= 1) {
 			return uint32(value), j, nil //#nosec G115 -- guarded by [0, MaxUint32] above
+		}
+		// Any other digit-start element gets one exact-integer attempt:
+		// float forms (12345.0) and scaled-down overflow integer parts
+		// (42949672950e-1) the digit scan stopped inside. The helper
+		// rescans from i and exits early on overflow, so a plain
+		// overflow integer pays only a bounded rescan before the
+		// decoded read below.
+		if id, end, ok := parseExactFloatTokenID(data, i); ok {
+			return id, end, nil
 		}
 	}
 	end, _, ok := scanJSONValue(data, i, 1, nil)
@@ -166,6 +175,117 @@ func parseRawTokenID(data []byte, i, index int) (uint32, int, error) {
 		return 0, 0, fmt.Errorf("token id at index %d is above the uint32 range: %d", index, n)
 	}
 	return uint32(n), end, nil //#nosec G115 -- guarded by [0, MaxUint32] above
+}
+
+// parseExactFloatTokenID reads a digit-start number element at data[i] only
+// when its exact mathematical value is an integer in [0, maxFastTokenID],
+// returning the offset just past it. That set is exact in float64
+// (maxFastTokenID <= MaxUint32 << 2^53), so an accepted value is the value
+// the decoded read holds. Everything else reports ok=false and the caller
+// runs the unchanged decoded read, which reproduces the oracle value and
+// error text: rejection here is always safe, so every guard below may exit
+// early without validating the rest of the element. Negative forms never
+// reach here (the caller triggers on a leading digit only).
+func parseExactFloatTokenID(data []byte, i int) (uint32, int, bool) {
+	if i >= len(data) || data[i] < '0' || data[i] > '9' {
+		return 0, 0, false
+	}
+	// Leading-zero guard inside the helper: 01 and 01.0 are not JSON
+	// numbers and must fall through to the invalid-JSON rejection.
+	if i+1 < len(data) && data[i] == '0' && data[i+1] >= '0' && data[i+1] <= '9' {
+		return 0, 0, false
+	}
+	// Mantissa digits (integer and fraction parts together), capped at
+	// 10^18 by a pre-multiply check so a long digit run cannot wrap
+	// uint64 below the cap before it is tested.
+	const maxMantissa = 1_000_000_000_000_000_000
+	var mantissa uint64
+	j := i
+	for j < len(data) && data[j] >= '0' && data[j] <= '9' {
+		digit := uint64(data[j] - '0')
+		if mantissa > (maxMantissa-digit)/10 {
+			return 0, 0, false
+		}
+		mantissa = mantissa*10 + digit
+		j++
+	}
+	fracDigits := 0
+	if j < len(data) && data[j] == '.' {
+		j++
+		start := j
+		for j < len(data) && data[j] >= '0' && data[j] <= '9' {
+			digit := uint64(data[j] - '0')
+			if mantissa > (maxMantissa-digit)/10 {
+				return 0, 0, false
+			}
+			mantissa = mantissa*10 + digit
+			j++
+		}
+		fracDigits = j - start
+		if fracDigits == 0 {
+			return 0, 0, false
+		}
+	}
+	exp := 0
+	if j < len(data) && (data[j] == 'e' || data[j] == 'E') {
+		j++
+		neg := false
+		if j < len(data) && (data[j] == '+' || data[j] == '-') {
+			neg = data[j] == '-'
+			j++
+		}
+		start := j
+		for j < len(data) && data[j] >= '0' && data[j] <= '9' {
+			exp = exp*10 + int(data[j]-'0')
+			// Early exit, not saturation: a huge exponent digit run
+			// must not wrap the accumulator back into range.
+			if exp > 30 {
+				return 0, 0, false
+			}
+			j++
+		}
+		if j == start {
+			return 0, 0, false
+		}
+		if neg {
+			exp = -exp
+		}
+	}
+	if j >= len(data) || !isJSONNumberDelimiter(data[j]) {
+		return 0, 0, false
+	}
+	// Zero accepts before any power of ten is formed, however many
+	// fraction digits it carries; a nonzero mantissa with shift >= 10
+	// exceeds maxFastTokenID, and with -shift >= 19 the divisor exceeds
+	// the mantissa cap, so neither can be an exact in-range integer.
+	// The power loop below therefore only ever sees |shift| <= 18.
+	if mantissa == 0 {
+		return 0, j, true
+	}
+	shift := exp - fracDigits
+	if shift >= 10 || shift <= -19 {
+		return 0, 0, false
+	}
+	pow := uint64(1)
+	for range max(shift, -shift) {
+		pow *= 10
+	}
+	var result uint64
+	if shift >= 0 {
+		if mantissa > maxFastTokenID/pow {
+			return 0, 0, false
+		}
+		result = mantissa * pow
+	} else {
+		if mantissa%pow != 0 {
+			return 0, 0, false
+		}
+		result = mantissa / pow
+	}
+	if result > maxFastTokenID {
+		return 0, 0, false
+	}
+	return uint32(result), j, true //#nosec G115 -- guarded by [0, MaxUint32] above
 }
 
 // isJSONNumberDelimiter reports whether c can follow a JSON number inside an
@@ -285,9 +405,10 @@ func nonNegativeIntFloat(f float64) (int, error) {
 // oracle. Underflow is part of that parity: ParseFloat returns 0 (or a
 // subnormal) with no error below the float64 range, exactly as the decoded
 // read holds it, so 1e-999 reads as token 0 and 5e-324 as a non-integral
-// subnormal; only overflow is a range error. Plain decimal integers never
-// reach here from ParseTokenIDList (digit-scan fast path); float forms are
-// rare enough that no exact-integer accelerator is worth its surface.
+// subnormal; only overflow is a range error. Plain decimal integers and
+// float forms with a provably exact integral value never reach here from
+// ParseTokenIDList (digit scan and parseExactFloatTokenID); everything else
+// keeps this float64 read so rounding and error text stay oracle-identical.
 func parseRawNumber(data []byte) (float64, error) {
 	b := bytes.TrimSpace(data)
 	if len(b) == 0 {

@@ -140,6 +140,19 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 		`[1e-999]`, `[-1e-999]`,
 		// Numbers the decoded oracle cannot unmarshal at all: overflow.
 		`[1e999]`, `[1e309]`, `[1.8e308]`, `[-1e999]`,
+		// Exact-integer accelerator rows, in the oracle corpus rather
+		// than a hard-coded accept list so values above MaxInt on
+		// 32-bit platforms keep oracle parity: scaled accepts and
+		// fallthrough rejects, the 10^18 mantissa boundary, the
+		// scaled-down overflow integer part, and the shift caps
+		// (1e20 must not wrap a power of ten; a 20-digit fraction of
+		// zeros is mantissa zero; a 20-digit fraction past the
+		// mantissa cap falls through).
+		`[1e0]`, `[10e-1]`, `[100e-2]`, `[0.000e10]`, `[1e+2]`, `[1E2]`,
+		`[4294967295e0]`, `[4.294967295e9]`, `[42949672950e-1]`,
+		`[1000000000000000000e-9]`, `[1e-1]`, `[12345.0001]`,
+		`[4294967296e0]`, `[1e10]`, `[1e20]`,
+		`[0.00000000000000000000]`, `[1.00000000000000000000]`,
 	}
 	for i, input := range corpus {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
@@ -175,7 +188,7 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 		})
 	}
 	// Inputs the decoded oracle cannot even unmarshal must still reject.
-	for _, input := range []string{`[01]`, `[+1]`, `[1,]`, `"x"`, `123`, `null`, ``} {
+	for _, input := range []string{`[01]`, `[01.0]`, `[1.e3]`, `[1.0e3x]`, `[+1]`, `[1,]`, `"x"`, `123`, `null`, ``} {
 		if _, err := ParseTokenIDList([]byte(input)); err == nil {
 			t.Fatalf("ParseTokenIDList(%q) accepted, want error", input)
 		}
@@ -224,6 +237,42 @@ func TestParseTokenIDListParityWithDecoded(t *testing.T) {
 // TestParseTokenIDListCommaStringDoesNotAmplify pins the allocation bound:
 // commas inside a rejected string element are not elements, so they must
 // not size the result slice.
+// TestParseExactFloatTokenID pins the accelerator directly: through
+// ParseTokenIDList the caller loop rejects trailing junk either way, so
+// only a direct call kills a mutant that drops the delimiter check, the
+// leading-zero guard, or the final maxFastTokenID bound on the
+// shift-down branch. Rejection is fallthrough, never an error.
+func TestParseExactFloatTokenID(t *testing.T) {
+	for input, want := range map[string]uint32{
+		"12345.0,":                12345,
+		"1.2345e4]":               12345,
+		"0.00000000000000000000]": 0,
+		"1000000000000000000e-9]": 1000000000,
+		"10e-1 ":                  1,
+	} {
+		id, end, ok := parseExactFloatTokenID([]byte(input), 0)
+		if !ok || id != want || end != len(input)-1 {
+			t.Fatalf("parseExactFloatTokenID(%q) = %d, %d, %v; want %d, %d, true", input, id, end, ok, want, len(input)-1)
+		}
+	}
+	for _, input := range []string{
+		"12345.0x",                // delimiter dropped
+		"12345.0",                 // no delimiter before end of data
+		"01.0]",                   // leading zero
+		"1.]",                     // empty fraction digits
+		"1.e3]",                   // empty fraction digits before exponent
+		"1e]",                     // empty exponent digits
+		"4294967296.0]",           // shift-down result above maxFastTokenID
+		"1e20]",                   // shift cap, no power-of-ten wrap
+		"1e99999999999999999999]", // exponent early exit, no wrap
+		"12345e-1]",               // non-integral
+	} {
+		if id, end, ok := parseExactFloatTokenID([]byte(input), 0); ok {
+			t.Fatalf("parseExactFloatTokenID(%q) = %d, %d, true; want fallthrough", input, id, end)
+		}
+	}
+}
+
 func TestParseTokenIDListCommaStringDoesNotAmplify(t *testing.T) {
 	data := []byte(`[0,"` + strings.Repeat(",", 4<<20) + `"]`)
 	runtime.GC()
@@ -625,8 +674,8 @@ func BenchmarkParseTokenIDList(b *testing.B) {
 			}
 		})
 	}
-	// Shape rows at 32K: mixed plain/float forms (the float path has no
-	// exact-integer accelerator), single-digit elements (size hint
+	// Shape rows at 32K: mixed plain/float forms (float elements take
+	// the exact-integer accelerator), single-digit elements (size hint
 	// under-reserves, append doubling), the combined count+parse path
 	// callers actually run for the limit pre-check, and classification
 	// early exit on a first-element string.
