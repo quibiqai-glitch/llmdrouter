@@ -144,6 +144,14 @@ func (s *invocationScope) checkPut(key fwkplugin.DataKey, generation uint64) (al
 	if spec == nil {
 		return false, true
 	}
+	if keys := spec.allowedPutKeys; keys != nil {
+		for _, allowed := range keys {
+			if allowed == key {
+				return true, true
+			}
+		}
+		return false, true
+	}
 	_, ok := spec.allowedPut[key]
 	return ok, true
 }
@@ -154,6 +162,14 @@ func (s *invocationScope) checkGet(key fwkplugin.DataKey, generation uint64) (al
 		return false, false
 	}
 	if spec == nil {
+		return false, true
+	}
+	if keys := spec.allowedGetKeys; keys != nil {
+		for _, allowed := range keys {
+			if allowed == key {
+				return true, true
+			}
+		}
 		return false, true
 	}
 	_, ok := spec.allowedGet[key]
@@ -302,6 +318,29 @@ func (e *ScopedEndpoint) Clone() fwkdl.AttributeMap {
 type scopeSpec struct {
 	allowedPut map[fwkplugin.DataKey]struct{}
 	allowedGet map[fwkplugin.DataKey]struct{}
+	// allowedPutKeys and allowedGetKeys hold the same sets as slices when
+	// they are small, which declarations almost always are: scanning a
+	// few DataKeys is cheaper than hashing the two-string key for a map
+	// lookup on every candidate endpoint. Nil when the set is large
+	// enough that the map wins; an empty non-nil slice is a plugin that
+	// declares nothing.
+	allowedPutKeys []fwkplugin.DataKey
+	allowedGetKeys []fwkplugin.DataKey
+}
+
+// smallScopeKeys is the largest declared set checked by linear scan
+// instead of map lookup.
+const smallScopeKeys = 8
+
+func scopeKeys(set map[fwkplugin.DataKey]struct{}) []fwkplugin.DataKey {
+	if len(set) > smallScopeKeys {
+		return nil
+	}
+	keys := make([]fwkplugin.DataKey, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	return keys
 }
 
 // scopeSpecs maps a plugin's TypedName to the spec derived from its
@@ -364,6 +403,8 @@ func buildScopeSpec(plugin fwkplugin.Plugin) *scopeSpec {
 			spec.allowedGet[key] = struct{}{}
 		}
 	}
+	spec.allowedPutKeys = scopeKeys(spec.allowedPut)
+	spec.allowedGetKeys = scopeKeys(spec.allowedGet)
 	return spec
 }
 
