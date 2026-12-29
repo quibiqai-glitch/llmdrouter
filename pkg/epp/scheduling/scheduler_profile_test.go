@@ -30,6 +30,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -1430,29 +1431,82 @@ func TestRunScorerPluginsIndexedScorerFence(t *testing.T) {
 	}
 }
 
-// Enabling the decision-history collector, tracing, or debug logging switches
-// an indexed scorer from ScoreInto to the map-returning Score. The weighted
-// scores must not change: a present NaN attribute with all other values equal
-// scores the full weight on both paths, and a missing attribute scores 0.
-func TestRunScorerPluginsEndpointAttributeFenceParity(t *testing.T) {
+// Fence modes: indexed is the fast path; collector, tracing, and debug each
+// force the map-returning Score. Weighted scores must not change across them.
+type fenceMode struct {
+	name      string
+	ctx       context.Context
+	logger    logr.Logger
+	recording bool
+}
+
+func fenceModes(ctx context.Context) []fenceMode {
+	return []fenceMode{
+		{"indexed", ctx, log.FromContext(ctx), false},
+		{"collector", decisionhistory.ContextWithCollector(ctx, decisionhistory.NewRecorder(1, 5).Begin("req", "model")), log.FromContext(ctx), false},
+		{"tracing", ctx, log.FromContext(ctx), true},
+		{"debug", ctx, logr.New(&messageCaptureSink{}), false},
+	}
+}
+
+func assertFenceScores(t *testing.T, profile *SchedulerProfile, endpoints []fwksched.Endpoint, want []float64, modes ...string) {
+	t.Helper()
+	for _, mode := range fenceModes(context.Background()) {
+		if len(modes) > 0 {
+			found := false
+			for _, name := range modes {
+				found = found || name == mode.name
+			}
+			if !found {
+				continue
+			}
+		}
+		tracer := tracenoop.NewTracerProvider().Tracer(mode.name)
+		if mode.recording {
+			tracer = sdktrace.NewTracerProvider().Tracer(mode.name)
+		}
+		_, storage := profile.runScorerPlugins(mode.ctx, mode.logger, tracer, &datalayer.ScopeBuffer{},
+			&fwksched.InferenceRequest{}, endpoints)
+		require.Len(t, storage, len(want), mode.name)
+		for i, score := range want {
+			assert.Equal(t, score, storage[i].Score, "%s index %d", mode.name, i)
+		}
+	}
+}
+
+func newQueueDepthProfile(t *testing.T) *SchedulerProfile {
+	t.Helper()
 	plugin, err := endpointattribute.EndpointAttributeScorerFactory(
 		"queue-depth",
 		json.NewDecoder(strings.NewReader(
 			`{"attributeKey": "custom.queue_depth", "algorithm": {"type": "linear_higher_is_better"}}`)),
 		nil,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	scorer, ok := plugin.(fwksched.Scorer)
-	if !ok {
-		t.Fatalf("endpoint-attribute plugin is %T, want fwksched.Scorer", plugin)
-	}
+	require.True(t, ok, "endpoint-attribute plugin is %T, want fwksched.Scorer", plugin)
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
-	profile := NewSchedulerProfile().WithScorers(NewWeightedScorer(scorer, 2))
+	return NewSchedulerProfile().WithScorers(NewWeightedScorer(scorer, 2))
+}
 
+func endpointWithQueueValue(name string, value *float64) fwksched.Endpoint {
+	attrs := fwkdl.NewAttributes()
+	if value != nil {
+		attrs.Put(attrmetrics.ScalarMetricDataKey("custom.queue_depth"), attrmetrics.ScalarMetricValue(*value))
+	}
+	return fwksched.NewEndpoint(
+		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}},
+		&fwkdl.Metrics{}, attrs)
+}
+
+func ptrFloat64(v float64) *float64 { return &v }
+
+// A present NaN attribute with all other values equal scores the full weight
+// on both paths; a missing attribute scores 0.
+func TestRunScorerPluginsEndpointAttributeFenceParity(t *testing.T) {
+	profile := newQueueDepthProfile(t)
 	nan, inf := math.NaN(), math.Inf(1)
-	tests := []struct {
+	for _, test := range []struct {
 		name   string
 		values []*float64 // nil means the attribute is missing
 		want   []float64  // weighted scores, weight 2
@@ -1463,115 +1517,33 @@ func TestRunScorerPluginsEndpointAttributeFenceParity(t *testing.T) {
 		{"nan_only", []*float64{&nan}, []float64{0}},
 		{"nan_with_distinct_values", []*float64{&nan, ptrFloat64(0), ptrFloat64(10)}, []float64{0, 0, 2}},
 		{"all_missing", []*float64{nil, nil}, []float64{0, 0}},
-	}
-	ctx := context.Background()
-	modes := []struct {
-		name      string
-		ctx       context.Context
-		logger    logr.Logger
-		recording bool
-	}{
-		{"indexed", ctx, log.FromContext(ctx), false},
-		{"collector", decisionhistory.ContextWithCollector(ctx, decisionhistory.NewRecorder(1, 5).Begin("req", "model")), log.FromContext(ctx), false},
-		{"tracing", ctx, log.FromContext(ctx), true},
-		{"debug", ctx, logr.New(&messageCaptureSink{}), false},
-	}
-	for _, test := range tests {
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			endpoints := make([]fwksched.Endpoint, len(test.values))
 			for i, value := range test.values {
-				attrs := fwkdl.NewAttributes()
-				if value != nil {
-					attrs.Put(attrmetrics.ScalarMetricDataKey("custom.queue_depth"), attrmetrics.ScalarMetricValue(*value))
-				}
-				endpoints[i] = fwksched.NewEndpoint(
-					&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod" + string(rune('0'+i))}},
-					&fwkdl.Metrics{}, attrs)
+				endpoints[i] = endpointWithQueueValue("pod"+string(rune('0'+i)), value)
 			}
-			for _, mode := range modes {
-				tracer := tracenoop.NewTracerProvider().Tracer(mode.name)
-				if mode.recording {
-					tracer = sdktrace.NewTracerProvider().Tracer(mode.name)
-				}
-				_, storage := profile.runScorerPlugins(mode.ctx, mode.logger, tracer, &datalayer.ScopeBuffer{},
-					&fwksched.InferenceRequest{}, endpoints)
-				if len(storage) != len(test.want) {
-					t.Fatalf("%s: got %d scored endpoints, want %d", mode.name, len(storage), len(test.want))
-				}
-				for i, want := range test.want {
-					assert.Equal(t, want, storage[i].Score, "%s index %d", mode.name, i)
-				}
-			}
+			assertFenceScores(t, profile, endpoints, test.want)
 		})
 	}
 }
 
-func ptrFloat64(v float64) *float64 { return &v }
-
 // Duplicate candidate positions are scored and accumulated per position on
-// both paths: the map path keys scores by the distinct scoped wrapper of
-// each position, and the indexed path writes by position. The same
-// endpoint object listed twice therefore receives its weighted score at
-// both positions, with or without the collector forcing the map path.
+// both paths, so the same endpoint object listed twice receives its weighted
+// score at both positions.
 func TestRunScorerPluginsDuplicateEndpointPositions(t *testing.T) {
-	plugin, err := endpointattribute.EndpointAttributeScorerFactory(
-		"queue-depth",
-		json.NewDecoder(strings.NewReader(
-			`{"attributeKey": "custom.queue_depth", "algorithm": {"type": "linear_higher_is_better"}}`)),
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scorer, ok := plugin.(fwksched.Scorer)
-	if !ok {
-		t.Fatalf("endpoint-attribute plugin is %T, want fwksched.Scorer", plugin)
-	}
-	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
-	profile := NewSchedulerProfile().WithScorers(NewWeightedScorer(scorer, 2))
-
-	mk := func(name string, value float64) fwksched.Endpoint {
-		attrs := fwkdl.NewAttributes()
-		attrs.Put(attrmetrics.ScalarMetricDataKey("custom.queue_depth"), attrmetrics.ScalarMetricValue(value))
-		return fwksched.NewEndpoint(
-			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}},
-			&fwkdl.Metrics{}, attrs)
-	}
-	high := mk("pod1", 10)
-	endpoints := []fwksched.Endpoint{high, mk("pod2", 0), high}
-
-	ctx := context.Background()
-	modes := []struct {
-		name string
-		ctx  context.Context
-	}{
-		{"indexed", ctx},
-		{"collector", decisionhistory.ContextWithCollector(ctx, decisionhistory.NewRecorder(1, 5).Begin("req", "model"))},
-	}
-	for _, mode := range modes {
-		_, storage := profile.runScorerPlugins(mode.ctx, log.FromContext(ctx),
-			tracenoop.NewTracerProvider().Tracer(mode.name), &datalayer.ScopeBuffer{},
-			&fwksched.InferenceRequest{}, endpoints)
-		if len(storage) != 3 {
-			t.Fatalf("%s: got %d scored endpoints, want 3", mode.name, len(storage))
-		}
-		for i, want := range []float64{2, 0, 2} {
-			assert.Equal(t, want, storage[i].Score, "%s index %d", mode.name, i)
-		}
-	}
+	profile := newQueueDepthProfile(t)
+	high := endpointWithQueueValue("pod1", ptrFloat64(10))
+	endpoints := []fwksched.Endpoint{high, endpointWithQueueValue("pod2", ptrFloat64(0)), high}
+	assertFenceScores(t, profile, endpoints, []float64{2, 0, 2}, "indexed", "collector")
 }
 
-// Enabling the decision-history collector, tracing, or debug logging switches
-// the prefix-cache scorer from ScoreInto to the map-returning Score. The
-// weighted scores must not change: matched, zero-total-blocks, and
-// missing-info endpoints score identically on both paths, and a duplicate
-// candidate position is scored at both positions.
+// Matched, zero-total-blocks, and missing-info prefix endpoints score
+// identically on both paths, duplicate position included.
 func TestRunScorerPluginsPrefixFenceParity(t *testing.T) {
 	ctx := context.Background()
 	scorer, err := schedprefix.New(ctx, schedprefix.PrefixCacheScorerPluginType, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
 	profile := NewSchedulerProfile().WithScorers(NewWeightedScorer(scorer, 2))
 
@@ -1591,31 +1563,6 @@ func TestRunScorerPluginsPrefixFenceParity(t *testing.T) {
 		mk("pod3", nil),
 		matched,
 	}
-	want := []float64{1, 0, 0, 1} // weight 2, match ratio 5/10 at both duplicate positions
-
-	modes := []struct {
-		name      string
-		ctx       context.Context
-		logger    logr.Logger
-		recording bool
-	}{
-		{"indexed", ctx, log.FromContext(ctx), false},
-		{"collector", decisionhistory.ContextWithCollector(ctx, decisionhistory.NewRecorder(1, 5).Begin("req", "model")), log.FromContext(ctx), false},
-		{"tracing", ctx, log.FromContext(ctx), true},
-		{"debug", ctx, logr.New(&messageCaptureSink{}), false},
-	}
-	for _, mode := range modes {
-		tracer := tracenoop.NewTracerProvider().Tracer(mode.name)
-		if mode.recording {
-			tracer = sdktrace.NewTracerProvider().Tracer(mode.name)
-		}
-		_, storage := profile.runScorerPlugins(mode.ctx, mode.logger, tracer, &datalayer.ScopeBuffer{},
-			&fwksched.InferenceRequest{}, endpoints)
-		if len(storage) != len(want) {
-			t.Fatalf("%s: got %d scored endpoints, want %d", mode.name, len(storage), len(want))
-		}
-		for i, score := range want {
-			assert.Equal(t, score, storage[i].Score, "%s index %d", mode.name, i)
-		}
-	}
+	// Weight 2, match ratio 5/10 at both duplicate positions.
+	assertFenceScores(t, profile, endpoints, []float64{1, 0, 0, 1})
 }

@@ -315,12 +315,9 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 	var indexByEndpoint map[fwksched.Endpoint]int
 
 	collector := decisionhistory.CollectorFromContext(ctx)
-	// Scorers implementing fwksched.IndexedScorer can write into a shared
-	// scratch slice instead of allocating a score map per scorer. That path
-	// is only used when nothing downstream needs the map: the decision-history
-	// collector rekeys scores by endpoint ID, tracing aggregates over the map,
-	// and debug logging prints per-endpoint map entries. A nil scratch
-	// disables the indexed path for every scorer in this run.
+	// IndexedScorers write into shared scratch instead of allocating a map,
+	// but only when nothing downstream needs the map (collector rekeying,
+	// tracing aggregates, debug entries). Nil scratch disables the path.
 	var scratch []float64
 	if collector == nil && !tracingActive && !debugEnabled {
 		for _, scorer := range p.scorers {
@@ -385,11 +382,9 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 }
 
 // runScorer invokes a single weighted scorer and records its latency metric.
-// When scratch is non-nil and the wrapped plugin implements
-// fwksched.IndexedScorer, scores are written into scratch by input position
-// and the second return value is true. Otherwise the returned map is the
-// scorer's own, keyed by scoped endpoints; the caller unwraps each key with
-// datalayer.UnscopeEndpoint.
+// With non-nil scratch and an IndexedScorer plugin, scores go into scratch
+// by position and the second return is true; otherwise the returned map is
+// keyed by scoped endpoints (caller unwraps with datalayer.UnscopeEndpoint).
 // When tracing is active it wraps the call in a scorer.<type> span
 // annotated with the scorer's identity, weight, candidate count, and aggregate
 // score signals; aggregates are derived from the returned score map only, with

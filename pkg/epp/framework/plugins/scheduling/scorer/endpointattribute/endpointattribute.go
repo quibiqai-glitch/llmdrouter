@@ -224,10 +224,8 @@ func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoi
 	return scores
 }
 
-// normalizeFixed clamps value into the configured [min, max] range as a
-// score in [0, 1], inverted when lower is better. A NaN value stays NaN:
-// math.Max/Min propagate it, as they did before Score and ScoreInto shared
-// this core.
+// normalizeFixed clamps value into [0, 1] over the configured range,
+// inverted when lower is better. NaN stays NaN (math.Max/Min propagate it).
 func (s *EndpointAttributeScorer) normalizeFixed(value float64) float64 {
 	normalized := (value - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
 	normalized = math.Max(0.0, math.Min(1.0, normalized))
@@ -238,9 +236,8 @@ func (s *EndpointAttributeScorer) normalizeFixed(value float64) float64 {
 }
 
 // normalizeAdaptive scales value against the observed [min, max] range,
-// inverted when lower is better. Equal observed values score a neutral
-// 1.0, including a present NaN alongside all-equal values; a NaN against a
-// non-degenerate range stays NaN.
+// inverted when lower is better. Equal values (incl. present NaN among them)
+// score 1.0; NaN against a non-degenerate range stays NaN.
 func (s *EndpointAttributeScorer) normalizeAdaptive(value, minValue, maxValue float64) float64 {
 	if maxValue == minValue {
 		return 1.0
@@ -267,11 +264,9 @@ func (s *EndpointAttributeScorer) ScoreInto(_ context.Context, _ *fwksched.Infer
 		}
 		return
 	}
-	// Snapshot presence alongside the values in out: NaN is a possible
-	// attribute value, so it cannot double as the missing-value sentinel,
-	// and re-reading NaN positions in a second pass could observe an
-	// attribute that flipped between passes. The bitset is fixed-size up
-	// to 512 endpoints and heap-allocated only beyond that.
+	// Snapshot presence in a bitset (fixed-size to 512 endpoints, heap only
+	// beyond): NaN is a real value, not a missing sentinel, and a second
+	// read could observe a flipped attribute.
 	var presentStack [8]uint64
 	present := presentStack[:]
 	if len(endpoints) > len(presentStack)*64 {

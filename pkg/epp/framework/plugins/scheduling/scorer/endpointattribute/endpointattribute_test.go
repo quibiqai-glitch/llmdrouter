@@ -391,16 +391,23 @@ func TestEndpointAttributeScorerScoreInto(t *testing.T) {
 	}
 }
 
-// TestEndpointAttributeScorerScoreIntoParityWithScore checks every tuple of
-// up to four values drawn from {missing, NaN, +Inf, -Inf, 0, 3, 10} under
-// adaptive and fixed normalization in both directions: ScoreInto must write
-// exactly the raw score Score returns for that position, NaN included, so
-// enabling the map path (collector, tracing, or debug logging) cannot change
-// the weighted scores. Repeated endpoint objects are checked separately
-// because Score collapses them into one map entry.
-func TestEndpointAttributeScorerScoreIntoParityWithScore(t *testing.T) {
-	alphabet := []*float64{nil, floatPtr(math.NaN()), floatPtr(math.Inf(1)), floatPtr(math.Inf(-1)), floatPtr(0), floatPtr(3), floatPtr(10)}
-	configs := []struct {
+// Parity helpers shared by the tuple and large-n checks: ScoreInto must
+// write exactly the raw score Score returns for each position, NaN included,
+// so enabling the map path (collector, tracing, debug) cannot change results.
+func parityAlphabet() []*float64 {
+	return []*float64{nil, floatPtr(math.NaN()), floatPtr(math.Inf(1)), floatPtr(math.Inf(-1)), floatPtr(0), floatPtr(3), floatPtr(10)}
+}
+
+func endpointFromValue(value *float64) fwksched.Endpoint {
+	if value == nil {
+		return newEndpointWithoutValue()
+	}
+	return newEndpointWithValue(*value)
+}
+
+func forEachParityScorer(t *testing.T, fn func(name string, fixed bool, scorer *EndpointAttributeScorer)) {
+	t.Helper()
+	for _, config := range []struct {
 		name      string
 		algorithm string
 		fixed     bool
@@ -409,32 +416,47 @@ func TestEndpointAttributeScorerScoreIntoParityWithScore(t *testing.T) {
 		{"adaptive_lower", AlgorithmLinearLowerIsBetter, false},
 		{"fixed_higher", AlgorithmLinearHigherIsBetter, true},
 		{"fixed_lower", AlgorithmLinearLowerIsBetter, true},
-	}
-	cases := 0
-	for _, config := range configs {
+	} {
 		params := parameters{AttributeKey: testAttributeKey, Algorithm: algorithmParameters{Type: config.algorithm}}
 		if config.fixed {
 			params.Algorithm.Normalization.FixedRange = &fixedRangeParameters{Min: 0, Max: 1}
 		}
 		scorer, err := NewEndpointAttributeScorer("test-scorer", params)
 		require.NoError(t, err)
+		fn(config.name, config.fixed, scorer)
+	}
+}
+
+func checkScoreIntoParity(t *testing.T, name string, scorer *EndpointAttributeScorer, endpoints []fwksched.Endpoint) {
+	t.Helper()
+	scores := scorer.Score(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	out := make([]float64, len(endpoints))
+	for i := range out {
+		out[i] = 9 // stale scratch must be overwritten at every index
+	}
+	scorer.ScoreInto(context.Background(), &fwksched.InferenceRequest{}, endpoints, out)
+	for i, endpoint := range endpoints {
+		want, ok := scores[endpoint]
+		require.True(t, ok, "%s index %d: Score has no entry", name, i)
+		if math.IsNaN(want) {
+			require.True(t, math.IsNaN(out[i]), "%s index %d: ScoreInto=%v, Score=NaN", name, i, out[i])
+		} else {
+			require.Equal(t, want, out[i], "%s index %d", name, i)
+		}
+	}
+}
+
+// Every tuple of up to four values from {missing, NaN, +Inf, -Inf, 0, 3, 10}
+// under adaptive/fixed normalization in both directions, plus repeated
+// endpoint objects (Score collapses them into one map entry) checked
+// separately.
+func TestEndpointAttributeScorerScoreIntoParityWithScore(t *testing.T) {
+	alphabet := parityAlphabet()
+	cases := 0
+	forEachParityScorer(t, func(name string, fixed bool, scorer *EndpointAttributeScorer) {
 		check := func(endpoints []fwksched.Endpoint) {
 			cases++
-			scores := scorer.Score(context.Background(), &fwksched.InferenceRequest{}, endpoints)
-			out := make([]float64, len(endpoints))
-			for i := range out {
-				out[i] = 9 // stale scratch must be overwritten at every index
-			}
-			scorer.ScoreInto(context.Background(), &fwksched.InferenceRequest{}, endpoints, out)
-			for i, endpoint := range endpoints {
-				want, ok := scores[endpoint]
-				require.True(t, ok, "%s case %d index %d: Score has no entry", config.name, cases, i)
-				if math.IsNaN(want) {
-					require.True(t, math.IsNaN(out[i]), "%s case %d index %d: ScoreInto=%v, Score=NaN", config.name, cases, i, out[i])
-				} else {
-					require.Equal(t, want, out[i], "%s case %d index %d", config.name, cases, i)
-				}
-			}
+			checkScoreIntoParity(t, name, scorer, endpoints)
 		}
 		for length := 0; length <= 4; length++ {
 			tuples := 1
@@ -444,16 +466,12 @@ func TestEndpointAttributeScorerScoreIntoParityWithScore(t *testing.T) {
 			for tuple := 0; tuple < tuples; tuple++ {
 				endpoints := make([]fwksched.Endpoint, length)
 				for i, rest := 0, tuple; i < length; i, rest = i+1, rest/len(alphabet) {
-					if value := alphabet[rest%len(alphabet)]; value == nil {
-						endpoints[i] = newEndpointWithoutValue()
-					} else {
-						endpoints[i] = newEndpointWithValue(*value)
-					}
+					endpoints[i] = endpointFromValue(alphabet[rest%len(alphabet)])
 				}
 				check(endpoints)
 			}
 		}
-		if !config.fixed {
+		if !fixed {
 			nanEndpoint := newEndpointWithValue(math.NaN())
 			threeEndpoint := newEndpointWithValue(3)
 			missingEndpoint := newEndpointWithoutValue()
@@ -466,62 +484,27 @@ func TestEndpointAttributeScorerScoreIntoParityWithScore(t *testing.T) {
 				check(endpoints)
 			}
 		}
-	}
+	})
 	// 2,801 tuples per config, plus 4 duplicate cases in each adaptive config.
 	require.Equal(t, 4*2801+8, cases)
 }
 
-// TestEndpointAttributeScorerScoreIntoParityLargeN extends the tuple parity
-// check across the presence-bitset word boundary (63/64/65) and the
-// fixed-size bitset boundary (512/513), where a word-index or presence-bit
-// error would flip missing and present-NaN positions that small tuples
-// cannot reach. Values cycle through {missing, NaN, +Inf, -Inf, 0, 3, 10}
-// so boundary positions carry missing, NaN, and infinite values.
+// Large-n parity across the presence-bitset word boundary (63/64/65) and
+// fixed-size boundary (512/513), where a word-index or presence-bit error
+// would flip missing and present-NaN positions small tuples cannot reach.
+// Values cycle through the alphabet so boundary positions carry missing,
+// NaN, and infinite values.
 func TestEndpointAttributeScorerScoreIntoParityLargeN(t *testing.T) {
-	alphabet := []*float64{nil, floatPtr(math.NaN()), floatPtr(math.Inf(1)), floatPtr(math.Inf(-1)), floatPtr(0), floatPtr(3), floatPtr(10)}
-	configs := []struct {
-		name      string
-		algorithm string
-		fixed     bool
-	}{
-		{"adaptive_higher", AlgorithmLinearHigherIsBetter, false},
-		{"adaptive_lower", AlgorithmLinearLowerIsBetter, false},
-		{"fixed_higher", AlgorithmLinearHigherIsBetter, true},
-		{"fixed_lower", AlgorithmLinearLowerIsBetter, true},
-	}
-	for _, config := range configs {
-		params := parameters{AttributeKey: testAttributeKey, Algorithm: algorithmParameters{Type: config.algorithm}}
-		if config.fixed {
-			params.Algorithm.Normalization.FixedRange = &fixedRangeParameters{Min: 0, Max: 1}
-		}
-		scorer, err := NewEndpointAttributeScorer("test-scorer", params)
-		require.NoError(t, err)
+	alphabet := parityAlphabet()
+	forEachParityScorer(t, func(name string, _ bool, scorer *EndpointAttributeScorer) {
 		for _, n := range []int{63, 64, 65, 512, 513} {
 			endpoints := make([]fwksched.Endpoint, n)
 			for i := range endpoints {
-				if value := alphabet[i%len(alphabet)]; value == nil {
-					endpoints[i] = newEndpointWithoutValue()
-				} else {
-					endpoints[i] = newEndpointWithValue(*value)
-				}
+				endpoints[i] = endpointFromValue(alphabet[i%len(alphabet)])
 			}
-			scores := scorer.Score(context.Background(), &fwksched.InferenceRequest{}, endpoints)
-			out := make([]float64, n)
-			for i := range out {
-				out[i] = 9 // stale scratch must be overwritten at every index
-			}
-			scorer.ScoreInto(context.Background(), &fwksched.InferenceRequest{}, endpoints, out)
-			for i, endpoint := range endpoints {
-				want, ok := scores[endpoint]
-				require.True(t, ok, "%s n=%d index %d: Score has no entry", config.name, n, i)
-				if math.IsNaN(want) {
-					require.True(t, math.IsNaN(out[i]), "%s n=%d index %d: ScoreInto=%v, Score=NaN", config.name, n, i, out[i])
-				} else {
-					require.Equal(t, want, out[i], "%s n=%d index %d", config.name, n, i)
-				}
-			}
+			checkScoreIntoParity(t, name, scorer, endpoints)
 		}
-	}
+	})
 }
 
 func floatPtr(v float64) *float64 { return &v }
