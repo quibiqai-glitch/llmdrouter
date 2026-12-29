@@ -189,8 +189,8 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 		// needs no needle and no \u in the complete object. Segment
 		// names are not needles: an escaped segment still leaves a
 		// literal leaf needle, or a \u in the leaf key itself.
-		if !bytes.Contains(obj, []byte(`\u`)) && !bytes.Contains(obj, nestedLeafNeedles[0]) &&
-			!bytes.Contains(obj, nestedLeafNeedles[1]) && !bytes.Contains(obj, nestedLeafNeedles[2]) {
+		if !bytes.Contains(obj, nestedLeafNeedles[0]) && !bytes.Contains(obj, nestedLeafNeedles[1]) &&
+			!bytes.Contains(obj, nestedLeafNeedles[2]) && !bytes.Contains(obj, []byte(`\u`)) {
 			return value, nil, false
 		}
 		var fields map[string]json.RawMessage
@@ -219,6 +219,17 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 			}
 		}
 		if !changed {
+			// Decoding keeps the last duplicate key, so a dirty first
+			// copy of a segment or leaf key followed by a clean last
+			// copy reports nothing found; returning the raw bytes
+			// verbatim would still forward the dirty copy to any
+			// consumer that does not decode last-wins. On strip,
+			// re-encode the decoded object so only the surviving
+			// copy is forwarded. Find stays semantic and unmutated.
+			if strip && hasDuplicateKeys(obj, group) {
+				encoded, _ := json.Marshal(fields)
+				return json.RawMessage(encoded), found, true
+			}
 			return value, found, false
 		}
 		encoded, _ := json.Marshal(fields) // fields are valid JSON; cannot fail
@@ -226,6 +237,45 @@ func processNested(value any, group nestedGroup, strip bool) (any, []string, boo
 	default:
 		return value, nil, false
 	}
+}
+
+// hasDuplicateKeys reports whether the raw object repeats a key this group
+// acts on: a child segment name, or a leaf key. Escaped and literal spellings
+// of the same key count as duplicates. Other repeated keys are left alone.
+func hasDuplicateKeys(obj json.RawMessage, group nestedGroup) bool {
+	keys := nestedLeafKeys
+	if len(group.children) > 0 {
+		keys = make([]string, len(group.children))
+		for i, child := range group.children {
+			keys[i] = child.segment
+		}
+	}
+	seen := make(map[string]bool, len(keys))
+	dec := json.NewDecoder(bytes.NewReader(obj))
+	if _, err := dec.Token(); err != nil { // opening brace
+		return false
+	}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if key, ok := tok.(string); ok {
+			for _, want := range keys {
+				if key == want {
+					if seen[key] {
+						return true
+					}
+					seen[key] = true
+				}
+			}
+		}
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return false
+		}
+	}
+	return false
 }
 
 // nestedTransferParamsIn returns the nested copies in body, deleting on strip.

@@ -377,8 +377,8 @@ func TestExternalTextFieldsIncludeNestedTransferParams(t *testing.T) {
 func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
 	clean := map[string]any{
 		"token_ids":       json.RawMessage(`[1,2,3]`),
-		"vllm_xargs":      json.RawMessage(`{"k":"v"}`),
-		"sampling_params": json.RawMessage(`{"max_tokens":4,"extra_args":{"k":"v"},"vllm_xargs":{"k":"v"}}`),
+		"vllm_xargs":      json.RawMessage(`{"k":"a\/b\n"}`),
+		"sampling_params": json.RawMessage(`{"max_tokens":4,"extra_args":{"k":"x\"y"},"vllm_xargs":{"k":"v"}}`),
 	}
 
 	require.Nil(t, FindTransferParams(clean))
@@ -449,11 +449,26 @@ func TestNestedTransferGroupedWalk(t *testing.T) {
 		},
 		{
 			// Duplicate parent, dirty first and clean last: decoding keeps
-			// the last value, so no leaf is found and the raw bytes pass
-			// through verbatim. This pins the pre-existing last-wins decode
-			// semantics of both the grouped walk and its predecessor.
-			name: "duplicate_parent_dirty_first_clean_last",
-			raw:  `{"extra_args":{"kv_transfer_params":{}},"extra_args":{"k":1}}`,
+			// the last value, so no leaf is reported, but strip re-encodes
+			// so the dirty first copy is not forwarded verbatim.
+			name:    "duplicate_parent_dirty_first_clean_last",
+			raw:     `{"extra_args":{"kv_transfer_params":{}},"extra_args":{"k":1}}`,
+			wantRaw: `{"extra_args":{"k":1}}`,
+		},
+		{
+			name:    "duplicate_parent_literal_dirty_escaped_clean_last",
+			raw:     `{"extra_args":{"kv_transfer_params":{}},"extra\u005fargs":{"k":1}}`,
+			wantRaw: `{"extra_args":{"k":1}}`,
+		},
+		{
+			name:      "duplicate_parent_escaped_clean_literal_dirty_last",
+			raw:       `{"extra\u005fargs":{"k":1},"extra_args":{"kv_transfer_params":{}}}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantRaw:   `{"extra_args":{}}`,
+		},
+		{
+			name: "literal_backslash_u_in_value",
+			raw:  `{"extra_args":{"k":"a\\u0062"},"vllm_xargs":{"k":"v"}}`,
 		},
 		{
 			name:      "duplicate_parent_dirty_both",
@@ -476,6 +491,18 @@ func TestNestedTransferGroupedWalk(t *testing.T) {
 		{
 			name:      "duplicate_leaf_dirty_last",
 			raw:       `{"extra_args":{"kv_transfer_params":null,"kv_transfer_params":{},"k":1}}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantRaw:   `{"extra_args":{"k":1}}`,
+		},
+		{
+			name:      "duplicate_leaf_literal_then_escaped",
+			raw:       `{"extra_args":{"kv_transfer_params":{},"\u006bv_transfer_params":null,"k":1}}`,
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantRaw:   `{"extra_args":{"k":1}}`,
+		},
+		{
+			name:      "duplicate_leaf_escaped_then_literal",
+			raw:       `{"extra_args":{"\u006bv_transfer_params":null,"kv_transfer_params":{},"k":1}}`,
 			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
 			wantRaw:   `{"extra_args":{"k":1}}`,
 		},
