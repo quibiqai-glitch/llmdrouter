@@ -257,6 +257,9 @@ func (s *P2PSyncer) applySequencePageLocked(
 			seq:        &sequencedState{epoch: epoch},
 		}
 		byReplica[replica] = rv
+		if ks := s.specs[key]; ks != nil {
+			s.noteExpiryLocked(now.Add(ks.ttl))
+		}
 		replaced = false
 		return hadValue
 	}
@@ -440,6 +443,7 @@ func (s *P2PSyncer) exceededSequencedLimitLocked(replica string, freed, want int
 
 func (s *P2PSyncer) clearSequencedEpochLocked(replica string, rv *receivedValue, now time.Time) bool {
 	hadValue := rv.value != nil
+	s.forceExpireScanLocked()
 	s.releaseSequencedBytesLocked(replica, rv)
 	rv.value = nil
 	rv.receivedAt = now
