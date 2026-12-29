@@ -42,6 +42,25 @@ func BenchmarkUsageValidation(b *testing.B) {
 			usageValidationSink = dst
 		}
 	})
+	// Repeated merges into an accumulator that already has prompt-token
+	// details reuse that allocation instead of copying per chunk. The
+	// derived-total row above is the first merge, which still copies so
+	// source mutation cannot rewrite the accumulated usage.
+	b.Run("merge_usage_repeated_details", func(b *testing.B) {
+		src := fwkrequest.Usage{
+			PromptTokens:       2901,
+			CompletionTokens:   42,
+			PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 1024},
+		}
+		dst := fwkrequest.Usage{
+			PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 1},
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			mergeUsage(&dst, src)
+			usageValidationSink = dst
+		}
+	})
 	b.Run("merge_disjoint_input", func(b *testing.B) {
 		src := fwkrh.DisjointInputTokens{Uncached: 1877, CacheRead: 1024, CacheCreation: 128}
 		b.ReportAllocs()

@@ -1621,6 +1621,18 @@ func TestMergeUsageInvariantKills(t *testing.T) {
 	assert.Equal(t, 1, dst.PromptTokens)
 	assert.Equal(t, 42, dst.PromptTokenDetails.CachedTokens)
 
+	// Repeated merges reuse the accumulated details allocation, updating
+	// it in place, and still copy the values so source mutation cannot
+	// rewrite the recorded usage.
+	dst = fwkrequest.Usage{PromptTokens: 100, PromptTokenDetails: details(42)}
+	kept := dst.PromptTokenDetails
+	src = fwkrequest.Usage{PromptTokens: 30, PromptTokenDetails: details(2000)}
+	mergeUsage(&dst, src)
+	assert.Same(t, kept, dst.PromptTokenDetails)
+	assert.Equal(t, 2000, dst.PromptTokenDetails.CachedTokens)
+	src.PromptTokenDetails.CachedTokens = 7
+	assert.Equal(t, 2000, dst.PromptTokenDetails.CachedTokens)
+
 	// A placeholder zero cached count fills only an unknown cache count.
 	dst = fwkrequest.Usage{PromptTokens: 10, PromptTokenDetails: details(5)}
 	mergeUsage(&dst, fwkrequest.Usage{PromptTokenDetails: details(0)})
