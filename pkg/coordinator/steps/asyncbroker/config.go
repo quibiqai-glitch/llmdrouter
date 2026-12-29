@@ -28,8 +28,6 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -631,19 +629,7 @@ func matchAsyncRoute(routes []asyncRoute, defaultQueue, defaultTier, model, tena
 // config. Params arrive as the viper-decoded map; the JSON round-trip gives
 // typed decoding with unknown-key rejection.
 func parseAsyncBrokerConfig(params map[string]any) (*asyncBrokerConfig, error) {
-	clean := make(map[string]any, len(params))
-	for k, v := range params {
-		clean[k] = v
-	}
-	// The entrypoint injects connector and format defaults into every step's
-	// params; they are not async-broker settings.
-	delete(clean, steps.ParamKVConnector)
-	delete(clean, steps.ParamKVConnectorParams)
-	delete(clean, steps.ParamECConnector)
-	delete(clean, config.ParamWorkerFormat)
-	delete(clean, config.ParamUseOpenAIFormat)
-
-	raw, err := json.Marshal(clean)
+	raw, err := json.Marshal(params)
 	if err != nil {
 		return nil, fmt.Errorf("invalid params: %w", err)
 	}
