@@ -329,40 +329,55 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
 			trailers := req.GetRequestTrailers() != nil
 			chunk := req.GetRequestBody().GetBody()
+			endOfStream := req.GetRequestBody().GetEndOfStream()
 			if loggerTrace.Enabled() {
-				loggerTrace.Info("Incoming body chunk", "EoS", req.GetRequestBody().GetEndOfStream(), "trailers", trailers)
+				loggerTrace.Info("Incoming body chunk", "EoS", endOfStream, "trailers", trailers)
 			}
-			if buf == nil {
+			// A body that arrives in one end-of-stream chunk is already a
+			// complete, privately owned slice from the decoded message, so it
+			// needs neither the pooled buffer nor a copy out of it.
+			singleChunk := buf == nil && endOfStream && !trailers
+			if buf == nil && !singleChunk {
 				buf = s.bufferPool.Get().(*bytes.Buffer)
 				buf.Reset()
 			}
+			buffered := 0
+			if buf != nil {
+				buffered = buf.Len()
+			}
 			var added int64
-			if added, err = s.engine.ReserveRequestBodyChunk(buf.Len(), len(chunk)); err != nil {
+			if added, err = s.engine.ReserveRequestBodyChunk(buffered, len(chunk)); err != nil {
 				sess.RecordError(err)
 				break
 			}
 			reserved += added
-			buf.Write(chunk)
-			if rb := req.GetRequestBody(); rb != nil {
-				rb.Body = nil
+			if !singleChunk {
+				buf.Write(chunk)
+				if rb := req.GetRequestBody(); rb != nil {
+					rb.Body = nil
+				}
 			}
 
-			if req.GetRequestBody().GetEndOfStream() || trailers {
+			if endOfStream || trailers {
 				requestEnded = true
 				stopBodyTimer()
 				loggerTrace.Info("decoding")
-				inboundBody := buf.Bytes()
-				// Parsers may return strings that point into rawBody without
-				// copying, so rawBody must not go back to the pool or be modified
-				// while the request is live: an oversized buffer leaves the pool,
-				// and a pooled buffer is copied.
-				var rawBody []byte
-				if !s.poolKeeps(buf) {
-					rawBody = inboundBody
-					buf = nil
+				var inboundBody, rawBody []byte
+				if singleChunk {
+					inboundBody, rawBody = chunk, chunk
 				} else {
-					rawBody = make([]byte, len(inboundBody))
-					copy(rawBody, inboundBody)
+					inboundBody = buf.Bytes()
+					// Parsers may return strings that point into rawBody without
+					// copying, so rawBody must not go back to the pool or be modified
+					// while the request is live: an oversized buffer leaves the pool,
+					// and a pooled buffer is copied.
+					if !s.poolKeeps(buf) {
+						rawBody = inboundBody
+						buf = nil
+					} else {
+						rawBody = make([]byte, len(inboundBody))
+						copy(rawBody, inboundBody)
+					}
 				}
 
 				bodyCtx := ctx
