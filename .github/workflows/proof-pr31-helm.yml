@@ -1,0 +1,175 @@
+name: PR31 Helm NetworkPolicy Matrix Proof
+on:
+  workflow_dispatch:
+  push:
+    branches: [agent/proof-pr31-helm-matrix]
+permissions:
+  contents: read
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f2fded5f9d6900a0cb8f58759ffdfd8984b6297d
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          ref: 69c6d90dc05431a903fa008f13cb46c8597253c2
+          path: base
+      - uses: azure/setup-helm@v4
+      - run: pip install --quiet pyyaml && helm version
+      - name: Helm lint 3 charts at head
+        run: |
+          for c in linked gateway standalone; do helm dependency update head/config/charts/llm-d-router-$c >/dev/null; helm lint head/config/charts/llm-d-router-$c --set router.modelServers.matchLabels.app=x; done
+      - name: Render matrix (3 charts x p2p on/off x networkPolicy on/off) + diff vs main
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys, json
+          import yaml
+
+          CHARTS = ["linked", "gateway", "standalone"]
+          EXPECT_ANY = {"linked": [8080, 9090], "gateway": [9002, 9003, 9090],
+                        "standalone": [8081, 9090, 19001]}
+          EXPECT_SCOPED = {"linked": [], "gateway": [], "standalone": [9002, 9003]}
+          EXPECT_BASE_NP = {"linked": 1, "gateway": 0, "standalone": 0}
+          P2P_PORT = 9005
+
+          def render(root, chart, p2p, np_enabled):
+              path = f"{root}/config/charts/llm-d-router-{chart}"
+              cmd = ["helm", "template", "rel", path, "--namespace", "np-ns",
+                     "--set", "router.modelServers.matchLabels.app=x"]
+              if p2p:
+                  if chart != "linked":
+                      cmd += ["--set", "router.epp.haMode=all-active"]
+                  cmd += ["--set", "router.epp.crossReplica.enabled=true",
+                          "--set", "router.epp.crossReplica.type=p2p"]
+              if not np_enabled:
+                  cmd += ["--set",
+                          "router.epp.crossReplica.p2p.networkPolicy.enabled=false"]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              if r.returncode != 0:
+                  print(f"RENDER FAIL {root} {chart} p2p={p2p} np={np_enabled}\n{r.stderr}")
+                  sys.exit(1)
+              return [d for d in yaml.safe_load_all(r.stdout) if d]
+
+          for root in ("head", "base"):
+              for chart in CHARTS:
+                  subprocess.run(["helm", "dependency", "update",
+                                  f"{root}/config/charts/llm-d-router-{chart}"],
+                                 check=True, capture_output=True, text=True)
+
+          def summarize(docs):
+              nps = [d for d in docs if d.get("kind") == "NetworkPolicy"]
+              any_ports, scoped_ports, peer_ports = [], [], []
+              sel = peer_sel = None
+              for np in nps:
+                  sel = np["spec"]["podSelector"]["matchLabels"]
+                  for rule in np["spec"].get("ingress", []):
+                      ports = [p["port"] for p in rule.get("ports", [])]
+                      frm = rule.get("from")
+                      if not frm:
+                          any_ports += ports
+                      elif P2P_PORT in ports:
+                          peer_ports += ports
+                          peer_sel = frm[0]["podSelector"]["matchLabels"]
+                      else:
+                          scoped_ports += ports
+              return nps, sorted(any_ports), sorted(scoped_ports), peer_ports, sel, peer_sel
+
+          failures = []
+          print("| chart | p2p | networkPolicy | render | NP count | any-source ports | scoped ports | p2p peer rule |")
+          print("|---|---|---|---|---|---|---|---|")
+          head_p2p_docs, base_p2p_docs = {}, {}
+          for chart in CHARTS:
+              for p2p in (False, True):
+                  for np_enabled in (True, False):
+                      docs = render("head", chart, p2p, np_enabled)
+                      nps, anyp, scoped, peerp, sel, peersel = summarize(docs)
+                      want_np = 1 if (p2p and np_enabled) else 0
+                      ok = len(nps) == want_np
+                      if want_np:
+                          ok = ok and anyp == EXPECT_ANY[chart] and scoped == EXPECT_SCOPED[chart]
+                          ok = ok and peerp == [P2P_PORT] and sel == peersel
+                          np = nps[0]
+                          ok = ok and np["spec"]["policyTypes"] == ["Ingress"]
+                          ok = ok and np["metadata"]["namespace"] == "np-ns"
+                          protos = {p.get("protocol") for r in np["spec"]["ingress"]
+                                    for p in r.get("ports", [])}
+                          ok = ok and protos == {"TCP"}
+                      if not ok:
+                          failures.append(f"{chart} p2p={p2p} np={np_enabled}")
+                      print(f"| {chart} | {'on' if p2p else 'off'} | "
+                            f"{'on' if np_enabled else 'off'} | ok ({len(docs)} docs) | "
+                            f"{len(nps)} | {','.join(map(str, anyp)) or '-'} | "
+                            f"{','.join(map(str, scoped)) or '-'} | "
+                            f"{'9005 peer=selector' if peerp else '-'} |")
+                      if p2p and np_enabled:
+                          head_p2p_docs[chart] = docs
+              # base (main) p2p render for diff
+              docs = render("base", chart, True, True)
+              base_p2p_docs[chart] = docs
+              nps, anyp, scoped, peerp, sel, peersel = summarize(docs)
+              print(f"BASE main {chart} p2p=on: NP={len(nps)} any={anyp} scoped={scoped} peer={peerp}")
+              if len(nps) != EXPECT_BASE_NP[chart]:
+                  failures.append(f"base {chart} NP={len(nps)} want {EXPECT_BASE_NP[chart]}")
+
+          def canon(docs):
+              return sorted(json.dumps(d, sort_keys=True, default=str)
+                            for d in docs if d.get("kind") != "NetworkPolicy")
+          for chart in CHARTS:
+              same = canon(head_p2p_docs[chart]) == canon(base_p2p_docs[chart])
+              print(f"DIFF vs main {chart} p2p=on: non-NP docs identical={same} "
+                    f"(head {len(head_p2p_docs[chart])} docs, base {len(base_p2p_docs[chart])} docs)")
+              if not same:
+                  failures.append(f"non-NP diff {chart}")
+                  h = {json.dumps(d, sort_keys=True, default=str) for d in head_p2p_docs[chart]
+                       if d.get("kind") != "NetworkPolicy"}
+                  b = {json.dumps(d, sort_keys=True, default=str) for d in base_p2p_docs[chart]
+                       if d.get("kind") != "NetworkPolicy"}
+                  for d in list(h - b)[:2]:
+                      print("HEAD-ONLY", d[:600])
+                  for d in list(b - h)[:2]:
+                      print("BASE-ONLY", d[:600])
+
+
+          # perRole leak probe (report-only): standalone coordinator perRole + p2p
+          cmd=["helm","template","rel","head/config/charts/llm-d-router-standalone","--namespace","np-ns",
+               "--set","router.modelServers.matchLabels.app=llm-instance-gateway",
+               "--set","router.inferencePool.create=false","--set","router.proxy.mode=service",
+               "--set","router.proxy.failOpen=false","--set","router.coordinator.enabled=true",
+               "--set","router.epp.flags.allow-experimental-plugins=true",
+               "--set","router.callerAuth.secretName=caller-auth",
+               "--set","router.coordinator.eppTopology=perRole",
+               "--set","router.coordinator.roles.encode.enabled=true",
+               "--set","router.epp.haMode=all-active",
+               "--set","router.epp.crossReplica.enabled=true",
+               "--set","router.epp.crossReplica.type=p2p"]
+          r=subprocess.run(cmd,capture_output=True,text=True)
+          if r.returncode!=0:
+              print("PERROLE RENDER FAIL",r.stderr[-800:])
+          else:
+              docs=[d for d in yaml.safe_load_all(r.stdout) if d]
+              nps,anyp,scoped,peerp,sel,peersel=summarize(docs)
+              print(f"PERROLE standalone p2p=on: NP={len(nps)} any={anyp} scoped={scoped} peer={peerp} docs={len(docs)}")
+              print("PERROLE leak extProc9002/health9003 any-source:", 9002 in anyp and 9003 in anyp)
+              if not (len(nps)==3 and anyp==[9090,9090,9090] and scoped==[9002,9002,9002,9003,9003,9003] and peerp==[9005,9005,9005]):
+                  failures.append("perRole scoped assertion")
+              sels=[json.dumps(np["spec"]["podSelector"]["matchLabels"],sort_keys=True) for np in nps]
+              if len(set(sels))!=3: failures.append("perRole selectors not distinct")
+              scoped_from={r["from"][0]["podSelector"]["matchLabels"].get("llm-d-router-proxy")
+                           for np in nps for r in np["spec"]["ingress"]
+                           if r.get("from") and 9005 not in [x["port"] for x in r.get("ports",[])]}
+              proxy_labels={d["spec"]["template"]["metadata"]["labels"].get("llm-d-router-proxy")
+                            for d in docs if d.get("kind")=="Deployment"
+                            and d["spec"]["template"]["metadata"].get("labels",{}).get("llm-d-router-proxy")}
+              print(f"PERROLE scoped-from={scoped_from} proxy-pod-labels={proxy_labels}")
+              if not scoped_from or scoped_from!=proxy_labels: failures.append("perRole scoped-from label")
+              if any(k in r.stdout for k in ("releaseProxyName","releaseProxyMode","releaseProxyEnabled")):
+                  failures.append("internal keys rendered")
+          if failures:
+              print("MATRIX FAIL:", failures)
+              sys.exit(1)
+          print("MATRIX PASS: 12/12 head cells + 3/3 base cells")
+          PY
