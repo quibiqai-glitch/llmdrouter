@@ -435,3 +435,56 @@ func TestOmitMMKwargsAppliesToRawPayload(t *testing.T) {
 	assert.Equal(t, "1", string(seen["max_tokens"]))
 	assert.Equal(t, `[{"role":"user","content":"hi"}]`, string(seen["messages"]))
 }
+
+func TestRenderOnlyBudgetSpliceBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		path    string
+		payload string
+		want    map[string]string
+		absent  []string
+	}{
+		{"empty object", chatRenderPath, `{}`, map[string]string{"max_tokens": "1"}, nil},
+		{"whitespace", chatRenderPath, " { \"max_tokens\" : 9 } ", map[string]string{"max_tokens": "1"}, nil},
+		{"escaped budget key overridden", chatRenderPath, `{"max\u005ftokens":9}`, map[string]string{"max_tokens": "1"}, nil},
+		{"duplicate budget last append wins", chatRenderPath, `{"max_tokens":9,"max_tokens":8}`, map[string]string{"max_tokens": "1"}, nil},
+		{"output capped when truncation disabled", responsesRenderPath, `{"max_output_tokens":9,"truncation":"disabled"}`, map[string]string{"max_tokens": "1", "max_output_tokens": "1"}, nil},
+		{"output kept when truncation auto", responsesRenderPath, `{"max_output_tokens":9,"truncation":"auto"}`, map[string]string{"max_output_tokens": "9"}, nil},
+		{"output kept when truncation null", responsesRenderPath, `{"max_output_tokens":9,"truncation":null}`, map[string]string{"max_output_tokens": "9"}, nil},
+		{"duplicate truncation last wins", responsesRenderPath, `{"max_output_tokens":9,"truncation":"auto","truncation":"disabled"}`, map[string]string{"max_output_tokens": "1"}, nil},
+		{"thinking disabled kept", messagesRenderPath, `{"thinking":{"type":"disabled"},"max_tokens":9}`, map[string]string{"max_tokens": "1", "thinking": `{"type":"disabled"}`}, nil},
+		{"thinking enabled dropped", messagesRenderPath, `{"thinking":{"type":"enabled","budget_tokens":100},"max_tokens":9}`, map[string]string{"max_tokens": "1"}, []string{"thinking"}},
+		{"nested budget untouched", chatRenderPath, `{"messages":[{"max_tokens":9}],"max_tokens":9}`, map[string]string{"max_tokens": "1", "messages": `[{"max_tokens":9}]`}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderOnlyBudget(tc.path, []byte(tc.payload))
+			require.NoError(t, err)
+			var envelope map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(out, &envelope))
+			for k, want := range tc.want {
+				assert.Equal(t, want, string(envelope[k]), k)
+			}
+			for _, k := range tc.absent {
+				_, ok := envelope[k]
+				assert.False(t, ok, k)
+			}
+		})
+	}
+	for _, payload := range []string{`[1,2]`, `{"max_tokens":}`, `{"max_tokens":9} garbage`, ``} {
+		_, err := renderOnlyBudget(chatRenderPath, []byte(payload))
+		assert.Error(t, err, payload)
+	}
+	// A non-object payload keeps the typed decode error, with no payload
+	// content in it; null decodes cleanly but is not an object to splice.
+	_, err := renderOnlyBudget(chatRenderPath, []byte(`123`))
+	var typeErr *json.UnmarshalTypeError
+	require.ErrorAs(t, err, &typeErr)
+	assert.Equal(t, "number", typeErr.Value)
+	_, err = renderOnlyBudget(chatRenderPath, []byte(`null`))
+	assert.ErrorContains(t, err, "not a JSON object")
+	// Truncation keeps the original payload byte-identical, no copy.
+	payload := []byte(`{"max_tokens":9,"truncate_prompt_tokens":-1}`)
+	out, err := renderOnlyBudget(chatRenderPath, payload)
+	require.NoError(t, err)
+	assert.Equal(t, payload, out)
+}
