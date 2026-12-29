@@ -169,18 +169,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		}
 	case <-ctx.Done():
 		p.mu.Lock()
-		// Mark, don't delete: O(1) under the lock. After seal closes the
-		// batch, a mark excludes the entry only if seal's prune scan has
-		// not reached its slot yet; once scanned it stays in assign.
-		if !e.cancelled.Swap(true) && !b.closed {
-			b.live--
-			// Compact when cancelled outnumber live: retained length
-			// stays <= 2*live, amortized O(1) per cancel (each pass
-			// removes more than half the slice).
-			if len(b.entries) > 2*b.live {
-				b.entries = slices.DeleteFunc(b.entries, func(other *entry) bool { return other.cancelled.Load() })
-			}
-		}
+		cancelEntryLocked(b, e)
 		p.mu.Unlock()
 		return ctx.Err()
 	}
@@ -211,6 +200,26 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	return nil
 }
 
+// cancelEntryLocked marks e cancelled; caller holds p.mu. Mark, don't
+// delete: O(1) under the lock. After seal closes the batch, a mark
+// excludes the entry only if seal's prune scan has not reached its slot
+// yet; once scanned it stays in assign. Compaction when cancelled
+// outnumber live keeps retained length <= 2*live, amortized O(1) per
+// cancel (each pass removes more than half the slice).
+func cancelEntryLocked(b *batch, e *entry) {
+	if !e.cancelled.Swap(true) && !b.closed {
+		b.live--
+		if len(b.entries) > 2*b.live {
+			b.entries = pruneCancelled(b.entries)
+		}
+	}
+}
+
+// pruneCancelled drops marked entries in place, preserving live order.
+func pruneCancelled(entries []*entry) []*entry {
+	return slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
+}
+
 // seal finalizes a batch: it detaches the batch so later requests start a fresh
 // one, computes the joint assignment, and releases all waiting requests.
 func (p *dataProducer) seal(b *batch) {
@@ -226,8 +235,7 @@ func (p *dataProducer) seal(b *batch) {
 	entries := b.entries
 	p.mu.Unlock()
 
-	// Prune cancelled entries outside the lock, preserving live order.
-	entries = slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
+	entries = pruneCancelled(entries)
 	assign(entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, p.config.BalanceBy == balanceByTokens)
 	close(b.sealed)
 }

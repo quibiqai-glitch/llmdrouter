@@ -565,31 +565,29 @@ func TestSeal_PrunesCancelledEntries(t *testing.T) {
 	}
 }
 
-// BenchmarkCancelMarkAndPrune models the cancel critical section plus
-// seal's prune (no ctx/select). k=500 never compacts; k=900 does.
+// BenchmarkCancelMarkAndPrune drives the production cancel critical
+// section plus seal's prune (no ctx/select). n100 is the realistic
+// shape (100ms window at 1000 rps into one producer); n1000 is the
+// burst bound. k=half never compacts; k=90% crosses compaction.
 func BenchmarkCancelMarkAndPrune(b *testing.B) {
 	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
 	for _, tc := range []struct {
 		name string
-		k    int
-	}{{"n1000_k500", 500}, {"n1000_k900", 900}} {
+		n, k int
+	}{{"n100_k50", 100, 50}, {"n1000_k500", 1000, 500}, {"n1000_k900", 1000, 900}} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				b.StopTimer()
-				entries, live, mu := group(1000, []prefixhash.BlockHash{1, 2, 3}, replicas), 1000, sync.Mutex{}
+				batch := &batch{entries: group(tc.n, []prefixhash.BlockHash{1, 2, 3}, replicas), live: tc.n}
+				var mu sync.Mutex
 				b.StartTimer()
-				for range tc.k {
+				for i := range tc.k {
 					mu.Lock()
-					if !entries[live-1].cancelled.Swap(true) {
-						live--
-						if len(entries) > 2*live {
-							entries = slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
-						}
-					}
+					cancelEntryLocked(batch, batch.entries[tc.n-1-i])
 					mu.Unlock()
 				}
-				_ = slices.DeleteFunc(entries, func(e *entry) bool { return e.cancelled.Load() })
+				_ = pruneCancelled(batch.entries)
 			}
 		})
 	}
