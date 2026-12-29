@@ -18,6 +18,7 @@ package burstprefix
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -34,6 +35,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
 
 func tokenizedRequest(tokens []uint32) *fwksched.InferenceRequest {
@@ -428,4 +430,29 @@ func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
 			assert.NotEmpty(t, p.assignedReplica(t, raw2))
 		})
 	})
+}
+
+// BenchmarkCancelMarkAndPrune on base: per-cancel DeleteFunc under lock.
+func BenchmarkCancelMarkAndPrune(b *testing.B) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	for _, tc := range []struct {
+		name string
+		n, k int
+	}{{"n100_k50", 100, 50}, {"n1000_k500", 1000, 500}, {"n1000_k900", 1000, 900}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				entries := group(tc.n, []prefixhash.BlockHash{1, 2, 3}, replicas)
+				var mu sync.Mutex
+				b.StartTimer()
+				for i := range tc.k {
+					e := entries[tc.n-1-i]
+					mu.Lock()
+					entries = slices.DeleteFunc(entries, func(c *entry) bool { return c == e })
+					mu.Unlock()
+				}
+			}
+		})
+	}
 }
