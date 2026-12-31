@@ -145,7 +145,7 @@ jobs:
       REPO: ${{ github.repository }}
     steps:
       - name: Download trend verdict
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: perf-trend
           path: trend-output

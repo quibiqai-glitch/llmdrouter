@@ -298,34 +298,34 @@ jobs:
           cache-job: e2e-coordinator
 
       - name: Download builder image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-coord-image-builder
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download coordinator image
         if: ${{ matrix.gateway != 'router' }}
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-coord-image-coordinator
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download EPP image
         if: ${{ matrix.gateway != 'router' }}
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-coord-image-epp
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download simulator image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-coord-image-simulator
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download router image
         if: ${{ matrix.gateway == 'router' }}
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-coord-image-router
           path: ${{ runner.temp }}/e2e-images

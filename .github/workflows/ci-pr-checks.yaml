@@ -590,25 +590,25 @@ jobs:
           cache-job: e2e-router
 
       - name: Download builder image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-image-builder
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download EPP image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-image-epp
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download sidecar image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-image-sidecar
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download simulator image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: e2e-image-simulator
           path: ${{ runner.temp }}/e2e-images
