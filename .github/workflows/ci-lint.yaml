@@ -224,7 +224,7 @@ jobs:
       security-events: write
     steps:
       - name: Download gosec SARIF artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: gosec-sarif
 
